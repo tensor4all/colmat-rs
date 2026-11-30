@@ -295,7 +295,6 @@ fn lu_in_place_unblocked_team<I: Index, T: ComplexField>(
 	if a < 2 || ncols > TEAM_LEAF_MAX_COLS || w > m {
 		return None;
 	}
-	let matrix = matrix;
 	let base = Ptr(matrix.as_ptr_mut());
 	let blk = m.div_ceil(a).next_multiple_of(8);
 	let bound = move |r: usize| Ord::min(m, r * blk);
@@ -457,7 +456,7 @@ fn lu_in_place_unblocked_team<I: Index, T: ComplexField>(
 		crate::utils::team::end_of_job();
 	};
 	with_width(par, a, |par| match par {
-		Par::Team(team) => team.run_with(&body),
+		Par::Team(team) => team.run_with(body),
 		_ => unreachable!("a width of two or more is a team"),
 	});
 	Some(n_trans.load(core::sync::atomic::Ordering::Relaxed))
@@ -869,7 +868,7 @@ fn lookahead_group<T: ComplexField>(
 				+ panel as f64
 					* PANEL_SYNC_NS
 					* 1e-9
-					* (1.0 + (a as f64).log2())
+					* (1 + a.trailing_zeros()) as f64
 		}
 	};
 	let overlapped =
