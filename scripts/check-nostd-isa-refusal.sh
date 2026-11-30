@@ -3,7 +3,12 @@
 # must silence the refusal. Asserts both; a guard that is not exercised is a comment.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-build() { env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="$1" cargo build --profile ci -p colmat --no-default-features ${2:+--features "$2"} 2>&1; }
+# --target keeps RUSTFLAGS off build scripts (libm, num-traits): on a runner without
+# AVX-512 they SIGILL before the guard is evaluated, which reads as "the guard did not fire".
+# The target crate still sees the flags, so the x86_64 ISA guard is exercised as intended.
+# Same reason the `gate rejects a widened build` step in ci.yml passes --target.
+target=$(rustc -vV | sed -n 's/^host: //p')
+build() { env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="$1" cargo build --profile ci -p colmat --no-default-features --target "$target" ${2:+--features "$2"} 2>&1; }
 OPT=assume-target-is-the-build-host
 for flags in "-C target-feature=+avx2,+fma" "-C target-feature=+avx512f" "-C target-cpu=x86-64-v3"; do
   echo "== [$flags] without std, without opt-in: must FAIL with the message"
