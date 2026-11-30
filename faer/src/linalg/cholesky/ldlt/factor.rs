@@ -119,6 +119,7 @@ fn simd_cholesky_row_batch<'N, T: ComplexField, S: Simd>(
 			}
 		}
 		let D = D.rb_mut().at_mut(j);
+		let mut regularized = false;
 		if *j >= *start {
 			let j_row = TAIL.idx(*j - *start);
 			let mut diag = Aj[j_row].real();
@@ -132,6 +133,7 @@ fn simd_cholesky_row_batch<'N, T: ComplexField, S: Simd>(
 				let minus_small_or_positive = diag >= -&eps;
 				if sign == 1 && small_or_negative {
 					diag = delta.copy();
+					regularized = true;
 					count += 1;
 				} else if sign == -1i8 && minus_small_or_positive {
 					diag = -&delta;
@@ -173,6 +175,15 @@ fn simd_cholesky_row_batch<'N, T: ComplexField, S: Simd>(
 				Aij = simd.mul_real(Aij, inv);
 				simd.write(Aj.rb_mut(), idx_tail, Aij);
 			}
+		}
+		if is_llt && regularized {
+			// The leaf stores the regularized pivot in `D` but the column
+			// scaling above reads `A[j, j]`, which still holds the raw pivot.
+			// A zero pivot would then stay zero (and a positive one would be
+			// divided by `sqrt(delta)`), so write the factor's diagonal back
+			// explicitly: `L L^H = A + E` with `E` nonzero at these pivots.
+			let j_row = TAIL.idx(*j - *start);
+			Aj[j_row] = diag.to_cplx();
 		}
 	}
 	Ok(count)
@@ -435,6 +446,7 @@ fn cholesky_fallback<T: ComplexField>(
 		}
 		let D = D.rb_mut().at_mut(j);
 		let mut diag = A[(j, j)].real();
+		let mut regularized = false;
 		if regularize {
 			let sign = if is_llt {
 				1
@@ -445,6 +457,7 @@ fn cholesky_fallback<T: ComplexField>(
 			let minus_small_or_positive = diag >= -&eps;
 			if sign == 1 && small_or_negative {
 				diag = delta.copy();
+				regularized = true;
 				count += 1;
 			} else if sign == -1i8 && minus_small_or_positive {
 				diag = -&delta;
@@ -474,6 +487,11 @@ fn cholesky_fallback<T: ComplexField>(
 		let inv = &diag.recip();
 		for i in j..n {
 			A[(i, j)] = A[(i, j)].mul_real(inv);
+		}
+		if is_llt && regularized {
+			// Same contract as the SIMD leaf: the scaling above leaves the raw
+			// pivot on the diagonal, so write the factor's `sqrt(delta)` back.
+			A[(j, j)] = diag.to_cplx();
 		}
 	}
 	Ok(count)
