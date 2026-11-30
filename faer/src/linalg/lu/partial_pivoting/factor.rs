@@ -246,6 +246,222 @@ fn lu_in_place_unblocked<I: Index, T: ComplexField>(
 		lu_in_place_unblocked_scalar(matrix, start, end, trans)
 	}
 }
+/// Fewest rows one member of a panel group owns in
+/// [`lu_in_place_unblocked_team`]: below it the barrier of a column costs more
+/// than the rows it hands over.
+const TEAM_LEAF_MIN_ROWS: usize = 128;
+/// Widest matrix (columns, including the ones left of the leaf, whose rows the
+/// swaps move too) the team leaf exchanges rows of through its shared buffers.
+const TEAM_LEAF_MAX_COLS: usize = 128;
+
+/// The leaf on a panel group: [`lu_in_place_unblocked_simd`] with the rows of
+/// the matrix split into contiguous blocks, one per member of `par`. One
+/// barrier per column:
+///
+/// 1. every member holds the first row of its block with the largest `abs1` of
+///    the column (found in the same pass as the previous column's update), and
+///    publishes it with that row's data and the data of the diagonal row, which
+///    the swap needs;
+/// 2. barrier; every member reduces the candidates in block order with a strict
+///    `>`, which picks the first row of the column's maximum, the serial
+///    search's choice whatever the blocks; then each member writes the rows of
+///    the swap that it owns, scales and updates its own rows with
+///    [`leaf_step_simd`] and finds its next candidate.
+///
+/// The scaling and the update are per element and use the serial leaf's
+/// operations, so the factor is bit for bit the serial leaf's. Slots are
+/// double-buffered by the parity of the column, so a member that is ahead never
+/// overwrites what a slower one still reads. `None` when the leaf does
+/// not qualify (not a contiguous real SIMD column-major matrix, too few rows,
+/// too wide, `par` narrower than two): the caller then runs the serial leaf.
+#[cfg(feature = "threadteam")]
+fn lu_in_place_unblocked_team<I: Index, T: ComplexField>(
+	matrix: MatMut<'_, T>,
+	start: usize,
+	end: usize,
+	trans: &mut [I],
+	par: Par,
+) -> Option<usize> {
+	use crate::utils::thread::{Ptr, with_width};
+	if !(const { T::SIMD_CAPABILITIES.is_simd() && T::IS_REAL })
+		|| matrix.row_stride() != 1
+		|| end <= start
+	{
+		return None;
+	}
+	let (m, ncols, cs) = (matrix.nrows(), matrix.ncols(), matrix.col_stride());
+	let w = end - start;
+	let a = Ord::min(par.degree(), m / TEAM_LEAF_MIN_ROWS);
+	if a < 2 || ncols > TEAM_LEAF_MAX_COLS || w > m {
+		return None;
+	}
+	let matrix = matrix;
+	let base = Ptr(matrix.as_ptr_mut());
+	let blk = m.div_ceil(a).next_multiple_of(8);
+	let bound = move |r: usize| Ord::min(m, r * blk);
+	let owner = move |i: usize| Ord::min(i / blk, a - 1);
+	// per parity `q`: `a` candidate rows then the diagonal row, each `ncols`
+	// long
+	let mut rows = alloc::vec![zero::<T>(); 2 * (a + 1) * ncols];
+	let mut vals = alloc::vec![zero::<T::Real>(); 2 * a];
+	let mut idxs = alloc::vec![usize::MAX; 2 * a];
+	let rows_p = Ptr(rows.as_mut_ptr());
+	let vals_p = Ptr(vals.as_mut_ptr());
+	let idxs_p = Ptr(idxs.as_mut_ptr());
+	let trans_p = Ptr(trans.as_mut_ptr());
+	let n_trans = core::sync::atomic::AtomicUsize::new(0);
+	let body = |me: &threadteam::Participant<'_>| {
+		// whole pointers, not their fields: only `Ptr` is `Sync`
+		let (base, rows_p, vals_p, idxs_p, trans_p) =
+			(base, rows_p, vals_p, idxs_p, trans_p);
+		let r = me.index();
+		let (lo, hi) = (bound(r), bound(r + 1));
+		// SAFETY (all accesses below): rows `lo..hi` of the matrix are written
+		// by this member only; the shared buffers of parity `q` are written
+		// before the barrier of the column and read after it, and a write of
+		// parity `q` again comes after the next column's barrier, which
+		// every reader of the first passed.
+		let view = |r0: usize, r1: usize, c0: usize, c1: usize| unsafe {
+			MatMut::<T>::from_raw_parts_mut(
+				base.0.offset(r0 as isize + c0 as isize * cs),
+				r1 - r0,
+				c1 - c0,
+				1,
+				cs,
+			)
+		};
+		let read_row = |i: usize, out: *mut T| unsafe {
+			for k in 0..ncols {
+				*out.add(k) =
+					(*base.0.offset(i as isize + k as isize * cs)).copy();
+			}
+		};
+		let write_row = |i: usize, src: *const T| unsafe {
+			for k in 0..ncols {
+				*base.0.offset(i as isize + k as isize * cs) =
+					(*src.add(k)).copy();
+			}
+		};
+		// a candidate: its row and the modulus of its entry, or none
+		let candidate = |row: usize, col: usize| -> (usize, T::Real) {
+			let v = unsafe {
+				(*base.0.offset(row as isize + col as isize * cs)).abs1()
+			};
+			(row, if v > zero() { v } else { zero() })
+		};
+		let mut cand = (usize::MAX, zero::<T::Real>());
+		if lo < hi {
+			let col = view(lo, hi, start, start + 1)
+				.col_mut(0)
+				.try_as_col_major_mut()
+				.unwrap();
+			let empty =
+				MatMut::from_column_major_slice_mut(&mut [], hi - lo, 0)
+					.try_as_col_major_mut()
+					.unwrap();
+			let next =
+				leaf_step_simd(col, empty, RowRef::from_slice(&[]), None, true);
+			cand = candidate(lo + next, start);
+		}
+		let mut count = 0usize;
+		for c in 0..w {
+			let q = c & 1;
+			let slot =
+				|k: usize| unsafe { rows_p.0.add((q * (a + 1) + k) * ncols) };
+			unsafe {
+				*vals_p.0.add(q * a + r) = cand.1.clone();
+				*idxs_p.0.add(q * a + r) = cand.0;
+			}
+			if cand.0 != usize::MAX {
+				read_row(cand.0, slot(r));
+			}
+			if owner(c) == r {
+				read_row(c, slot(a));
+			}
+			// `Err`: a member panicked, and the panic reaches the caller when
+			// the section ends
+			if me.barrier().is_err() {
+				crate::utils::team::end_of_job();
+				return;
+			}
+			// the first row of the largest modulus: the first member holding
+			// one wins a tie
+			let mut win = usize::MAX;
+			let (mut best_idx, mut best_val) = (usize::MAX, zero::<T::Real>());
+			for k in 0..a {
+				let i = unsafe { *idxs_p.0.add(q * a + k) };
+				if i == usize::MAX {
+					continue;
+				}
+				let v = unsafe { (*vals_p.0.add(q * a + k)).clone() };
+				if win == usize::MAX || v > best_val {
+					win = k;
+					best_idx = i;
+					best_val = v;
+				}
+			}
+			let imax = best_idx;
+			if r == 0 {
+				unsafe { *trans_p.0.add(c) = I::truncate(imax - c) };
+			}
+			let (pivot_row, old_row) = (slot(win), slot(a));
+			if imax != c {
+				count += 1;
+				if owner(c) == r {
+					write_row(c, pivot_row);
+				}
+				if owner(imax) == r {
+					write_row(imax, old_row);
+				}
+			}
+			let col = start + c;
+			let pivot = unsafe { (*pivot_row.add(col)).copy() };
+			let lo2 = Ord::max(lo, c + 1);
+			let mut inv = None;
+			if lo2 < hi {
+				let mut lhs_col = view(lo2, hi, col, col + 1);
+				if pivot != zero() {
+					if pivot.abs() >= min_positive() {
+						inv = Some(pivot.recip());
+					} else {
+						let shift = &max_positive::<T::Real>();
+						let pivot = &pivot.mul_real(shift);
+						for i in 0..hi - lo2 {
+							lhs_col[(i, 0)] =
+								&lhs_col[(i, 0)].mul_real(shift) / pivot;
+						}
+					}
+				}
+				let lhs = lhs_col.col_mut(0).try_as_col_major_mut().unwrap();
+				let rest =
+					view(lo2, hi, col + 1, end).try_as_col_major_mut().unwrap();
+				let urow = RowRef::from_slice(unsafe {
+					core::slice::from_raw_parts(
+						pivot_row.add(col + 1),
+						end - col - 1,
+					)
+				});
+				let next = leaf_step_simd(lhs, rest, urow, inv, false);
+				cand = if c + 1 < w {
+					candidate(lo2 + next, col + 1)
+				} else {
+					(usize::MAX, zero())
+				};
+			} else {
+				cand = (usize::MAX, zero());
+			}
+		}
+		if r == 0 {
+			n_trans.store(count, core::sync::atomic::Ordering::Relaxed);
+		}
+		crate::utils::team::end_of_job();
+	};
+	with_width(par, a, |par| match par {
+		Par::Team(team) => team.run_with(&body),
+		_ => unreachable!("a width of two or more is a team"),
+	});
+	Some(n_trans.load(core::sync::atomic::Ordering::Relaxed))
+}
 #[allow(clippy::mut_range_bound)] // the mutated binding is the argmax, not the loop bound
 fn lu_in_place_unblocked_scalar<I: Index, T: ComplexField>(
 	matrix: MatMut<'_, T>,
@@ -510,7 +726,9 @@ pub(crate) fn lu_in_place_recursion<I: Index, T: ComplexField>(
 	params: Spec<PartialPivLuParams, T>,
 ) -> usize {
 	let mut buf = row_major_leaf_buffer(A.rb(), end - start, &params.config);
-	lu_in_place_recursion_imp(A, start, end, trans, par, params, &mut buf, 0)
+	lu_in_place_recursion_imp(
+		A, start, end, trans, par, params, &mut buf, 0, false,
+	)
 }
 
 /// Width of a node's left half: half of it, rounded up to a multiple of 16 (of the next power of
@@ -579,6 +797,100 @@ fn lookahead_pays(
 		> far_macs
 }
 
+/// Widths of the panel group the step model offers, the leader included (1: the
+/// leader alone).
+const PANEL_GROUPS: [usize; 6] = [1, 2, 4, 8, 16, 32];
+/// Cost of one column's barrier on a panel group, per `1 + log2(a)`, ns. QR's
+/// `PANEL_TEAM` is one ratio of the panel's serial time because a QR panel is
+/// blocks of work between a few syncs; an LU panel syncs once per column, so
+/// its time on `a` members is `P(1) / a` plus that sync: `P(a) = P(1) / a +
+/// cols * PANEL_SYNC_NS * (1 + log2 a)`. Measured with
+/// `tests::panel_speedup_probe` (evo, Ryzen AI 9 HX 470, one L3 domain, 8
+/// threads, `f64`, 64 columns, median of 100), ms:
+///
+/// | rows | a = 1 | 2     | 4     | 8     |
+/// |------|-------|-------|-------|-------|
+/// | 1024 | 0.217 | 0.163 | 0.136 | 0.155 |
+/// | 2048 | 0.446 | 0.268 | 0.177 | 0.163 |
+/// | 4096 | 0.878 | 0.495 | 0.283 | 0.203 |
+/// | 8192 | 1.842 | 0.981 | 0.534 | 0.312 |
+///
+/// i.e. 55, 80 and 100 us over `P(1) / a` at 2, 4 and 8 members: 0.45 us per
+/// column and level.
+const PANEL_SYNC_NS: f64 = 450.0;
+
+/// The panel group of a look-ahead step on `p = par.degree()` participants:
+/// `Some(1)` is the leader alone (the look-ahead of #239, gated by
+/// [`lookahead_pays`]), `Some(a)` a group of `a` members that factors the panel
+/// together, `None` no look-ahead. The step model of QR's
+/// `cost::lookahead_width`: one step either runs the panel on the leader and
+/// then the far product on the team, `P(1) + F / p`, or the panel on `a`
+/// members next to the far product on the other `p - a`, `max(P(a), F / (p -
+/// a))` plus one split, with `P(1)` and `F` serial estimates at the
+/// product's rate ([`LOOKAHEAD_PANEL_COST`] for the panel) and `P(a)` from
+/// [`PANEL_SYNC_NS`]. A group is offered from 8 participants on and only when
+/// it beats the leader alone. `forced` (tests, `0` for the model) takes that
+/// group width whatever the model says.
+fn lookahead_group<T: ComplexField>(
+	par: &Par,
+	rows: usize,
+	panel: usize,
+	far_cols: usize,
+	b: usize,
+	forced: usize,
+) -> Option<usize> {
+	let p = par.degree();
+	if p < 2 {
+		return None;
+	}
+	if forced != 0 {
+		return Some(Ord::min(forced, p - 1));
+	}
+	let one = lookahead_pays(rows, panel, far_cols, b, p).then_some(1);
+	if p < 8 {
+		return one;
+	}
+	let ns = gemm_ns_per_mac::<T>();
+	let panel_macs = rows.saturating_mul(panel).saturating_mul(panel) / 2;
+	let panel_1 =
+		serial_time(LOOKAHEAD_PANEL_COST.saturating_mul(panel_macs), ns)
+			.as_secs_f64();
+	let far = serial_time(rows.saturating_mul(far_cols).saturating_mul(b), ns)
+		.as_secs_f64();
+	let split = par
+		.shape()
+		.dispatch_cost(core::num::NonZeroUsize::new(p).unwrap())
+		.as_secs_f64();
+	let panel_on = |a: usize| {
+		if a == 1 {
+			panel_1
+		} else {
+			panel_1 / a as f64
+				+ panel as f64
+					* PANEL_SYNC_NS
+					* 1e-9
+					* (1.0 + (a as f64).log2())
+		}
+	};
+	let overlapped =
+		|a: usize| f64::max(panel_on(a), far / (p - a) as f64) + split;
+	let mut best: Option<(usize, f64)> = None;
+	for a in PANEL_GROUPS {
+		if a > 1 && a < p && best.is_none_or(|(_, c)| overlapped(a) < c) {
+			best = Some((a, overlapped(a)));
+		}
+	}
+	let sequential = panel_1 + far / p as f64;
+	match best {
+		Some((a, c))
+			if c < sequential && (one.is_none() || c < overlapped(1)) =>
+		{
+			Some(a)
+		},
+		_ => one,
+	}
+}
+
 /// Test-only control of the look-ahead, carried by one call's [`PartialPivLuParams`] so that
 /// concurrent tests cannot see each other: `off` takes the no-look-ahead branch at every level
 /// (the same call otherwise), and `ran` counts the levels of *this* call that looked ahead. The
@@ -589,6 +901,10 @@ fn lookahead_pays(
 pub(crate) struct LookaheadProbe {
 	pub(crate) off: bool,
 	pub(crate) ran: Option<&'static core::sync::atomic::AtomicUsize>,
+	/// the panel group width of every look-ahead (0: the step model)
+	pub(crate) group: usize,
+	/// counts the leaves of *this* call that a panel group factored together
+	pub(crate) leaf: Option<&'static core::sync::atomic::AtomicUsize>,
 }
 
 /// The first panel of the right child of a node (`right` columns): the first node on its leftmost
@@ -628,6 +944,7 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 	params: Spec<PartialPivLuParams, T>,
 	leaf_buf: &mut [T],
 	done: usize,
+	in_panel: bool,
 ) -> usize {
 	let params = params.config;
 	let mut A = A;
@@ -644,6 +961,24 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 			return lu_in_place_unblocked_row_major(
 				A, start, end, trans, leaf_buf,
 			);
+		}
+		// the panel group of a look-ahead runs the leaf together; anywhere else
+		// the leaf is the caller's alone
+		#[cfg(feature = "threadteam")]
+		if in_panel && par.degree() >= 2 {
+			if let Some(count) = lu_in_place_unblocked_team(
+				A.rb_mut(),
+				start,
+				end,
+				trans,
+				par.reborrow(),
+			) {
+				#[cfg(test)]
+				if let Some(ran) = params.lookahead_probe.leaf {
+					ran.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+				}
+				return count;
+			}
 		}
 		return lu_in_place_unblocked(A, start, end, trans);
 	}
@@ -663,6 +998,7 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 		params.into(),
 		leaf_buf,
 		done,
+		in_panel,
 	);
 	{
 		let mut A = A.rb_mut().get_mut(.., start..end);
@@ -728,11 +1064,30 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 			let lookahead_off = params.lookahead_probe.off;
 			#[cfg(not(test))]
 			let lookahead_off = false;
-			if panel == 0
+			// a panel group's own recursion never looks ahead again (its right
+			// children are at most `LOOKAHEAD_PANEL` wide unless the caller
+			// raised the leaf threshold)
+			let group = if panel == 0
 				|| lookahead_off
+				|| in_panel
 				|| p < LOOKAHEAD_MIN_WIDTH
-				|| !lookahead_pays(rows1, panel, cols1 - panel, b, p)
 			{
+				None
+			} else {
+				#[cfg(test)]
+				let forced = params.lookahead_probe.group;
+				#[cfg(not(test))]
+				let forced = 0;
+				lookahead_group::<T>(
+					&par_here,
+					rows1,
+					panel,
+					cols1 - panel,
+					b,
+					forced,
+				)
+			};
+			let Some(group) = group else {
 				linalg::matmul::matmul(
 					A11.rb_mut(),
 					Accum::Add,
@@ -742,7 +1097,7 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 					par_here,
 				);
 				return;
-			}
+			};
 			// Look-ahead: the right child starts with its first panel, which needs only the
 			// columns of this product that it covers. Those are updated first; then the leader
 			// factors the panel alone while the other members update the rest, which the right
@@ -768,16 +1123,21 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 			);
 			let panel_trans = &mut right_trans[..panel];
 			let leaf_buf = &mut *leaf_buf;
-			let factor_panel = |_: Par| {
+			// the panel runs on the `group` members the model gave it (a group
+			// of one is the leader alone, `Par::Seq`): each owns a block of the
+			// panel's rows in its leaves, and the levels between them run their
+			// solve and product on the group
+			let factor_panel = |par: Par| {
 				lu_in_place_recursion_imp(
 					near,
 					0,
 					panel,
 					panel_trans,
-					Par::Seq,
+					par,
 					params.into(),
 					leaf_buf,
 					0,
+					true,
 				);
 			};
 			let update_far = |par: Par| {
@@ -790,11 +1150,11 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 					par,
 				)
 			};
-			// the leader (child 0) takes the panel, the other members the far product
+			// the leader and its group (children 0) take the panel, the other members the far product
 			#[cfg(feature = "rayon")]
 			crate::utils::thread::join_sized(
 				par_here,
-				1,
+				group,
 				factor_panel,
 				update_far,
 			);
@@ -814,6 +1174,7 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 			params.into(),
 			leaf_buf,
 			done_right,
+			in_panel,
 		);
 	}
 	let swap = |mat: MatMut<'_, T>| apply_transpositions(mat, &trans[..n]);
@@ -1180,6 +1541,103 @@ mod tests {
 	use crate::utils::cost::{pays_at, rate, serial_time};
 	use crate::{Mat, assert, c32, c64};
 	use dyn_stack::MemBuffer;
+	/// How the panel speed-up behind [`PANEL_SYNC_NS`] was measured (tensor4all/colmat-rs#330): the
+	/// 64-column panel of a look-ahead step, `rows x 64`, factored by [`lu_in_place_recursion_imp`]
+	/// as the look-ahead runs it (`in_panel`) on a group of `a` members of a team of `TEAM` threads,
+	/// against the same `rows x 1024 x 64` product that the step overlaps it with, on the whole team.
+	/// Median of `N` timed calls (env), ms; `cargo test --release --lib panel_speedup_probe --
+	/// --ignored --nocapture`, with `TEAM`, `N` and `ROWS` (comma separated) set, under `taskset` for
+	/// the host's L3 layout. Not a test: it asserts nothing.
+	#[test]
+	#[ignore = "timing probe: prints the panel speed-up and the product time"]
+	fn panel_speedup_probe() {
+		let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+		let team: usize = env("TEAM", "8").parse().unwrap();
+		let n: usize = env("N", "100").parse().unwrap();
+		let rows: alloc::vec::Vec<usize> = env("ROWS", "1024,2048,4096,8192")
+			.split(',')
+			.map(|v| v.parse().unwrap())
+			.collect();
+		let median = |mut v: alloc::vec::Vec<f64>| {
+			v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+			v[v.len() / 2]
+		};
+		crate::team::with_team(team, |mut par| {
+			for &m in &rows {
+				let rng = &mut StdRng::seed_from_u64(0);
+				let A = CwiseMatDistribution {
+					nrows: m,
+					ncols: 64,
+					dist: StandardNormal,
+				}
+				.rand::<Mat<f64>>(rng);
+				let mut groups = alloc::vec![1usize];
+				let mut a = 2;
+				while a <= team {
+					groups.push(a);
+					a *= 2;
+				}
+				let mut line = alloc::format!("rows {m}: panel ms by group");
+				for &a in &groups {
+					let mut times = alloc::vec::Vec::new();
+					for _ in 0..n + 5 {
+						let mut W = A.clone();
+						let mut trans = alloc::vec![0usize; 64];
+						let t = std::time::Instant::now();
+						crate::utils::thread::with_width(
+							par.reborrow(),
+							a,
+							|par| {
+								lu_in_place_recursion_imp(
+									W.as_mut(),
+									0,
+									64,
+									&mut trans,
+									par,
+									Spec::<PartialPivLuParams, f64>::new(
+										auto!(f64),
+									),
+									&mut [],
+									0,
+									true,
+								)
+							},
+						);
+						times.push(t.elapsed().as_secs_f64() * 1e3);
+					}
+					times.drain(..5);
+					line += &alloc::format!(" a={a}: {:.4}", median(times));
+				}
+				// the product the step overlaps it with: rows x far x 64 on the
+				// whole team
+				let far = 1024;
+				let L =
+					Mat::<f64>::from_fn(m, 64, |i, j| (i + j) as f64 * 1e-6);
+				let U =
+					Mat::<f64>::from_fn(64, far, |i, j| (i * j) as f64 * 1e-6);
+				let mut C = Mat::<f64>::zeros(m, far);
+				let mut times = alloc::vec::Vec::new();
+				for _ in 0..n + 5 {
+					let t = std::time::Instant::now();
+					linalg::matmul::matmul(
+						C.as_mut(),
+						Accum::Add,
+						L.as_ref(),
+						U.as_ref(),
+						-1.0,
+						par.reborrow(),
+					);
+					times.push(t.elapsed().as_secs_f64() * 1e3);
+				}
+				times.drain(..5);
+				line += &alloc::format!(
+					" | product {m}x{far}x64 on {team}: {:.4}",
+					median(times)
+				);
+				std::println!("{line}");
+			}
+		});
+	}
 	/// `perf-warn`: contiguous column-major and row-major inputs are the two
 	/// recommended layouts, so the warning fires only for a matrix that is
 	/// neither. The predicate this replaced warned on every row-major one.

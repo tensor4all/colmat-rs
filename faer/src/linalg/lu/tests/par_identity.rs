@@ -195,7 +195,23 @@ fn lookahead_run(
 	recursion_threshold: Option<usize>,
 	lookahead: bool,
 ) -> (Mat<Scalar>, alloc::vec::Vec<usize>, usize, usize) {
+	let (a, p, t, ran, _) =
+		lookahead_run_group(a, par, recursion_threshold, lookahead, 0);
+	(a, p, t, ran)
+}
+
+/// [`lookahead_run`] with the panel group width of every look-ahead forced to `group` (0: the step
+/// model), and the number of leaves a panel group factored together as a fifth result.
+fn lookahead_run_group(
+	a: MatMut<'_, Scalar>,
+	par: Par,
+	recursion_threshold: Option<usize>,
+	lookahead: bool,
+	group: usize,
+) -> (Mat<Scalar>, alloc::vec::Vec<usize>, usize, usize, usize) {
 	use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+	let leaf: &'static AtomicUsize =
+		alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicUsize::new(0)));
 	let (m, n) = a.shape();
 	// one counter per call; leaked so that the `Copy` params can carry it (a few bytes per call)
 	let ran: &'static AtomicUsize =
@@ -210,6 +226,8 @@ fn lookahead_run(
 	config.lookahead_probe = pp::factor::LookaheadProbe {
 		off: !lookahead,
 		ran: Some(ran),
+		group,
+		leaf: Some(leaf),
 	};
 	let params = Spec::new(config);
 	let req = pp::factor::lu_in_place_scratch::<usize, Scalar>(
@@ -229,7 +247,13 @@ fn lookahead_run(
 		MemStack::new(&mut mem),
 		params,
 	);
-	(a.rb().to_owned(), p, info.transposition_count, ran.load(Relaxed))
+	(
+		a.rb().to_owned(),
+		p,
+		info.transposition_count,
+		ran.load(Relaxed),
+		leaf.load(Relaxed),
+	)
 }
 
 /// Bound on how far the look-ahead-on factor may be from the look-ahead-off one: the LAPACK test
@@ -379,5 +403,60 @@ fn lookahead_with_raised_threshold_does_not_change_the_factorization() {
 				"{tag}: the look-ahead did not run in this call"
 			);
 		});
+	}
+}
+
+/// The panel group of the look-ahead (tensor4all/colmat-rs#330): the next panel is factored by `a`
+/// members that each own a block of its rows, with the pivot search of a column a max-location
+/// reduction across the group and one barrier per column. The pivot is the first row of the
+/// column's largest modulus whatever the blocks, and the scaling and the rank-one update are the
+/// serial leaf's per-element operations, so this is held to more than the ratio: the permutation
+/// and **every bit of the factor** equal those of the same call with the panel on the leader alone
+/// (`group = 1`), at every width and shape. Real types run the group's leaf (the count must be
+/// positive there); the complex ones take the serial leaf and must still agree.
+#[test]
+fn panel_group_is_bit_identical_to_the_leader_alone() {
+	// tall shapes so that every member owns `TEAM_LEAF_MIN_ROWS` rows of a leaf
+	for &(m, n) in &[(1024usize, 600usize), (700, 700), (2048, 520), (1100, 1100)] {
+		let a = lookahead_fixture(Ord::max(m, n)).get(..m, ..n).to_owned();
+		for width in [8usize, 16] {
+			crate::team::with_team(width, |mut par| {
+				let alone = lookahead_run_group(
+					a.clone().as_mut(),
+					par.reborrow(),
+					None,
+					true,
+					1,
+				);
+				core::assert!(alone.3 > 0, "{m}x{n} w={width}: no look-ahead");
+				core::assert_eq!(alone.4, 0);
+				for group in [2usize, 4, 7] {
+					let g = lookahead_run_group(
+						a.clone().as_mut(),
+						par.reborrow(),
+						None,
+						true,
+						group,
+					);
+					let tag = alloc::format!(
+						"{m}x{n} width={width} group={group}"
+					);
+					core::assert!(g.3 > 0, "{tag}: no look-ahead");
+					if Scalar::IS_REAL {
+						core::assert!(
+							g.4 > 0,
+							"{tag}: the group's leaf did not run"
+						);
+					}
+					core::assert_eq!(g.1, alone.1, "{tag}: permutation");
+					core::assert_eq!(g.2, alone.2, "{tag}: transpositions");
+					core::assert_eq!(
+						factor_bits(g.0.as_ref()),
+						factor_bits(alone.0.as_ref()),
+						"{tag}: factor bits"
+					);
+				}
+			});
+		}
 	}
 }
