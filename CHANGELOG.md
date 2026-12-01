@@ -4,6 +4,12 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Build
 
+- `threadteam` 0.6.0 -> 0.6.1 (`faer`, `faer-ffi`, `Cargo.lock`). A patch release, API compatible. It
+  changes the resident-transfer row of `TransferRate::for_class` from 41 to 43 ns/KiB (the width
+  chosen can change on host classes other than `aarch64-apple`), holds the leader's pin for the life
+  of the team token, and no longer writes a reserved member's spin budget on a mint where the value
+  did not change. Numbers taken on 0.6.0 are not those of 0.6.1 (tensor4all/colmat-benchmark#143).
+
 - Without `std`, an `x86_64` build with `avx2`, `fma` or `avx512f` enabled at compile time is
   refused (`compile_error!`) unless the feature `assume-target-is-the-build-host` is on: the
   host class is the build's target features there, so such a binary is only valid on the machine
