@@ -68,6 +68,12 @@ upstream `faer`.
   rebase cost; nothing was filed upstream (deferred-feedback rule).
   Evidence: `faer/tests/error_traits.rs`, the CG regression test; no performance claim.
 
+- EXPERIMENT: in-place self-adjoint EVD, `self_adjoint_evd_in_place` and
+  `self_adjoint_evd_in_place_scratch` ([#344](https://github.com/tensor4all/colmat-rs/issues/344)).
+  It reads the selected `Side`, computes into an internal workspace, and copies
+  the eigenvectors back only on success; a failure leaves `a` unchanged. The
+  facade use case is LAPACK `?syevd(jobz='V')`, which must overwrite `A`.
+
 - EXPERIMENT: packed QL and RQ factorizations, `linalg::ql::no_pivoting` and
   `linalg::rq::no_pivoting` (`_in_place` kernel, the QR/LQ scratch query for the
   same shape, `Par`,
