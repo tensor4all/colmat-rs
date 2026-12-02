@@ -633,6 +633,99 @@ pub fn self_adjoint_evd<T: ComplexField>(
 	}
 	Ok(())
 }
+/// computes the workspace required by [`self_adjoint_evd_in_place`].
+pub fn self_adjoint_evd_in_place_scratch<T: ComplexField>(
+	dim: usize,
+	side: Side,
+	par: ParShape,
+	params: Spec<SelfAdjointEvdParams, T>,
+) -> StackReq {
+	let mut req = self_adjoint_evd_scratch::<T>(
+		dim,
+		ComputeEigenvectors::Yes,
+		par,
+		params,
+	)
+	.and(temp_mat_scratch::<T>(dim, dim));
+	if matches!(side, Side::Upper) {
+		req = req.and(temp_mat_scratch::<T>(dim, dim));
+	}
+	req
+}
+/// computes a self-adjoint matrix's eigendecomposition and writes the
+/// eigenvectors back into the input matrix.
+///
+/// Only the triangle selected by `side` is read.  On success `a` is overwritten
+/// with the full eigenvector matrix (the other triangle is overwritten as well),
+/// and `s` contains the eigenvalues.  The eigenvectors have the same ordering
+/// and normalization as [`self_adjoint_evd`].
+///
+/// # Errors
+///
+/// Returns [`EvdError::NoConvergence`] if the iteration does not converge or if
+/// the selected triangle contains a non-finite value.  In that case `a` is left
+/// unchanged.
+///
+/// # Panics
+///
+/// Panics if `a` is not square, if `s` does not have length `a.nrows()`, or if
+/// the workspace is smaller than [`self_adjoint_evd_in_place_scratch`].
+#[track_caller]
+pub fn self_adjoint_evd_in_place<T: ComplexField>(
+	mut a: MatMut<'_, T>,
+	side: Side,
+	s: DiagMut<'_, T>,
+	par: Par,
+	stack: &mut MemStack,
+	params: Spec<SelfAdjointEvdParams, T>,
+) -> Result<(), EvdError> {
+	let n = a.nrows();
+	assert!(all(a.nrows() == a.ncols(), s.dim() == n));
+	if n == 0 {
+		return Ok(());
+	}
+	// The failure contract is "a is unchanged".  Check the selected triangle
+	// before any work so a non-finite input cannot leak into a.
+	match side {
+		Side::Lower => {
+			for j in 0..n {
+				for i in j..n {
+					if !a[(i, j)].is_finite() {
+						return Err(EvdError::NoConvergence);
+					}
+				}
+			}
+		},
+		Side::Upper => {
+			for j in 0..n {
+				for i in 0..=j {
+					if !a[(i, j)].is_finite() {
+						return Err(EvdError::NoConvergence);
+					}
+				}
+			}
+		},
+	}
+	let (mut u, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
+	let mut u = u.as_mat_mut();
+	match side {
+		Side::Lower => {
+			self_adjoint_evd(a.rb(), s, Some(u.rb_mut()), par, stack, params)?;
+		},
+		Side::Upper => {
+			let (mut h, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
+			let mut h = h.as_mat_mut();
+			for j in 0..n {
+				for i in j..n {
+					h[(i, j)] = a[(j, i)].conj();
+				}
+			}
+			self_adjoint_evd(h.rb(), s, Some(u.rb_mut()), par, stack, params)?;
+		},
+	}
+	a.copy_from(u.rb());
+	Ok(())
+}
 /// computes the layout of the workspace required to compute a self-adjoint
 /// matrix's pseudoinverse, given the eigendecomposition
 pub fn pseudoinverse_from_self_adjoint_evd_scratch<T: ComplexField>(

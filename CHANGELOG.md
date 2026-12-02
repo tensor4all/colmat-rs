@@ -118,6 +118,12 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Added
 
+- In-place self-adjoint EVD, `self_adjoint_evd_in_place` and
+  `self_adjoint_evd_in_place_scratch` (#344). The new entry point reads only the
+  requested `Side`, writes the full eigenvector matrix back into `a`, and leaves
+  `a` unchanged on `EvdError::NoConvergence` (including non-finite input).
+  Tests cover f64 and c64, both sides, and the failure path.
+
 - Polar decomposition, `linalg::polar` (#60): `left_polar` (`A = W P`, `m >= n`) and
   `right_polar` (`A = P W^H`, `m <= n`) with the conventions of MatrixAlgebraKit.jl, exact
   scratch queries and `Par`, for f32, f64, c32 and c64. `PolarParams::method` selects the thin
