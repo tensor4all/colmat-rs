@@ -64,6 +64,12 @@ The non-finite pre-scan is intentionally kept: it gives an O(n^2) early exit
 without entering the solver, and it is covered by a test that checks the input
 bytes are unchanged.
 
+The four supported scalars (f32/f64/c32/c64) are `Copy` and have no drop glue.
+For completeness, `core::mem::needs_drop::<T>()` selects a `temp_mat_uninit`
+owner (initialized with NaNs, dropped at the end of the branch) for a
+resource-owning scalar; no supported scalar exercises that branch in the test
+suite.
+
 ## Tests
 
 `faer/tests/self_adjoint_evd_in_place.rs`:
