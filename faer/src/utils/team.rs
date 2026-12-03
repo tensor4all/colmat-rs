@@ -922,7 +922,7 @@ pub(crate) unsafe fn mixed_gemm_tiled<
 	rhs: *const Rhs,
 	rhs_cs: isize,
 	rhs_rs: isize,
-	beta: f64,
+	alpha: f64,
 ) where
 	(Lhs, Rhs): gemm::MixedRealGemmToF64,
 {
@@ -946,7 +946,7 @@ pub(crate) unsafe fn mixed_gemm_tiled<
 			rhs_cs,
 			rhs_rs,
 			if read_dst { 1.0 } else { 0.0 },
-			beta,
+			alpha,
 			gemm::Parallelism::None,
 		)
 	};

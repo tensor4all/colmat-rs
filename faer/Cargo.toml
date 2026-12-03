@@ -49,9 +49,9 @@ colmat-traits = { path = "../faer-traits", version = "0.25.0", default-features 
 # at run time on macOS >= 26 + FEAT_SME (+ FEAT_SME_F64F64 / FEAT_SME_F32F32).
 #
 # Draft integration for #293 pins the exact companion commit that adds mixed real GEMM.
-# Replace this Git dependency and the matching dev-dependency below with the same released
-# t4a-gemm version after that change lands, before opening the colmat PR. The companion
-# also retains the >= 0.20.4 common-crate allocation fix described in #299.
+# The exact revision supports reproducible review; replace this Git dependency and the matching
+# dev-dependency below with the same released t4a-gemm version before colmat is merged or
+# published. The companion also retains the >= 0.20.4 common-crate allocation fix described in #299.
 gemm = { package = "t4a-gemm", git = "https://github.com/tensor4all/t4a-gemm.git", rev = "bbba8c43f8ac8653f700781b9a18232ee06e7aef", default-features = false }
 nano-gemm = { version = "0.2.2", default-features = false }
 

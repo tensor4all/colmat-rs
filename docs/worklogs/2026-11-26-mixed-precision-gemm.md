@@ -23,9 +23,11 @@
   block-size independent and sequential/team bitwise equality is not promised. Tests use naive `f64`
   and independent `fx128` references with tolerances. Exact cases separately cover early-product
   rounding and extreme `f32` values.
-- Develop and validate both repositories together, then open `t4a-gemm` first. After it is merged and
-  released, replace the draft Git pin with that release before opening colmat's PR. No crate is
-  published by this work, and no upstream-faer issue or PR is created.
+- Develop and validate both repositories together, then open `t4a-gemm` first. During colmat review,
+  retain the exact companion Git revision for reproducibility, following the convention used by
+  #189/#190. After `t4a-gemm` is released, replace the Git pin with that release and rerun focused
+  checks before colmat is merged or published. No crate is published by this work, and no
+  upstream-faer issue or PR is created.
 
 ## Verification conclusions and constraints
 
@@ -42,14 +44,14 @@ the host has no `pkg-config`; no dependency source or registry cache was edited.
   doctests, including both intentional unsupported-pair `compile_fail` examples, pass. The
   no-default-features `std` build and the existing zero-allocation parallel-region control pass,
   as do all nine mixed tests with `x86-v4`.
-- Full colmat validation passes on the integrated branch: 867 library tests with 162 existing
-  ignores, every integration-test target, and 99 doctests, with no failures. The review-corrected
-  companion head `bbba8c43f8ac8653f700781b9a18232ee06e7aef` also passes all nine downstream mixed
-  integration tests; the full colmat suite ran at the original companion head, and subsequent deltas
-  are style, sealing, diagnostics, and coverage-only.
+- Full colmat validation passes on the branch rebased onto `origin/main`
+  `923ef45b44bd449a9236cae60e39fa94378abdbb`, with companion head
+  `bbba8c43f8ac8653f700781b9a18232ee06e7aef`: 962 library tests with 191 existing ignores, every
+  integration-test target, and 106 doctests, with no failures. The mixed team helper's product-scale
+  parameter is named `alpha`, matching the public API rather than the low-level `beta` name.
 - Scoped clippy inspection passes after documenting the oracle helper's explicit eight-input
   context; no branch-introduced warning remains.
 - Non-x86 targets, Apple SME/AMX, wasm, and every SIMD path have not been executed. A feature build
   is not treated as proof that a particular instruction set ran.
 - No benchmark or performance-adoption result is claimed. The temporary Git revision must be
-  replaced by a released `t4a-gemm` version before the colmat PR is opened.
+  replaced by a released `t4a-gemm` version before colmat is merged or published.

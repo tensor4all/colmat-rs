@@ -37,8 +37,8 @@ upstream `faer`.
   team. Products and sums use `f64`; `alpha` and old output are each applied once. Results are not
   block-size independent. Unsupported types fail at compile time, and the internal dynamic dispatcher
   rejects before output mutation. Correctness/API only, no performance claim. Coordinated companion:
-  `t4a-gemm` `bbba8c43f8ac8653f700781b9a18232ee06e7aef`, to be replaced by a release before the
-  colmat PR. [Design](docs/design/mixed-precision-gemm.md); [decisions and verification](docs/worklogs/2026-11-26-mixed-precision-gemm.md).
+  `t4a-gemm` `bbba8c43f8ac8653f700781b9a18232ee06e7aef`, to be replaced by a release before
+  colmat is merged or published. [Design](docs/design/mixed-precision-gemm.md); [decisions and verification](docs/worklogs/2026-11-26-mixed-precision-gemm.md).
 
 - EXPERIMENT: packed QL and RQ factorizations, `linalg::ql::no_pivoting` and
   `linalg::rq::no_pivoting` (`_in_place` kernel, the QR/LQ scratch query for the
