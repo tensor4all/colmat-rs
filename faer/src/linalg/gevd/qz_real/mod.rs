@@ -472,7 +472,7 @@ fn hessenberg_to_qz_unblocked<T: RealField>(
 	alphai: ColMut<'_, T>,
 	beta: ColMut<'_, T>,
 	eigvals_only: bool,
-) {
+) -> bool {
 	let mut H = A;
 	let mut T = B;
 	let mut Q = Q;
@@ -481,6 +481,7 @@ fn hessenberg_to_qz_unblocked<T: RealField>(
 	let mut alphai = alphai;
 	let mut beta = beta;
 	let n = H.nrows();
+	let mut converged = ihi < ilo;
 	let one = one::<T>;
 	let zero = zero::<T>;
 	let half = from_f64::<T>(0.5);
@@ -763,6 +764,7 @@ fn hessenberg_to_qz_unblocked<T: RealField>(
 				beta[ilast] = T[(ilast, ilast)].copy();
 				ilast = ilast.wrapping_sub(1);
 				if ilast == usize::MAX || ilast < ilo {
+					converged = true;
 					break 'main_loop;
 				}
 				iiter = 0;
@@ -1052,6 +1054,7 @@ fn hessenberg_to_qz_unblocked<T: RealField>(
 				alphai[ilast] = -(&wi * &b2a) * &s1inv;
 				ilast = ifirst.wrapping_sub(1);
 				if ilast < ilo || ilast == usize::MAX {
+					converged = true;
 					break 'main_loop;
 				}
 				iiter = 0;
@@ -1113,6 +1116,7 @@ fn hessenberg_to_qz_unblocked<T: RealField>(
 			j += 2;
 		}
 	}
+	converged
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn double_shift_sweep<T: RealField>(
@@ -1531,6 +1535,38 @@ pub fn hessenberg_to_qz<T: RealField>(
 	params: GeneralizedSchurParams,
 	stack: &mut MemStack,
 ) {
+	_ = hessenberg_to_qz_converged(
+		A,
+		B,
+		Q_inout,
+		Z_inout,
+		alphar,
+		alphai,
+		beta,
+		eigenvectors,
+		par,
+		params,
+		stack,
+	);
+}
+/// [`hessenberg_to_qz`] reporting whether the iteration converged: `false` when
+/// it gave up with some block undeflated, in which case the `alphar`, `alphai`,
+/// `beta` values of that block are not valid (tensor4all/colmat-rs#357).
+#[track_caller]
+#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
+pub(super) fn hessenberg_to_qz_converged<T: RealField>(
+	A: MatMut<'_, T>,
+	B: MatMut<'_, T>,
+	Q_inout: Option<MatMut<'_, T>>,
+	Z_inout: Option<MatMut<'_, T>>,
+	alphar: ColMut<'_, T>,
+	alphai: ColMut<'_, T>,
+	beta: ColMut<'_, T>,
+	eigenvectors: linalg::evd::ComputeEigenvectors,
+	par: Par,
+	params: GeneralizedSchurParams,
+	stack: &mut MemStack,
+) -> bool {
 	let eigvals_only = eigenvectors == linalg::evd::ComputeEigenvectors::No;
 	let n = A.nrows();
 	let (Q_nrows, Q_ncols) = Q_inout
@@ -1552,7 +1588,7 @@ pub fn hessenberg_to_qz<T: RealField>(
 		Z_ncols == n,
 	));
 	if n == 0 {
-		return;
+		return true;
 	}
 	hessenberg_to_qz_blocked(
 		0,
@@ -1585,7 +1621,7 @@ fn hessenberg_to_qz_blocked<T: RealField>(
 	mut par: Par,
 	params: GeneralizedSchurParams,
 	stack: &mut MemStack,
-) {
+) -> bool {
 	let n = A.nrows();
 	let ulp = eps::<T>();
 	let safmin = min_positive::<T>();
@@ -1611,7 +1647,7 @@ fn hessenberg_to_qz_blocked<T: RealField>(
 	let itemp1 = (itemp1.saturating_sub(1) / 4) * 4 + 4;
 	let nbr = nsr + itemp1;
 	if n < nmin {
-		hessenberg_to_qz_unblocked(
+		return hessenberg_to_qz_unblocked(
 			ilo,
 			ihi,
 			A.rb_mut(),
@@ -1623,7 +1659,6 @@ fn hessenberg_to_qz_blocked<T: RealField>(
 			beta.rb_mut(),
 			eigvals_only,
 		);
-		return;
 	}
 	let nw_max = (n - 3) / 3;
 	let nw_max = nw_max + nw_max % 2;
@@ -1918,7 +1953,7 @@ fn hessenberg_to_qz_blocked<T: RealField>(
 		alphai.rb_mut(),
 		beta.rb_mut(),
 		eigvals_only,
-	);
+	)
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn laqz1<T: RealField>(

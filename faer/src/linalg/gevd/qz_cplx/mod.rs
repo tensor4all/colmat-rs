@@ -354,10 +354,22 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 					shift = &t1 - &rtdisc;
 				}
 			} else {
+				// stagnation: ten sweeps since the last deflation did not shrink
+				// the trailing subdiagonal below the (unchanged) tolerance. With a
+				// doubled eigenvalue the Wilkinson shift equals it and the sweeps
+				// only recycle rounding noise, so shift off it by a growing
+				// `sqrt(ulp)`-relative amount (#352).
+				let ad22 = H[(ilast, ilast)].mul_real(&ascale)
+					* T[(ilast, ilast)].mul_real(&bscale).recip();
+				let ad11 = H[(ilast - 1, ilast - 1)].mul_real(&ascale)
+					* T[(ilast - 1, ilast - 1)].mul_real(&bscale).recip();
+				let step =
+					one::<T>().mul_real(ulp.sqrt() * (ad11.abs() + ad22.abs()));
 				eshift = &eshift
 					+ H[(ilast, ilast - 1)].mul_real(&ascale)
-						* T[(ilast - 1, ilast - 1)].mul_real(&bscale).recip();
-				shift = eshift.copy();
+						* T[(ilast - 1, ilast - 1)].mul_real(&bscale).recip()
+					+ &step;
+				shift = &ad22 + &eshift;
 			}
 			let mut istart;
 			let mut ctemp;

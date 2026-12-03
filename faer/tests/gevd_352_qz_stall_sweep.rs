@@ -2,8 +2,10 @@
 //! eigenvalue, leaving `alpha = beta = 0` pairs while `GeneralizedEigen::new` returned `Ok`.
 //! The family is `A = N * B`, `B` unitary, `N = U diag(lambda) U^H` with every
 //! `lambda` doubled, so `lambda = alpha / beta` is known. A fixed-seed sweep (a
-//! hand-rolled generator, no RNG crate) counts the outcomes. The stall itself is not
-//! cured here: a stalling pencil must be reported as `Err(NoConvergence)`.
+//! hand-rolled generator, no RNG crate) counts the outcomes. A genuine give-up must
+//! be reported as `Err(NoConvergence)`, never `Ok` with a zero pair; the seeds that
+//! used to exhaust the iteration budget (n = 14, seeds 26 and 71) are pinned to
+//! converge with correct eigenvalues.
 use colmat::linalg::gevd::GevdError;
 use colmat::linalg::solvers::GeneralizedEigen;
 use colmat::{Mat, Par, c64};
@@ -65,6 +67,26 @@ fn matmul(a: &Mat<c64>, b: &Mat<c64>) -> Mat<c64> {
 fn sweep(n: usize, seeds: u64) -> (usize, usize, usize) {
 	let (mut silent, mut err, mut good) = (0, 0, 0);
 	for seed in 0..seeds {
+		match run_seed(n, seed) {
+			Outcome::Silent => silent += 1,
+			Outcome::NoConvergence => {
+				err += 1;
+				eprintln!("n = {n}: seed {seed} NoConvergence");
+			},
+			Outcome::Good => good += 1,
+		}
+	}
+	(silent, err, good)
+}
+
+enum Outcome {
+	Silent,
+	NoConvergence,
+	Good,
+}
+
+fn run_seed(n: usize, seed: u64) -> Outcome {
+	{
 		let mut rng = Lcg(0x352 ^ (seed << 8) ^ n as u64);
 		let lambda: Vec<c64> = (0..n / 2)
 			.flat_map(|_| {
@@ -78,7 +100,7 @@ fn sweep(n: usize, seeds: u64) -> (usize, usize, usize) {
 		let uh = Mat::from_fn(n, n, |i, j| u[(j, i)].conj());
 		let a = matmul(&matmul(&ud, &uh), &b);
 		match GeneralizedEigen::<f64>::new(a.as_ref(), b.as_ref(), Par::Seq) {
-			Err(GevdError::NoConvergence) => err += 1,
+			Err(GevdError::NoConvergence) => Outcome::NoConvergence,
 			Ok(e) => {
 				let pairs: Vec<(c64, c64)> = e
 					.S_a()
@@ -89,8 +111,7 @@ fn sweep(n: usize, seeds: u64) -> (usize, usize, usize) {
 					.collect();
 				let zero = c64::new(0.0, 0.0);
 				if pairs.iter().any(|(a, b)| *a == zero || *b == zero) {
-					silent += 1;
-					continue;
+					return Outcome::Silent;
 				}
 				// every pair is one of the doubled eigenvalues
 				for (alpha, beta) in pairs {
@@ -100,11 +121,10 @@ fn sweep(n: usize, seeds: u64) -> (usize, usize, usize) {
 						"n = {n}, seed {seed}: unexpected eigenvalue {l}"
 					);
 				}
-				good += 1;
+				Outcome::Good
 			},
 		}
 	}
-	(silent, err, good)
 }
 
 #[test]
@@ -116,5 +136,17 @@ fn doubled_eigenvalue_sweep_never_returns_ok_with_zero_pair() {
 		);
 		assert_eq!(silent, 0, "n = {n}: Ok with an alpha/beta pair exactly 0");
 		assert_eq!(silent + err + good, 300);
+	}
+}
+
+/// n = 14 seeds 26 and 71 stalled (iteration budget exhausted) before the
+/// stagnation-triggered exceptional shift of the unblocked complex QZ.
+#[test]
+fn previously_stalling_seeds_converge() {
+	for seed in [26, 71] {
+		assert!(
+			matches!(run_seed(14, seed), Outcome::Good),
+			"n = 14, seed {seed}: must converge to the doubled eigenvalues"
+		);
 	}
 }

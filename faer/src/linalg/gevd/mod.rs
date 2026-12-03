@@ -1915,7 +1915,7 @@ pub fn gevd_real<T: RealField>(
 		 par: Par,
 		 params: GeneralizedSchurParams,
 		 stack: &mut MemStack| {
-			qz_real::hessenberg_to_qz(
+			qz_real::hessenberg_to_qz_converged(
 				A,
 				B,
 				Q,
@@ -1927,8 +1927,7 @@ pub fn gevd_real<T: RealField>(
 				par,
 				params,
 				stack,
-			);
-			true
+			)
 		},
 		qz_to_gevd_real,
 	)
