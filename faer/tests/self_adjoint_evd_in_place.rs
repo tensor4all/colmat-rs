@@ -252,9 +252,68 @@ fn in_place_failure_leaves_a_unchanged() {
 	check_failure_f64(Side::Upper);
 }
 
+
+fn check_upper_c64(n: usize) {
+	let a0 = hermite_c64(n);
+	let params = Spec::<SelfAdjointEvdParams, c64>::default();
+	let mut a = Mat::<c64>::zeros(n, n);
+	for j in 0..n {
+		for i in 0..=j {
+			a[(i, j)] = a0[(i, j)];
+		}
+	}
+	for j in 0..n {
+		for i in j + 1..n {
+			a[(i, j)] = c64::new(f64::NAN, f64::NAN);
+		}
+	}
+	let mut s = Diag::<c64>::zeros(n);
+	let mut mem = MemBuffer::new(self_adjoint_evd_in_place_scratch::<c64>(
+		n,
+		Side::Upper,
+		Par::Seq.shape(),
+		params,
+	));
+	self_adjoint_evd_in_place(
+		a.as_mut(),
+		Side::Upper,
+		s.as_mut(),
+		Par::Seq,
+		MemStack::new(&mut mem),
+		params,
+	)
+	.unwrap();
+	for j in 0..n {
+		for i in 0..n {
+			let mut acc = c64::new(0.0, 0.0);
+			for k in 0..n {
+				acc += a0[(i, k)] * a[(k, j)];
+			}
+			assert!((acc - s[j] * a[(i, j)]).norm() < 1e-12);
+		}
+	}
+	for i in 0..n {
+		for j in 0..n {
+			let mut acc = c64::new(0.0, 0.0);
+			for k in 0..n {
+				acc += a[(k, i)].conj() * a[(k, j)];
+			}
+			let want = if i == j { 1.0 } else { 0.0 };
+			assert!((acc - c64::new(want, 0.0)).norm() < 1e-12);
+		}
+	}
+}
+
 #[test]
 fn in_place_lower_c64() {
 	for n in [1, 5, 32] {
 		check_c64(n);
+	}
+}
+
+#[test]
+fn in_place_upper_c64() {
+	for n in [1, 5, 32] {
+		check_upper_c64(n);
 	}
 }
