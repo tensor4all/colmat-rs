@@ -585,7 +585,8 @@ pub mod trace {
 	pub static N_TASKS_MODE: core::sync::atomic::AtomicUsize =
 		core::sync::atomic::AtomicUsize::new(0);
 	/// The split of a team's product into a lower triangle, for probes (faer#160): 0 equal-area
-	/// column ranges, one sequential kernel call per participant; 1 the kernel's own tile split.
+	/// column ranges, one flat section per call; 1 the fallback split (the x86 kernel's own tile
+	/// split, or recursive `join_raw` elsewhere).
 	pub static LOWER_SPLIT: core::sync::atomic::AtomicUsize =
 		core::sync::atomic::AtomicUsize::new(0);
 	static ON: AtomicBool = AtomicBool::new(false);

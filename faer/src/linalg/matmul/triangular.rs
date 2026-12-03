@@ -93,8 +93,8 @@ macro_rules! stack_mat_16x16 {
 		let mut $name = $name.as_mat_mut().subrows_mut($offset, $n);
 		if $cs.unsigned_abs() == 1 {
 			$name = $name.transpose_mut();
-			if $cs == 1 {
-				$name = $name.transpose_mut().reverse_cols_mut();
+			if $cs == -1 {
+				$name = $name.reverse_cols_mut();
 			}
 		} else if $rs == -1 {
 			$name = $name.reverse_rows_mut();
@@ -610,8 +610,8 @@ fn upper_x_lower_into_lower_impl_unchecked<'N, T: ComplexField>(
 }
 /// Whether a team's product into a lower triangle is cut by area
 /// (`utils::partition::lower_area_split`); probes can switch back to the
-/// kernel's own split (`cost::trace::LOWER_SPLIT`, 1).
-#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
+/// fallback split (`cost::trace::LOWER_SPLIT`, 1).
+#[cfg(feature = "threadteam")]
 #[inline]
 fn lower_by_area() -> bool {
 	#[cfg(feature = "par-trace")]
@@ -626,6 +626,148 @@ fn lower_by_area() -> bool {
 	}
 }
 
+/// Generic equal-area lower-triangular product on a held team: one flat section
+/// across `width` participants, each computing its diagonal lower triangle and
+/// strict-lower rectangle sequentially. Returns `true` if dispatched, `false`
+/// when the work is too small and should run sequentially.
+#[cfg(feature = "threadteam")]
+#[allow(clippy::too_many_arguments)]
+fn mat_x_mat_into_lower_by_area<T: ComplexField>(
+	dst: MatMut<'_, T>,
+	beta: Accum,
+	skip_diag: bool,
+	lhs: MatRef<'_, T>,
+	rhs: MatRef<'_, T>,
+	alpha: &T,
+	conj_lhs: Conj,
+	conj_rhs: Conj,
+	team: threadteam::TeamExec<'_>,
+	allow_nano: bool,
+) -> bool {
+	let n = dst.nrows();
+	let m = if skip_diag { n.saturating_sub(1) } else { n };
+	let k = lhs.ncols();
+	if m <= 16 || k == 0 {
+		return false;
+	}
+	let max_parts = crate::utils::partition::lower_area_parts(m, m, 8);
+	if max_parts < 2 {
+		return false;
+	}
+	let estimate = crate::utils::cost::serial_time(
+		m.saturating_mul(m).saturating_mul(k) / 2,
+		crate::utils::cost::gemm_ns_per_mac::<T>(),
+	);
+	let width =
+		crate::utils::cost::par_width_team(&team, estimate, 1, max_parts);
+	if width < 2 {
+		return false;
+	}
+	let (dst_sub, lhs_sub, rhs_sub) = if skip_diag {
+		(
+			dst.submatrix_mut(1, 0, m, m),
+			lhs.submatrix(1, 0, m, k),
+			rhs.submatrix(0, 0, k, m),
+		)
+	} else {
+		(dst, lhs, rhs)
+	};
+	let (drs, dcs) = (dst_sub.row_stride(), dst_sub.col_stride());
+	let (lrs, lcs) = (lhs_sub.row_stride(), lhs_sub.col_stride());
+	let (rrs, rcs) = (rhs_sub.row_stride(), rhs_sub.col_stride());
+	let dptr = crate::utils::thread::Ptr(dst_sub.as_ptr_mut());
+	let lptr = crate::utils::thread::Ptr(lhs_sub.as_ptr() as *mut T);
+	let rptr = crate::utils::thread::Ptr(rhs_sub.as_ptr() as *mut T);
+	if width < team.size().get() {
+		crate::utils::team::note_width(width);
+	}
+	crate::utils::team::stats::bump(
+		&crate::utils::team::stats::GEMM_LOWER_BY_AREA,
+	);
+	crate::utils::team::run(team, width, &|i, parts| {
+		let split =
+			|j| crate::utils::partition::lower_area_split(m, m, j, parts, 8);
+		let (c0, c1) = (split(i), split(i + 1));
+		if c0 >= c1 {
+			return;
+		}
+		let w = c1 - c0;
+		let rem = m - c1;
+		let (dptr, lptr, rptr) = (dptr, lptr, rptr);
+		// SAFETY: column ranges `c0..c1` are pairwise disjoint across
+		// participants, `dst_diag` (`c0..c1`) and `dst_rect` (`c1..m`) are
+		// disjoint within a participant, and `lhs`/`rhs` are only read.
+		unsafe {
+			let dst_diag = MatMut::<T, usize, usize>::from_raw_parts_mut(
+				dptr.0
+					.wrapping_offset(c0 as isize * drs + c0 as isize * dcs),
+				w,
+				w,
+				drs,
+				dcs,
+			);
+			let lhs_diag = MatRef::<T, usize, usize>::from_raw_parts(
+				lptr.0.wrapping_offset(c0 as isize * lrs),
+				w,
+				k,
+				lrs,
+				lcs,
+			);
+			let rhs_strip = MatRef::<T, usize, usize>::from_raw_parts(
+				rptr.0.wrapping_offset(c0 as isize * rcs),
+				k,
+				w,
+				rrs,
+				rcs,
+			);
+			with_dim!(W, w);
+			with_dim!(K_DIM, k);
+			mat_x_mat_into_lower_rec(
+				dst_diag.as_shape_mut(W, W),
+				beta,
+				false,
+				lhs_diag.as_shape(W, K_DIM),
+				rhs_strip.as_shape(K_DIM, W),
+				alpha,
+				conj_lhs,
+				conj_rhs,
+				Par::Seq,
+				allow_nano,
+			);
+			if rem > 0 {
+				let dst_rect = MatMut::<T, usize, usize>::from_raw_parts_mut(
+					dptr.0
+						.wrapping_offset(c1 as isize * drs + c0 as isize * dcs),
+					rem,
+					w,
+					drs,
+					dcs,
+				);
+				let lhs_rect = MatRef::<T, usize, usize>::from_raw_parts(
+					lptr.0.wrapping_offset(c1 as isize * lrs),
+					rem,
+					k,
+					lrs,
+					lcs,
+				);
+				with_dim!(REM, rem);
+				super::matmul_imp(
+					dst_rect.as_shape_mut(REM, W),
+					beta,
+					lhs_rect.as_shape(REM, K_DIM),
+					conj_lhs,
+					rhs_strip.as_shape(K_DIM, W),
+					conj_rhs,
+					alpha,
+					Par::Seq,
+					allow_nano,
+				);
+			}
+		}
+	});
+	true
+}
+
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 	dst: MatMut<'_, T, Dim<'N>, Dim<'N>>,
@@ -638,22 +780,12 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 	conj_rhs: Conj,
 	par: Par,
 ) {
-	// Two sections per level (the outer join and the join nested in its second half); the
-	// unit is a multiply-add of the product into one triangle, `n*n*k/2`, at the GEMM rate.
-	let pays = crate::utils::cost::join_pays::<T>(
-		&par,
-		dst.nrows()
-			.unbound()
-			.saturating_mul(dst.nrows().unbound())
-			.saturating_mul(lhs.ncols().unbound())
-			/ 2,
-		crate::utils::cost::rate::gemm_mac(),
-		2,
-	);
 	// On x86_64 the `private_gemm_x86` kernel does the product into the triangle. A `Team` token
-	// runs it on its own members (`Fork` of the team), gated by the kernel's two sections at the
-	// width `width_for` chooses; Seq hands it the degree. Without the kernel (other
-	// targets, other dtypes) a team that pays runs the recursion below on the team.
+	// cuts it into equal-area column ranges (or runs the kernel's own `Fork` when `LOWER_SPLIT`
+	// requests it); Seq hands it the degree. Without the x86 kernel (other targets, other dtypes)
+	// a `Team` token cuts the triangle into the same equal-area column ranges in one flat section,
+	// with each participant computing its diagonal lower triangle and strict-lower rectangle
+	// sequentially (falling back to the `join_raw` recursion below when `LOWER_SPLIT` requests it).
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	if const {
 		T::IS_NATIVE_F64
@@ -854,7 +986,73 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 	debug_assert!(dst.nrows() == lhs.nrows());
 	debug_assert!(dst.ncols() == rhs.ncols());
 	debug_assert!(lhs.ncols() == rhs.nrows());
-	let par = if pays { par } else { Par::Seq };
+	// Decide once per outer product whether small leaves may use `nano_gemm`
+	// (matching plain `matmul_imp`, whose `gemm_tiled` keeps `gemm::gemm` for
+	// every tile once the outer product exceeds `NANO_GEMM_THRESHOLD`). This
+	// keeps diagonal corners of equal-area strips on the same kernel as
+	// sequential recursion.
+	let allow_nano = n.saturating_mul(n).saturating_mul(lhs.ncols().unbound())
+		<= super::NANO_GEMM_THRESHOLD;
+	#[cfg(feature = "threadteam")]
+	let (dst, par) = if let Par::Team(team) = par {
+		if lower_by_area() {
+			let mut dst = dst;
+			if mat_x_mat_into_lower_by_area(
+				dst.rb_mut().as_dyn_mut(),
+				beta,
+				skip_diag,
+				lhs.as_dyn(),
+				rhs.as_dyn(),
+				alpha,
+				conj_lhs,
+				conj_rhs,
+				team,
+				allow_nano,
+			) {
+				return;
+			}
+			(dst, Par::Seq)
+		} else {
+			(dst, Par::Team(team))
+		}
+	} else {
+		(dst, par)
+	};
+	mat_x_mat_into_lower_rec(
+		dst, beta, skip_diag, lhs, rhs, alpha, conj_lhs, conj_rhs, par,
+		allow_nano,
+	);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mat_x_mat_into_lower_rec<'N, 'K, T: ComplexField>(
+	dst: MatMut<'_, T, Dim<'N>, Dim<'N>>,
+	beta: Accum,
+	skip_diag: bool,
+	lhs: MatRef<'_, T, Dim<'N>, Dim<'K>>,
+	rhs: MatRef<'_, T, Dim<'K>, Dim<'N>>,
+	alpha: &T,
+	conj_lhs: Conj,
+	conj_rhs: Conj,
+	par: Par,
+	allow_nano: bool,
+) {
+	let N = dst.nrows();
+	let n = N.unbound();
+	// Two sections per level (the outer join and the join nested in its second half); the
+	// unit is a multiply-add of the product into one triangle, `n*n*k/2`, at the GEMM rate.
+	let par = if matches!(par, Par::Seq) {
+		Par::Seq
+	} else if crate::utils::cost::join_pays::<T>(
+		&par,
+		n.saturating_mul(n).saturating_mul(lhs.ncols().unbound()) / 2,
+		crate::utils::cost::rate::gemm_mac(),
+		2,
+	) {
+		par
+	} else {
+		Par::Seq
+	};
 	if n <= 16 {
 		let op = {
 			#[inline(never)]
@@ -867,15 +1065,16 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 					dst.col_stride(),
 					T
 				);
-				super::matmul_with_conj(
+				super::matmul_imp(
 					temp_dst.rb_mut(),
 					Accum::Replace,
 					lhs,
 					conj_lhs,
 					rhs,
 					conj_rhs,
-					alpha.clone(),
+					alpha,
 					par,
+					allow_nano,
 				);
 				accum_lower(dst, temp_dst.rb(), skip_diag, beta);
 			}
@@ -891,21 +1090,22 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 		let (rhs_left, rhs_right) = rhs.split_cols_with(bs);
 		join_raw(
 			|par| {
-				super::matmul_with_conj(
+				super::matmul_imp(
 					dst_bot_left,
 					beta,
 					lhs_bot,
 					conj_lhs,
 					rhs_left,
 					conj_rhs,
-					alpha.clone(),
+					alpha,
 					par,
+					allow_nano,
 				)
 			},
 			|par| {
 				join_raw(
 					|par| {
-						mat_x_mat_into_lower_impl_unchecked(
+						mat_x_mat_into_lower_rec(
 							dst_top_left,
 							beta,
 							skip_diag,
@@ -915,10 +1115,11 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 							conj_lhs,
 							conj_rhs,
 							par,
+							allow_nano,
 						)
 					},
 					|par| {
-						mat_x_mat_into_lower_impl_unchecked(
+						mat_x_mat_into_lower_rec(
 							dst_bot_right,
 							beta,
 							skip_diag,
@@ -928,6 +1129,7 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 							conj_lhs,
 							conj_rhs,
 							par,
+							allow_nano,
 						)
 					},
 					par,
