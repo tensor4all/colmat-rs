@@ -12,7 +12,9 @@ the same SPD matrix used by the facade benchmark (`B^T B + n I`, lower triangle,
 f64), n=64/128/256.  `Par::Seq`; scratch preallocated outside the timed region;
 median of seven batched samples.
 
-The comparison is between:
+The timings below are a **fork-local API probe**: the in-place API does not
+exist upstream yet, and no upstream colmat revision was measured in this
+experiment.  The comparison is between:
 
 * **old facade pattern**: copy the selected triangle to a scratch, call
   `self_adjoint_evd` with a separate output, copy the output back to `a`;
