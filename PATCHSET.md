@@ -73,6 +73,7 @@ upstream `faer`.
   It reads the selected `Side`, computes into an internal workspace, and copies
   the eigenvectors back only on success; a failure leaves `a` unchanged. The
   facade use case is LAPACK `?syevd(jobz='V')`, which must overwrite `A`.
+  [Design and verification](docs/worklogs/2026-12-03-in-place-self-adjoint-evd.md).
 
 - EXPERIMENT: packed QL and RQ factorizations, `linalg::ql::no_pivoting` and
   `linalg::rq::no_pivoting` (`_in_place` kernel, the QR/LQ scratch query for the
