@@ -713,14 +713,26 @@ pub fn self_adjoint_evd_in_place<T: ComplexField>(
 			self_adjoint_evd(a.rb(), s, Some(u.rb_mut()), par, stack, params)?;
 		},
 		Side::Upper => {
-			let (mut h, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
-			let mut h = h.as_mat_mut();
+			// `h` is uninitialized storage.  Write through the raw pointer:
+			// indexing a `MatMut` over `MaybeUninit` would form a `&mut T`
+			// before the element is initialized.
+			let (h_slice, stack) = stack.make_uninit::<T>(n * n);
+			let h_ptr = h_slice.as_mut_ptr();
 			for j in 0..n {
 				for i in j..n {
-					h[(i, j)] = a[(j, i)].conj();
+					// SAFETY: every written slot is in the n x n stack slice,
+					// and it is initialized before `MatRef` is formed.
+					unsafe {
+						h_ptr.add(i + j * n).write(core::mem::MaybeUninit::new(
+							a[(j, i)].conj(),
+						));
+					}
 				}
 			}
-			self_adjoint_evd(h.rb(), s, Some(u.rb_mut()), par, stack, params)?;
+			// SAFETY: the lower triangle was initialized above; the upper
+			// triangle is never read by `self_adjoint_evd`.
+			let h = unsafe { MatRef::from_raw_parts(h_ptr as *const T, n, n, 1, n as isize) };
+			self_adjoint_evd(h, s, Some(u.rb_mut()), par, stack, params)?;
 		},
 	}
 	a.copy_from(u.rb());

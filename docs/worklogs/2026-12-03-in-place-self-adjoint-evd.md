@@ -75,18 +75,10 @@ bytes are unchanged.
 - a non-finite input returns `NoConvergence` and leaves `a` bit-for-bit
   unchanged.
 
-Commands and results:
-
-```text
-cargo test -p colmat --test self_adjoint_evd_in_place
-test result: ok. 5 passed; 0 failed
-
-cargo test -p colmat --test self_adjoint_evd_row_major_u
-test result: ok. 1 passed; 0 failed
-
-cargo test -p colmat --lib linalg::evd
-test result: ok. 220 passed; 0 failed; 64 ignored
-```
+The five new tests pass: f64 and c64, both sides, the lower-side bit-for-bit
+comparison, the upper-side residual and unitarity checks (including the complex
+conjugation), and the unchanged-on-failure path.  The existing row-major `u`
+test and the 220 library EVD tests also pass.
 
 ## Scope and remaining work
 
