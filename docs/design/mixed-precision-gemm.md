@@ -152,9 +152,10 @@ required because no performance claim is made.
 ## Integration ordering and limitations
 
 Develop and validate the repositories together. Open the `t4a-gemm` PR first after the integrated
-checks pass. During coordinated development, colmat pins that branch's exact Git commit so its
-build is reproducible. After `t4a-gemm` is merged and released, replace the Git pin with the release
-and rerun colmat's focused checks before opening the colmat PR. Do not publish a crate without the
+checks pass. During coordinated development and colmat review, colmat pins the companion's exact
+Git commit so its build is reproducible, following the dependency-review convention used by
+#189/#190. After `t4a-gemm` is released, replace the Git pin with the release and rerun colmat's
+focused checks before colmat is merged or published. Do not publish a crate without the
 maintainer's per-release approval.
 
 Remaining limitations are the two-type-pair matrix, no narrower destination, no mixed-domain
