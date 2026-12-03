@@ -13,6 +13,17 @@ upstream `faer`.
   whole-call ratio 0.7502; host-only estimates, campaign and 64-core validation
   still pending. [Isolation, evidence and limits](docs/worklogs/2026-11-14-eigh-parallel-repair.md).
 
+- **EXPERIMENT**: native `f64`/`f32` tridiagonal divide-and-conquer EVD replaces
+  the scalar bisection/secant secular solver with a SIMD 2-pole rational solver
+  (`tridiag_evd::secular`) and vectorizes `repair::weights` and `repair::vectors`
+  with `pulp::Simd` ([#165](https://github.com/tensor4all/colmat-rs/issues/165)).
+  Non-native `RealField` types keep the scalar paths, bitwise reproducibility
+  across thread counts and zero-allocation team execution are preserved, and
+  `AUTO_RECURSION_THRESHOLD` stays `128` on `1T` pending Zen 5 calibration.
+  Apple M2 `--release` back-to-back scan: Stage 2 2.1x-2.9x faster on `f64`
+  (`n = 64..512`, `1T thr=16` and `4T`), 2.4x-3.2x faster on `f32`, full `eigh`
+  1.20x-1.81x faster. [Design, evidence and limits](docs/worklogs/2026-12-03-eigh-secular-repair-simd-165.md).
+
 ## Pending public API extension
 
 - EXPERIMENT: general banded LU with partial pivoting and reusable solves,
