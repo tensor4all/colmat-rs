@@ -1,6 +1,5 @@
 //! Triangular solve module.
 use crate::internal_prelude::*;
-use crate::utils::thread::join_raw;
 use crate::{assert, debug_assert};
 use colmat_traits::{Conjugate, SimdArch};
 use reborrow::*;
@@ -583,11 +582,60 @@ mod stage {
 		})
 	}
 }
+/// Downgrades `par` to `Par::Seq` when no recursive product or column split inside an `n x k`
+/// triangular solve can pay for a single parallel section on `par`.
+///
+/// Inside the recursion (`n > recursion_threshold()`), every `matmul_with_conj` call has
+/// `m + p <= n`, so `m * p <= (n / 2) * (n - n / 2)` by AM-GM:
+/// - for `k == 1`, each product is a `matvec` priced at `rate::matvec()` (`gemm_ns_per_mac` is
+///   smaller on every host class, so `rate::matvec()` also bounds a strided GEMM fallback);
+/// - for `1 < k <= 64`, each product is a `gemm_team` priced at `gemm_ns_per_mac::<T>()`;
+/// - for `k > 64`, a descendant with `n' <= 128` may also take the column split priced at
+///   `n'^2 * k / 2` with `rate::gemm_mac()`, bounded by `n * n * k / 2`.
+///
+/// Non-native scalars (`fx128` and custom `ComplexField` types) dispatch through
+/// `matmul_vertical`, `matmul_horizontal`, or the schoolbook loop without a cost gate, so `par`
+/// is left unchanged for them.
+#[inline]
+fn narrow_par<T: ComplexField>(par: Par<'_>, n: usize, k: usize) -> Par<'_> {
+	if matches!(par, Par::Seq) {
+		return par;
+	}
+	if par.degree() < 2 || k == 0 {
+		return Par::Seq;
+	}
+	if const {
+		!(T::IS_NATIVE_F32
+			|| T::IS_NATIVE_F64
+			|| T::IS_NATIVE_C32
+			|| T::IS_NATIVE_C64)
+	} {
+		return par;
+	}
+	let estimate_ns = if k == 1 {
+		let half = n / 2;
+		half.saturating_mul(n - half) as f64
+			* crate::utils::cost::rate::matvec().of::<T>()
+	} else if k <= 64 {
+		let half = n / 2;
+		half.saturating_mul(n - half).saturating_mul(k) as f64
+			* crate::utils::cost::gemm_ns_per_mac::<T>()
+	} else {
+		let ns = crate::utils::cost::gemm_ns_per_mac::<T>()
+			.max(crate::utils::cost::rate::gemm_mac().of::<T>());
+		(n.saturating_mul(n).saturating_mul(k) / 2) as f64 * ns
+	};
+	if crate::utils::cost::par_can_pay_ns(&par, estimate_ns, 1) {
+		par
+	} else {
+		Par::Seq
+	}
+}
 fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 	tril: MatRef<'_, T, Dim<'N>, Dim<'N>>,
 	conj_lhs: Conj,
 	rhs: MatMut<'_, T, Dim<'N>, Dim<'K>>,
-	mut par: Par,
+	par: Par,
 ) {
 	let N = tril.nrows();
 	let K = rhs.ncols();
@@ -595,24 +643,23 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 	let k = K.unbound();
 	if k > 64 && n <= 128 {
 		// One flat split of the right hand sides over the budget when the whole solve pays for one
-		// section; the halving below (a join per level, each nested in the one above) is the shape
-		// rule for a sequential run.
+		// section; the halving below is the shape rule for a sequential run.
 		#[cfg(feature = "rayon")]
-		{
+		if par.degree() >= 2 {
 			// the split: the widest number of jobs, at most `ceil(k / 64)` (the inherited cap), that
 			// pays for its section; the region: the widest width that pays, shared out among the jobs
 			let units = n.saturating_mul(n).saturating_mul(k) / 2;
 			let rate = crate::utils::cost::rate::gemm_mac();
+			let max_jobs = k.div_ceil(64);
 			let jobs = crate::utils::cost::par_width_upto::<T>(
-				&par,
-				units,
-				rate,
-				1,
-				k.div_ceil(64),
+				&par, units, rate, 1, max_jobs,
 			);
-			let width =
-				crate::utils::cost::par_width::<T>(&par, units, rate, 1);
 			if jobs >= 2 {
+				let width = if max_jobs >= par.degree() {
+					jobs
+				} else {
+					crate::utils::cost::par_width::<T>(&par, units, rate, 1)
+				};
 				crate::utils::thread::with_width(par, width, |par| {
 					crate::utils::thread::for_each_with_par(
 						par,
@@ -634,34 +681,25 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 			}
 		}
 		// A split of the right hand sides, taken for every `par` (it is a shape rule, short
-		// triangles against many columns); only the join is a cost: one section, the unit a
-		// multiply-add of the solve, `n*n*k/2`, at the GEMM rate.
-		let par = if crate::utils::cost::join_pays::<T>(
-			&par,
-			n.saturating_mul(n).saturating_mul(k) / 2,
-			crate::utils::cost::rate::gemm_mac(),
-			1,
-		) {
-			par
-		} else {
-			Par::Seq
-		};
+		// triangles against many columns). Under `rayon` (`threadteam` requires `rayon`),
+		// `jobs < 2` above already tested width 2 (`k > 64` implies `k.div_ceil(64) >= 2`), so a
+		// 2-way parallel join on the same `(units, rate, 1)` cannot pay either; without `rayon`,
+		// `Par` is always `Par::Seq`.
 		make_guard!(LEFT);
 		make_guard!(RIGHT);
 		let mid = K.partition(IdxInc::new_checked(k / 2, K), LEFT, RIGHT);
 		let (rhs_left, rhs_right) = rhs.split_cols_with_mut(mid);
-		join_raw(
-			|par| {
-				solve_unit_lower_triangular_in_place_imp(
-					tril, conj_lhs, rhs_left, par,
-				)
-			},
-			|par| {
-				solve_unit_lower_triangular_in_place_imp(
-					tril, conj_lhs, rhs_right, par,
-				)
-			},
-			par,
+		solve_unit_lower_triangular_in_place_imp(
+			tril,
+			conj_lhs,
+			rhs_left,
+			Par::Seq,
+		);
+		solve_unit_lower_triangular_in_place_imp(
+			tril,
+			conj_lhs,
+			rhs_right,
+			Par::Seq,
 		);
 		return;
 	}
@@ -669,6 +707,25 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 		tril.nrows() == tril.ncols(),
 		rhs.nrows() == tril.ncols(),
 	));
+	if n <= recursion_threshold() {
+		T::Arch::default().dispatch(
+			#[inline(always)]
+			|| match conj_lhs {
+				Conj::Yes => {
+					solve_unit_lower_triangular_in_place_base_case_generic_imp(
+						tril, rhs, conjugate,
+					)
+				},
+				Conj::No => {
+					solve_unit_lower_triangular_in_place_base_case_generic_imp(
+						tril, rhs, identity,
+					)
+				},
+			},
+		);
+		return;
+	}
+	let mut par = narrow_par::<T>(par, n, k);
 	#[cfg(feature = "std")]
 	if (stage::MIN_ROWS..=128).contains(&n)
 		&& rhs.row_stride() == 1
@@ -689,24 +746,6 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 		return solve_unit_lower_triangular_in_place_imp(
 			tril, conj_lhs, rhs, par,
 		);
-	}
-	if n <= recursion_threshold() {
-		T::Arch::default().dispatch(
-			#[inline(always)]
-			|| match conj_lhs {
-				Conj::Yes => {
-					solve_unit_lower_triangular_in_place_base_case_generic_imp(
-						tril, rhs, conjugate,
-					)
-				},
-				Conj::No => {
-					solve_unit_lower_triangular_in_place_base_case_generic_imp(
-						tril, rhs, identity,
-					)
-				},
-			},
-		);
-		return;
 	}
 	make_guard!(HEAD);
 	make_guard!(TAIL);
@@ -741,7 +780,7 @@ fn solve_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 	tril: MatRef<'_, T, Dim<'N>, Dim<'N>>,
 	conj_lhs: Conj,
 	rhs: MatMut<'_, T, Dim<'N>, Dim<'K>>,
-	mut par: Par,
+	par: Par,
 ) {
 	let N = tril.nrows();
 	let K = rhs.ncols();
@@ -749,21 +788,21 @@ fn solve_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 	let k = K.unbound();
 	if k > 64 && n <= 128 {
 		#[cfg(feature = "rayon")]
-		{
+		if par.degree() >= 2 {
 			// the split: the widest number of jobs, at most `ceil(k / 64)` (the inherited cap), that
 			// pays for its section; the region: the widest width that pays, shared out among the jobs
 			let units = n.saturating_mul(n).saturating_mul(k) / 2;
 			let rate = crate::utils::cost::rate::gemm_mac();
+			let max_jobs = k.div_ceil(64);
 			let jobs = crate::utils::cost::par_width_upto::<T>(
-				&par,
-				units,
-				rate,
-				1,
-				k.div_ceil(64),
+				&par, units, rate, 1, max_jobs,
 			);
-			let width =
-				crate::utils::cost::par_width::<T>(&par, units, rate, 1);
 			if jobs >= 2 {
+				let width = if max_jobs >= par.degree() {
+					jobs
+				} else {
+					crate::utils::cost::par_width::<T>(&par, units, rate, 1)
+				};
 				crate::utils::thread::with_width(par, width, |par| {
 					crate::utils::thread::for_each_with_par(
 						par,
@@ -785,34 +824,20 @@ fn solve_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 			}
 		}
 		// A split of the right hand sides, taken for every `par` (it is a shape rule, short
-		// triangles against many columns); only the join is a cost: one section, the unit a
-		// multiply-add of the solve, `n*n*k/2`, at the GEMM rate.
-		let par = if crate::utils::cost::join_pays::<T>(
-			&par,
-			n.saturating_mul(n).saturating_mul(k) / 2,
-			crate::utils::cost::rate::gemm_mac(),
-			1,
-		) {
-			par
-		} else {
-			Par::Seq
-		};
+		// triangles against many columns). Under `rayon` (`threadteam` requires `rayon`),
+		// `jobs < 2` above already tested width 2 (`k > 64` implies `k.div_ceil(64) >= 2`), so a
+		// 2-way parallel join on the same `(units, rate, 1)` cannot pay either; without `rayon`,
+		// `Par` is always `Par::Seq`.
 		make_guard!(LEFT);
 		make_guard!(RIGHT);
 		let mid = K.partition(IdxInc::new_checked(k / 2, K), LEFT, RIGHT);
 		let (rhs_left, rhs_right) = rhs.split_cols_with_mut(mid);
-		join_raw(
-			|par| {
-				solve_lower_triangular_in_place_imp(
-					tril, conj_lhs, rhs_left, par,
-				)
-			},
-			|par| {
-				solve_lower_triangular_in_place_imp(
-					tril, conj_lhs, rhs_right, par,
-				)
-			},
-			par,
+		solve_lower_triangular_in_place_imp(tril, conj_lhs, rhs_left, Par::Seq);
+		solve_lower_triangular_in_place_imp(
+			tril,
+			conj_lhs,
+			rhs_right,
+			Par::Seq,
 		);
 		return;
 	}
@@ -838,6 +863,7 @@ fn solve_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 		);
 		return;
 	}
+	let mut par = narrow_par::<T>(par, n, k);
 	make_guard!(HEAD);
 	make_guard!(TAIL);
 	let bs = N.partition(IdxInc::new_checked(block_size(n), N), HEAD, TAIL);
@@ -1179,5 +1205,331 @@ mod aliased_rhs {
 		check::<f64>(|re, _| re);
 		check::<c32>(|re, im| c32::new(re as f32, im as f32));
 		check::<c64>(c64::new);
+	}
+}
+
+#[cfg(all(test, feature = "threadteam"))]
+mod team_dispatch {
+	use super::*;
+	use crate::utils::team::stats;
+	use crate::{c32, c64};
+
+	fn next(state: &mut u64) -> f64 {
+		*state = state
+			.wrapping_mul(6364136223846793005)
+			.wrapping_add(1442695040888963407);
+		((*state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+	}
+
+	fn make_system<T: ComplexField>(
+		n: usize,
+		k: usize,
+		upper: bool,
+		unit: bool,
+		seed: u64,
+		mk: impl Fn(f64, f64) -> T,
+	) -> (Mat<T>, Mat<T>) {
+		let mut s = seed;
+		let diag = mk(n as f64 + 1.0, 0.0);
+		let a = Mat::<T>::from_fn(n, n, |i, j| {
+			if i == j {
+				if unit { one() } else { diag.copy() }
+			} else if (upper && i < j) || (!upper && i > j) {
+				mk(next(&mut s) * 0.05, next(&mut s) * 0.05)
+			} else {
+				zero()
+			}
+		});
+		let b = Mat::<T>::from_fn(n, k, |_, _| mk(next(&mut s), next(&mut s)));
+		(a, b)
+	}
+
+	fn run_solve<T: ComplexField>(
+		a: MatRef<'_, T>,
+		b: MatMut<'_, T>,
+		upper: bool,
+		unit: bool,
+		conj: Conj,
+		par: Par,
+	) {
+		match (upper, unit) {
+			(false, false) => {
+				solve_lower_triangular_in_place_with_conj(a, conj, b, par)
+			},
+			(false, true) => {
+				solve_unit_lower_triangular_in_place_with_conj(a, conj, b, par)
+			},
+			(true, false) => {
+				solve_upper_triangular_in_place_with_conj(a, conj, b, par)
+			},
+			(true, true) => {
+				solve_unit_upper_triangular_in_place_with_conj(a, conj, b, par)
+			},
+		}
+	}
+
+	fn check_small_stays_sequential<T: ComplexField>(
+		mk: impl Fn(f64, f64) -> T,
+	) {
+		for threads in [4usize, 8] {
+			crate::team::with_team(threads, |mut team| {
+				// All shapes below stay under the lowest `HostClass` floor (`x86_64-avx512`,
+				// `1800 ns`) even for `c64`:
+				// - `(128, 1)`: `64 * 64 * 0.4215 ns = 1726.5 ns < 1800 ns`;
+				// - `(32, 20)`: `16 * 16 * 20 = 5120 > NANO_GEMM_THRESHOLD`, `1313 ns < 1800 ns`;
+				// - `(12, 80)`: exercises `k > 64 && n <= 128` sequential fallback (`1477 ns < 1800 ns`);
+				// - `(32, 0)`: empty RHS edge case.
+				for (n, k) in [
+					(32, 1),
+					(64, 1),
+					(96, 1),
+					(128, 1),
+					(32, 20),
+					(12, 80),
+					(32, 0),
+				] {
+					for upper in [false, true] {
+						for unit in [false, true] {
+							// `0`: F-order (`col_major` A and B);
+							// `1`: C-order (`row_major` A, contiguous B; for `k == 1`, `row_stride == 1`
+							//      so `matmul_imp` exercises `matvec_rowmajor::matvec`);
+							// `2`: C-order A with padded strided B (`row_stride > 1`, exercises
+							//      the strided `gemm_team` fallback when `k == 1`).
+							let layouts: &[u8] = if k == 1 { &[0, 1, 2] } else { &[0, 1] };
+							for &layout in layouts {
+								let (a, b) = make_system(
+									n, k, upper, unit, 0x315_001, &mk,
+								);
+								let a_t = a.transpose().to_owned();
+								let a_view = if layout == 0 {
+									a.as_ref()
+								} else {
+									a_t.as_ref().transpose()
+								};
+								let transpose_b =
+									(layout == 1 && k != 1) || layout == 2;
+								let mut seq = if transpose_b {
+									b.transpose().to_owned()
+								} else {
+									b.clone()
+								};
+								let mut par_buf = seq.clone();
+								let seq_view = if transpose_b {
+									seq.as_mut().transpose_mut()
+								} else {
+									seq.as_mut()
+								};
+								let par_view = if transpose_b {
+									par_buf.as_mut().transpose_mut()
+								} else {
+									par_buf.as_mut()
+								};
+								if layout == 1 && k == 1 {
+									core::assert_eq!(par_view.row_stride(), 1);
+									core::assert_eq!(a_view.col_stride(), 1);
+								}
+								run_solve(
+									a_view,
+									seq_view,
+									upper,
+									unit,
+									Conj::No,
+									Par::Seq,
+								);
+								stats::enable(true);
+								let _ = stats::take();
+								run_solve(
+									a_view,
+									par_view,
+									upper,
+									unit,
+									Conj::No,
+									team.reborrow(),
+								);
+								stats::enable(false);
+								let s = stats::take();
+								let regions = s.run[2..].iter().sum::<usize>()
+									+ s.split[2..].iter().sum::<usize>()
+									+ s.gemm_tiled
+									+ s.gemm_team_kernel;
+								core::assert_eq!(
+									regions,
+									0,
+									"threads={threads} n={n} k={k} upper={upper} unit={unit} layout={layout}: dispatched parallel region ({s:?})"
+								);
+								core::assert_eq!(
+									s.gemm_below_floor,
+									0,
+									"threads={threads} n={n} k={k} upper={upper} unit={unit} layout={layout}: entered gemm_team below floor ({s:?})"
+								);
+								// Exact bitwise equality holds because `regions == 0` and
+								// `gemm_below_floor == 0` confirm both calls ran `Par::Seq`.
+								for j in 0..seq.ncols() {
+									for i in 0..seq.nrows() {
+										core::assert!(
+											seq[(i, j)] == par_buf[(i, j)],
+											"threads={threads} n={n} k={k} upper={upper} unit={unit} layout={layout}: ({i}, {j}) differs"
+										);
+									}
+								}
+							}
+						}
+					}
+				}
+			});
+		}
+	}
+
+	/// Small `triangular_solve` calls (`n <= 128`, `k = 1`, `32 x 20`, `12 x 80`, and empty RHS)
+	/// on a multi-thread team narrow to `Par::Seq` without entering `gemm_team` or opening
+	/// parallel sections (`colmat-rs#315`).
+	#[test]
+	fn small_trsv_and_trsm_stay_sequential_on_team() {
+		let _gate = crate::utils::team::team_turn();
+		check_small_stays_sequential::<f32>(|re, _| re as f32);
+		check_small_stays_sequential::<f64>(|re, _| re);
+		check_small_stays_sequential::<c32>(|re, im| {
+			c32::new(re as f32, im as f32)
+		});
+		check_small_stays_sequential::<c64>(c64::new);
+	}
+
+	/// Large solves (large `n` TRSV, wide `k > 64` short-triangle split, and `n = 256` TRSM)
+	/// still dispatch parallel sections on a team and agree with `Par::Seq`.
+	#[test]
+	fn large_trsv_and_trsm_dispatch_on_team() {
+		let _gate = crate::utils::team::team_turn();
+		crate::team::with_team(4, |mut team| {
+			for (n, k, upper, unit, row_major) in [
+				(1024, 1, true, false, false),
+				(1024, 1, true, false, true),
+				(1024, 1, false, true, false),
+				(128, 2048, false, false, false),
+				(128, 2048, false, true, false),
+				(256, 256, true, false, false),
+				(256, 256, true, false, true),
+			] {
+				let (a, b) = make_system::<f64>(
+					n,
+					k,
+					upper,
+					unit,
+					0x315_002,
+					|re, _| re,
+				);
+				let a_t = a.transpose().to_owned();
+				let a_view = if row_major {
+					a_t.as_ref().transpose()
+				} else {
+					a.as_ref()
+				};
+				// For `k == 1`, a contiguous C-order vector has `row_stride == 1`; transposing an
+				// owned `1 x n` matrix would pad `col_stride` to 64 bytes and bypass `matvec_rowmajor`.
+				let transpose_b = row_major && k != 1;
+				let mut seq = if transpose_b {
+					b.transpose().to_owned()
+				} else {
+					b.clone()
+				};
+				let mut par_buf = seq.clone();
+				let seq_view = if transpose_b {
+					seq.as_mut().transpose_mut()
+				} else {
+					seq.as_mut()
+				};
+				let par_view = if transpose_b {
+					par_buf.as_mut().transpose_mut()
+				} else {
+					par_buf.as_mut()
+				};
+				if row_major && k == 1 {
+					core::assert_eq!(par_view.row_stride(), 1);
+					core::assert_eq!(a_view.col_stride(), 1);
+				}
+				run_solve(a_view, seq_view, upper, unit, Conj::No, Par::Seq);
+				stats::enable(true);
+				let _ = stats::take();
+				run_solve(
+					a_view,
+					par_view,
+					upper,
+					unit,
+					Conj::No,
+					team.reborrow(),
+				);
+				stats::enable(false);
+				let s = stats::take();
+				let regions = s.run[2..].iter().sum::<usize>()
+					+ s.split[2..].iter().sum::<usize>()
+					+ s.gemm_tiled
+					+ s.gemm_team_kernel;
+				core::assert!(
+					regions > 0,
+					"n={n} k={k} upper={upper} unit={unit} row_major={row_major}: stayed sequential ({s:?})"
+				);
+				for j in 0..seq.ncols() {
+					for i in 0..seq.nrows() {
+						core::assert!(
+							(seq[(i, j)] - par_buf[(i, j)]).abs() < 1e-10,
+							"n={n} k={k} upper={upper} unit={unit} row_major={row_major}: ({i}, {j}) differs"
+						);
+					}
+				}
+			}
+		});
+	}
+
+	/// Non-power-of-two dimensions (including `n = 34`, where `block_size(34) = 2` leaves a
+	/// larger `32 x 32` child) agree between `Par::Team` and `Par::Seq`.
+	#[test]
+	fn odd_dimensions_agree_with_serial() {
+		let _gate = crate::utils::team::team_turn();
+		crate::team::with_team(4, |mut team| {
+			for (n, k) in
+				[(5, 1), (17, 1), (33, 1), (34, 1), (65, 70), (129, 70)]
+			{
+				for upper in [false, true] {
+					for unit in [false, true] {
+						for conj in [Conj::No, Conj::Yes] {
+							let (a, b) = make_system::<c64>(
+								n,
+								k,
+								upper,
+								unit,
+								0x315_003,
+								c64::new,
+							);
+							let mut seq = b.clone();
+							let mut par_buf = b.clone();
+							run_solve(
+								a.as_ref(),
+								seq.as_mut(),
+								upper,
+								unit,
+								conj,
+								Par::Seq,
+							);
+							run_solve(
+								a.as_ref(),
+								par_buf.as_mut(),
+								upper,
+								unit,
+								conj,
+								team.reborrow(),
+							);
+							for j in 0..k {
+								for i in 0..n {
+									core::assert!(
+										(seq[(i, j)] - par_buf[(i, j)]).norm()
+											< 1e-10,
+										"n={n} k={k} upper={upper} unit={unit} conj={conj:?}: ({i}, {j}) differs"
+									);
+								}
+							}
+						}
+					}
+				}
+			}
+		});
 	}
 }
