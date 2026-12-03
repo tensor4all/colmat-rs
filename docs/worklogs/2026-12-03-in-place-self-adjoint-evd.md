@@ -64,6 +64,11 @@ The non-finite pre-scan is intentionally kept: it gives an O(n^2) early exit
 without entering the solver, and it is covered by a test that checks the input
 bytes are unchanged.
 
+The output scratch `u` is zero-initialized with `temp_mat_zeroed` before it is
+handed to `self_adjoint_evd`, because that solver begins with `u.fill(zero())`
+and would otherwise form references to uninitialized elements.  The O(n^2)
+zeroing is against an O(n^3) solve.
+
 The four supported scalars (f32/f64/c32/c64) are `Copy` and have no drop glue.
 For completeness, `core::mem::needs_drop::<T>()` selects a `temp_mat_uninit`
 owner (initialized with NaNs, dropped at the end of the branch) for a

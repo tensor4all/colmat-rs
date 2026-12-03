@@ -706,7 +706,10 @@ pub fn self_adjoint_evd_in_place<T: ComplexField>(
 			}
 		},
 	}
-	let (mut u, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
+	// `self_adjoint_evd` starts the vector solver with `u.fill(zero())`, which
+	// forms references to the elements.  Initialize the output scratch before
+	// handing it to the solver; the O(n^2) zeroing is against an O(n^3) solve.
+	let (mut u, stack) = temp_mat_zeroed::<T, _, _>(n, n, stack);
 	let mut u = u.as_mat_mut();
 	match side {
 		Side::Lower => {
