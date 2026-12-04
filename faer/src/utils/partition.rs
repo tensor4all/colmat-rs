@@ -17,10 +17,7 @@
 /// ends at `n`; a part may be empty unless `parts <= lower_area_parts(m, n,
 /// align)`. An upper triangle is the lower one of the transpose, and a strict
 /// triangle shifts the rows by one before calling this.
-#[cfg_attr(
-	not(all(target_arch = "x86_64", feature = "std", feature = "threadteam")),
-	allow(dead_code)
-)]
+#[cfg_attr(not(feature = "threadteam"), allow(dead_code))]
 pub(crate) fn lower_area_split(
 	m: usize,
 	n: usize,
@@ -74,10 +71,7 @@ pub(crate) fn lower_area_split(
 /// Callers pass this as the region width, so the participants a collapsed part
 /// would have woken stay parked. It returns at least 1: an empty matrix is one
 /// part that does nothing, not zero parts.
-#[cfg_attr(
-	not(all(target_arch = "x86_64", feature = "std", feature = "threadteam")),
-	allow(dead_code)
-)]
+#[cfg_attr(not(feature = "threadteam"), allow(dead_code))]
 pub(crate) fn lower_area_parts(m: usize, n: usize, align: usize) -> usize {
 	// the area of the lower part of the block, in integers (`total` above)
 	let (m, w) = (m as u128, n.min(m) as u128);

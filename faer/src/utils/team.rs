@@ -211,8 +211,9 @@ pub mod stats {
 		/// products (plain, triangular or indexed) run by the x86 kernel on the team's own
 		/// members (`gemm_with` on a [`Fork`](private_gemm_x86::Fork) of the team)
 		pub gemm_team_kernel: usize,
-		/// products into a lower triangle cut into equal-area column ranges, one sequential x86
-		/// kernel call per participant
+		/// products into a lower triangle cut into equal-area column ranges, one sequential
+		/// trapezoid (or diagonal triangle plus strict-lower rectangle on non-x86 targets/dtypes)
+		/// per participant
 		pub gemm_lower_by_area: usize,
 	}
 	/// Enables or disables counting.
@@ -2816,26 +2817,28 @@ mod tests {
 		);
 	}
 
-	/// The product into a lower triangle cut into equal-area column ranges (faer#160): every
-	/// entry equals the sequential product, the strict upper part is left alone, for both
-	/// accumulation modes, a strict triangle, a row-major destination, sizes that are not
-	/// multiples of the boundary rounding, and a complex scalar.
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	/// The product into a lower (or transposed upper) triangle cut into equal-area column ranges
+	/// (faer#160): every entry equals the sequential product, the untouched triangle (and diagonal
+	/// for strict blocks) is left alone, across both accumulation modes, row-major destinations,
+	/// non-aligned sizes, all four native dtypes (`f32`/`f64`/`c32`/`c64`), non-native `fx128`
+	/// (which exercises the generic non-x86-kernel path on every architecture), non-power-of-two
+	/// team widths, and fixed-thread-count bitwise repeatability.
+	#[cfg(feature = "std")]
 	#[test]
 	fn lower_product_by_area_matches_sequential() {
+		use crate::fx128;
 		use crate::linalg::matmul::triangular::{
 			BlockStructure, matmul as tri_matmul,
 		};
 		use num_complex::Complex;
-		if crate::utils::team::kernel::available::<f64>().is_none() {
-			return;
-		}
 		for &(n, k) in &[(301usize, 128usize), (700, 128), (517, 61)] {
 			let a = rand_mat(n, k, 40);
 			let b = rand_mat(k, n, 41);
 			for block in [
 				BlockStructure::TriangularLower,
 				BlockStructure::StrictTriangularLower,
+				BlockStructure::TriangularUpper,
+				BlockStructure::StrictTriangularUpper,
 			] {
 				for (beta, row_major) in [
 					(Accum::Add, false),
@@ -2883,6 +2886,153 @@ mod tests {
 				}
 			}
 		}
+		// Boundary sizes below or near the alignment cap: exact match without panicking.
+		for &(n, k) in &[(1usize, 4usize), (17, 32), (33, 64)] {
+			let a = rand_mat(n, k, 43);
+			let b = rand_mat(k, n, 44);
+			for block in [
+				BlockStructure::TriangularLower,
+				BlockStructure::StrictTriangularLower,
+			] {
+				let run = |par: Par| {
+					let mut c = rand_mat(n, n, 45);
+					tri_matmul(
+						c.as_mut(),
+						block,
+						Accum::Add,
+						a.as_ref(),
+						BlockStructure::Rectangular,
+						b.as_ref(),
+						BlockStructure::Rectangular,
+						-1.0,
+						par,
+					);
+					c
+				};
+				let want = run(Par::Seq);
+				let (got, _) = counted(3, run);
+				assert!(
+					max_diff(want.as_ref(), got.as_ref()) < 1e-9,
+					"small n={n} k={k} {block:?}"
+				);
+			}
+		}
+		// Non-power-of-two width (3) and fixed-thread-count bitwise repeatability.
+		{
+			let (n, k) = (313usize, 128usize);
+			let a = rand_mat(n, k, 46);
+			let b = rand_mat(k, n, 47);
+			let run = |par: Par| {
+				let mut c = rand_mat(n, n, 48);
+				tri_matmul(
+					c.as_mut(),
+					BlockStructure::TriangularLower,
+					Accum::Add,
+					a.as_ref(),
+					BlockStructure::Rectangular,
+					b.as_ref(),
+					BlockStructure::Rectangular,
+					-1.0,
+					par,
+				);
+				c
+			};
+			let want = run(Par::Seq);
+			let (g1, st1) = counted(3, run);
+			let (g2, st2) = counted(3, run);
+			assert!(max_diff(want.as_ref(), g1.as_ref()) < 1e-9);
+			assert!(st1.gemm_lower_by_area >= 1 && st2.gemm_lower_by_area >= 1);
+			for j in 0..n {
+				for i in 0..n {
+					assert_eq!(
+						g1[(i, j)].to_bits(),
+						g2[(i, j)].to_bits(),
+						"repeatability mismatch at ({i}, {j})"
+					);
+				}
+			}
+		}
+		// f32 and c32 coverage (uses single-precision cost rate `gemm_single`).
+		{
+			let (n, k) = (384usize, 128usize);
+			let a32 = Mat::<f32>::from_fn(n, k, |i, j| {
+				((i.wrapping_mul(31) ^ j.wrapping_mul(17)) % 97) as f32 / 97.0
+					- 0.5
+			});
+			let b32 = Mat::<f32>::from_fn(k, n, |i, j| {
+				((i.wrapping_mul(13) ^ j.wrapping_mul(29)) % 89) as f32 / 89.0
+					- 0.5
+			});
+			let run = |par: Par| {
+				let mut c = Mat::<f32>::from_fn(n, n, |i, j| {
+					((i + 3 * j) % 53) as f32 / 53.0 - 0.5
+				});
+				tri_matmul(
+					c.as_mut(),
+					BlockStructure::TriangularLower,
+					Accum::Add,
+					a32.as_ref(),
+					BlockStructure::Rectangular,
+					b32.as_ref(),
+					BlockStructure::Rectangular,
+					-1.0f32,
+					par,
+				);
+				c
+			};
+			let want = run(Par::Seq);
+			let (got, st) = counted(4, run);
+			let mut d = 0.0f64;
+			for j in 0..n {
+				for i in 0..n {
+					d = max_finite(
+						d,
+						(want[(i, j)] - got[(i, j)]).abs() as f64,
+					);
+				}
+			}
+			assert!(d < 1e-4, "f32 diff {d}");
+			assert!(st.gemm_lower_by_area >= 1, "f32: {st:?}");
+		}
+		{
+			let (n, k) = (300usize, 128usize);
+			let cplx32 = |s: u64, m: usize, c: usize| {
+				let (re, im) = (rand_mat(m, c, s), rand_mat(m, c, s + 100));
+				Mat::<Complex<f32>>::from_fn(m, c, |i, j| {
+					Complex::new(re[(i, j)] as f32, im[(i, j)] as f32)
+				})
+			};
+			let (a, b) = (cplx32(60, n, k), cplx32(61, n, k));
+			let run = |par: Par| {
+				let mut c = cplx32(62, n, n);
+				tri_matmul(
+					c.as_mut(),
+					BlockStructure::StrictTriangularLower,
+					Accum::Add,
+					a.as_ref(),
+					BlockStructure::Rectangular,
+					b.adjoint(),
+					BlockStructure::Rectangular,
+					Complex::new(-1.0f32, 0.5f32),
+					par,
+				);
+				c
+			};
+			let want = run(Par::Seq);
+			let (got, st) = counted(3, run);
+			let mut d = 0.0f64;
+			for j in 0..n {
+				for i in 0..n {
+					d = max_finite(
+						d,
+						(want[(i, j)] - got[(i, j)]).norm() as f64,
+					);
+				}
+			}
+			assert!(d < 1e-4, "c32 diff {d}");
+			assert!(st.gemm_lower_by_area >= 1, "c32: {st:?}");
+		}
+		// c64 coverage.
 		let (n, k) = (300usize, 96usize);
 		let cplx = |s: u64, m: usize, c: usize| {
 			let (re, im) = (rand_mat(m, c, s), rand_mat(m, c, s + 100));
@@ -2916,6 +3066,184 @@ mod tests {
 		}
 		assert!(d < 1e-9, "{d}");
 		assert!(st.gemm_lower_by_area >= 1, "{st:?}");
+		// Non-native `fx128`: skips the x86 kernel on every host, so this exercises the generic
+		// flat equal-area split (including `StrictTriangularLower` and `TriangularUpper`) on CI.
+		{
+			let (n, k) = (193usize, 64usize);
+			let a_f64 = rand_mat(n, k, 70);
+			let b_f64 = rand_mat(k, n, 71);
+			let c_f64 = rand_mat(n, n, 72);
+			let a = Mat::<fx128>::from_fn(n, k, |i, j| {
+				fx128::from_f64(a_f64[(i, j)])
+					+ fx128::from_f64((i + j) as f64)
+						/ fx128::from_f64(1e12 + (i * 7 + j) as f64)
+			});
+			let b = Mat::<fx128>::from_fn(k, n, |i, j| {
+				fx128::from_f64(b_f64[(i, j)])
+					+ fx128::from_f64((i * 3 + j) as f64)
+						/ fx128::from_f64(1e12 + (i + j * 5) as f64)
+			});
+			let c0 = Mat::<fx128>::from_fn(n, n, |i, j| {
+				fx128::from_f64(c_f64[(i, j)])
+			});
+			for block in [
+				BlockStructure::TriangularLower,
+				BlockStructure::StrictTriangularLower,
+				BlockStructure::TriangularUpper,
+			] {
+				let run = |par: Par| {
+					let mut c = c0.clone();
+					tri_matmul(
+						c.as_mut(),
+						block,
+						Accum::Add,
+						a.as_ref(),
+						BlockStructure::Rectangular,
+						b.as_ref(),
+						BlockStructure::Rectangular,
+						fx128::from_f64(-1.0),
+						par,
+					);
+					c
+				};
+				let want = run(Par::Seq);
+				let (got, st) = counted(3, run);
+				let mut d = 0.0f64;
+				for j in 0..n {
+					for i in 0..n {
+						let diff = got[(i, j)] - want[(i, j)];
+						d = max_finite(d, diff.0.abs() + diff.1.abs());
+					}
+				}
+				assert!(d < 1e-26, "fx128 {block:?} diff {d}");
+				assert!(st.gemm_lower_by_area >= 1, "fx128 {block:?}: {st:?}");
+				assert_eq!(
+					st.split.iter().skip(2).sum::<usize>(),
+					0,
+					"fx128 {block:?} used nested splits: {st:?}"
+				);
+			}
+			// Negative strides (`cs == -1` and `rs == -1`) on `fx128` exercise both the
+			// `stack_mat_16x16!` layout fix and signed-stride pointer arithmetic in
+			// `mat_x_mat_into_lower_by_area` on every host.
+			for &size in &[13usize, 193usize] {
+				let a_s = a.submatrix(0, 0, size, k);
+				let b_s = b.submatrix(0, 0, k, size);
+				let c_s = c0.submatrix(0, 0, size, size);
+				for row_major_rev in [false, true] {
+					let run = |par: Par| {
+						let mut c = if row_major_rev {
+							c_s.transpose().to_owned()
+						} else {
+							c_s.to_owned()
+						};
+						if row_major_rev {
+							// `cs == -1`, `rs == size`
+							tri_matmul(
+								c.as_mut().transpose_mut().reverse_cols_mut(),
+								BlockStructure::TriangularLower,
+								Accum::Add,
+								a_s,
+								BlockStructure::Rectangular,
+								b_s.reverse_cols(),
+								BlockStructure::Rectangular,
+								fx128::from_f64(-1.0),
+								par,
+							);
+							c.transpose().reverse_cols().to_owned()
+						} else {
+							// `rs == -1`, `cs == size`
+							tri_matmul(
+								c.as_mut().reverse_rows_mut(),
+								BlockStructure::StrictTriangularLower,
+								Accum::Add,
+								a_s.reverse_rows(),
+								BlockStructure::Rectangular,
+								b_s,
+								BlockStructure::Rectangular,
+								fx128::from_f64(-1.0),
+								par,
+							);
+							c.reverse_rows().to_owned()
+						}
+					};
+					let want = run(Par::Seq);
+					let (got, st) = counted(3, run);
+					let mut d = 0.0f64;
+					for j in 0..size {
+						for i in 0..size {
+							let diff = got[(i, j)] - want[(i, j)];
+							d = max_finite(d, diff.0.abs() + diff.1.abs());
+						}
+					}
+					assert!(
+						d < 1e-26,
+						"fx128 rev size={size} row_major_rev={row_major_rev} diff {d}"
+					);
+					if size > 16 {
+						assert!(
+							st.gemm_lower_by_area >= 1,
+							"fx128 rev size={size}: {st:?}"
+						);
+					}
+				}
+			}
+		}
+		// `k == 0` under both accumulation modes, and a `lower_area_parts`-clamped width
+		// (`lower_area_parts(40, 40, 8) = 2 < 6`).
+		{
+			let n = 40usize;
+			let a0 = Mat::<f64>::zeros(n, 0);
+			let b0 = Mat::<f64>::zeros(0, n);
+			for beta in [Accum::Add, Accum::Replace] {
+				let run = |par: Par| {
+					let mut c = rand_mat(n, n, 73);
+					tri_matmul(
+						c.as_mut(),
+						BlockStructure::TriangularLower,
+						beta,
+						a0.as_ref(),
+						BlockStructure::Rectangular,
+						b0.as_ref(),
+						BlockStructure::Rectangular,
+						-1.0,
+						par,
+					);
+					c
+				};
+				let want = run(Par::Seq);
+				let (got, _) = counted(4, run);
+				assert!(
+					max_diff(want.as_ref(), got.as_ref()) == 0.0,
+					"k=0 {beta:?}"
+				);
+			}
+			let k = 1024usize;
+			let a = rand_mat(n, k, 74);
+			let b = rand_mat(k, n, 75);
+			let run = |par: Par| {
+				let mut c = rand_mat(n, n, 76);
+				tri_matmul(
+					c.as_mut(),
+					BlockStructure::TriangularLower,
+					Accum::Add,
+					a.as_ref(),
+					BlockStructure::Rectangular,
+					b.as_ref(),
+					BlockStructure::Rectangular,
+					-1.0,
+					par,
+				);
+				c
+			};
+			let want = run(Par::Seq);
+			let (got, st) = counted(6, run);
+			assert!(
+				max_diff(want.as_ref(), got.as_ref()) < 1e-9,
+				"clamped width n={n} k={k}"
+			);
+			assert!(st.gemm_lower_by_area >= 1, "clamped width: {st:?}");
+		}
 	}
 
 	/// `spicy_matmul` (LDLT, supernodal Cholesky) on a team token: one thread per participant

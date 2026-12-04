@@ -1,5 +1,6 @@
 use super::EvdError;
 mod repair;
+mod secular;
 use crate::internal_prelude::*;
 use crate::perm::swap_cols_idx;
 use crate::utils::thread::join_raw;
@@ -768,36 +769,89 @@ fn compute_eigenvalues<T: RealField>(
 ) {
 	let n = non_deflated;
 	let full_n = d.nrows();
-	let rho = &rho;
-	let rho_recip = &rho.recip();
 	let width = secular_width::<T>(&par, n);
-	if width < 2 {
-		for i in 0..n {
-			let (shift, mu) = secular_root(i, d, z, rho, rho_recip, n);
-			shifts[i] = shift;
-			mus[i] = mu;
-		}
+	if const { T::IS_NATIVE_F64 } {
+		// SAFETY: `T::IS_NATIVE_F64` guarantees `T` is `f64`.
+		let d_slice: &[f64] =
+			unsafe { crate::hacks::coerce(d.subrows(0, n).as_slice()) };
+		let z_slice: &[f64] =
+			unsafe { crate::hacks::coerce(z.subrows(0, n).as_slice()) };
+		let mus_slice: &mut [f64] = unsafe {
+			crate::hacks::coerce(mus.rb_mut().subrows_mut(0, n).as_slice_mut())
+		};
+		let shifts_slice: &mut [f64] = unsafe {
+			crate::hacks::coerce(
+				shifts.rb_mut().subrows_mut(0, n).as_slice_mut(),
+			)
+		};
+		let rho_f64: f64 = unsafe { crate::hacks::coerce(rho) };
+		secular::compute_eigenvalues_f64(
+			mus_slice,
+			shifts_slice,
+			d_slice,
+			z_slice,
+			rho_f64,
+			width,
+			par,
+		);
+	} else if const { T::IS_NATIVE_F32 } {
+		// SAFETY: `T::IS_NATIVE_F32` guarantees `T` is `f32`.
+		let d_slice: &[f32] =
+			unsafe { crate::hacks::coerce(d.subrows(0, n).as_slice()) };
+		let z_slice: &[f32] =
+			unsafe { crate::hacks::coerce(z.subrows(0, n).as_slice()) };
+		let mus_slice: &mut [f32] = unsafe {
+			crate::hacks::coerce(mus.rb_mut().subrows_mut(0, n).as_slice_mut())
+		};
+		let shifts_slice: &mut [f32] = unsafe {
+			crate::hacks::coerce(
+				shifts.rb_mut().subrows_mut(0, n).as_slice_mut(),
+			)
+		};
+		let rho_f32: f32 = unsafe { crate::hacks::coerce(rho) };
+		secular::compute_eigenvalues_f32(
+			mus_slice,
+			shifts_slice,
+			d_slice,
+			z_slice,
+			rho_f32,
+			width,
+			par,
+		);
 	} else {
-		#[cfg(feature = "rayon")]
-		{
-			use rayon::prelude::*;
-			let mus = mus.rb_mut().subrows_mut(0, n).as_slice_mut();
-			let shifts = shifts.rb_mut().subrows_mut(0, n).as_slice_mut();
-			crate::utils::thread::with_width(par, width, |par| {
-				crate::utils::thread::for_each(
-					par,
-					width,
-					mus.par_iter_mut().zip(shifts.par_iter_mut()).enumerate(),
-					|(i, (mu, shift))| {
-						let (s, m) = secular_root(i, d, z, rho, rho_recip, n);
-						*shift = s;
-						*mu = m;
-					},
-				)
-			});
+		let rho = &rho;
+		let rho_recip = &rho.recip();
+		if width < 2 {
+			for i in 0..n {
+				let (shift, mu) = secular_root(i, d, z, rho, rho_recip, n);
+				shifts[i] = shift;
+				mus[i] = mu;
+			}
+		} else {
+			#[cfg(feature = "rayon")]
+			{
+				use rayon::prelude::*;
+				let mus = mus.rb_mut().subrows_mut(0, n).as_slice_mut();
+				let shifts = shifts.rb_mut().subrows_mut(0, n).as_slice_mut();
+				crate::utils::thread::with_width(par, width, |par| {
+					crate::utils::thread::for_each(
+						par,
+						width,
+						mus.par_iter_mut()
+							.zip(shifts.par_iter_mut())
+							.enumerate(),
+						|(i, (mu, shift))| {
+							let (s, m) =
+								secular_root(i, d, z, rho, rho_recip, n);
+							*shift = s;
+							*mu = m;
+						},
+					)
+				});
+			}
+			#[cfg(not(feature = "rayon"))]
+			unreachable!("a width of two or more needs a team");
 		}
-		#[cfg(not(feature = "rayon"))]
-		unreachable!("a width of two or more needs a team");
 	}
 	for i in n..full_n {
 		shifts[i] = zero();
