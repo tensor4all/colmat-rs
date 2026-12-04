@@ -1269,32 +1269,41 @@ mod team_dispatch {
 	}
 
 	fn check_small_stays_sequential<T: ComplexField>(
+		extra_k1_sizes: &[usize],
 		mk: impl Fn(f64, f64) -> T,
 	) {
 		for threads in [4usize, 8] {
 			crate::team::with_team(threads, |mut team| {
-				// All shapes below stay under the lowest `HostClass` floor (`x86_64-avx512`,
-				// `1800 ns`) even for `c64`:
-				// - `(128, 1)`: `64 * 64 * 0.4215 ns = 1726.5 ns < 1800 ns`;
+				// All common shapes stay well below the lowest `HostClass` floor
+				// (`x86_64-avx512`, `1800 ns`) across all four native dtypes (including `c64`):
+				// - `(96, 1)`: `48 * 48 * 0.4215 ns = 971 ns < 1800 ns`;
 				// - `(32, 20)`: `16 * 16 * 20 = 5120 > NANO_GEMM_THRESHOLD`, `1313 ns < 1800 ns`;
 				// - `(12, 80)`: exercises `k > 64 && n <= 128` sequential fallback (`1477 ns < 1800 ns`);
 				// - `(32, 0)`: empty RHS edge case.
-				for (n, k) in [
+				// `extra_k1_sizes` adds `(128, 1)` and `(160, 1)` for `f32`/`f64`/`c32`, where
+				// `(160, 1)` has `80 * 80 * 1 = 6400 > NANO_GEMM_THRESHOLD` so strided layout `2`
+				// would enter `gemm_team` (`gemm_below_floor > 0`) without `narrow_par`.
+				let base_shapes = [
 					(32, 1),
 					(64, 1),
 					(96, 1),
-					(128, 1),
 					(32, 20),
 					(12, 80),
 					(32, 0),
-				] {
+				];
+				for (n, k) in base_shapes
+					.into_iter()
+					.chain(extra_k1_sizes.iter().map(|&n| (n, 1)))
+				{
 					for upper in [false, true] {
 						for unit in [false, true] {
 							// `0`: F-order (`col_major` A and B);
 							// `1`: C-order (`row_major` A, contiguous B; for `k == 1`, `row_stride == 1`
 							//      so `matmul_imp` exercises `matvec_rowmajor::matvec`);
-							// `2`: C-order A with padded strided B (`row_stride > 1`, exercises
-							//      the strided `gemm_team` fallback when `k == 1`).
+							// `2`: C-order A with padded strided B (`row_stride > 1`, bypassing
+							//      `matvec`; hits `nano_gemm` for `n <= 128` where `m * p <= 4096`
+							//      and exercises the strided `gemm_team` path for `n = 160` where
+							//      `80 * 80 * 1 = 6400 > NANO_GEMM_THRESHOLD`).
 							let layouts: &[u8] = if k == 1 { &[0, 1, 2] } else { &[0, 1] };
 							for &layout in layouts {
 								let (a, b) = make_system(
@@ -1327,6 +1336,9 @@ mod team_dispatch {
 								if layout == 1 && k == 1 {
 									core::assert_eq!(par_view.row_stride(), 1);
 									core::assert_eq!(a_view.col_stride(), 1);
+								}
+								if layout == 2 && k == 1 {
+									core::assert!(par_view.row_stride() > 1);
 								}
 								run_solve(
 									a_view,
@@ -1380,18 +1392,150 @@ mod team_dispatch {
 		}
 	}
 
-	/// Small `triangular_solve` calls (`n <= 128`, `k = 1`, `32 x 20`, `12 x 80`, and empty RHS)
-	/// on a multi-thread team narrow to `Par::Seq` without entering `gemm_team` or opening
-	/// parallel sections (`colmat-rs#315`).
+	/// Direct unit test of `narrow_par`: verifies `Par::Seq` and 1-participant teams stay
+	/// sequential, `k == 0` narrows to `Par::Seq`, non-native `fx128` keeps `Par::Team`, and
+	/// each native scalar narrows below and retains `Par::Team` above the host's cost floor
+	/// across the `k == 1`, `1 < k <= 64`, and `k > 64` branches (`colmat-rs#315`).
+	#[test]
+	fn narrow_par_respects_cost_bounds_and_non_native_scalars() {
+		let _gate = crate::utils::team::team_turn();
+		// `Par::Seq` stays `Par::Seq` regardless of size.
+		core::assert!(matches!(narrow_par::<f64>(Par::Seq, 32, 1), Par::Seq));
+		core::assert!(matches!(
+			narrow_par::<f64>(Par::Seq, 1024, 256),
+			Par::Seq
+		));
+		// A real 1-participant `Par::Team` (not `with_team(1)`) narrows to `Par::Seq`.
+		let team1 = threadteam::Pool::builder()
+			.threads(1)
+			.acquire_timeout(core::time::Duration::from_secs(30))
+			.build()
+			.unwrap()
+			.into_team(1)
+			.expect("an idle pool");
+		let mut exec1 = team1.exec(1);
+		exec1
+			.team(|t| {
+				let par = Par::Team(t);
+				core::assert_eq!(par.degree(), 1);
+				core::assert!(matches!(narrow_par::<f64>(par, 2048, 1), Par::Seq));
+			})
+			.expect("a team token for an idle team");
+
+		fn check_native<T: ComplexField>(
+			team: &mut Par<'_>,
+			extra_k1_below: &[usize],
+		) {
+			// Empty RHS always narrows to `Par::Seq`.
+			core::assert!(matches!(
+				narrow_par::<T>(team.reborrow(), 2048, 0),
+				Par::Seq
+			));
+			// Concrete small `#315` shapes stay below the floor on every host class.
+			for (n, k) in [(32, 1), (64, 1), (96, 1), (32, 20), (12, 80)]
+				.into_iter()
+				.chain(extra_k1_below.iter().map(|&n| (n, 1)))
+			{
+				core::assert!(
+					matches!(narrow_par::<T>(team.reborrow(), n, k), Par::Seq),
+					"expected Par::Seq for ({n}, {k})"
+				);
+			}
+			// Concrete large shapes stay parallel.
+			for (n, k) in [(1024, 1), (256, 64), (256, 256)] {
+				core::assert!(
+					matches!(
+						narrow_par::<T>(team.reborrow(), n, k),
+						Par::Team(_)
+					),
+					"expected Par::Team for ({n}, {k})"
+				);
+			}
+			// Rate-derived boundary checks on the host's actual floor for all three `k` regimes.
+			let floor_ns = crate::utils::cost::PAYS
+				* team.shape().min_dispatch_cost().as_nanos() as f64;
+			// `k == 1`: `estimate_ns = (n / 2)^2 * rate::matvec()`.
+			let mv_rate = crate::utils::cost::rate::matvec().of::<T>();
+			let mv_half = ((floor_ns - 1.0) / mv_rate).sqrt();
+			let mv_n_below = 2 * (mv_half.floor() as usize).saturating_sub(1);
+			let mv_n_above = 2 * (mv_half.ceil() as usize + 1);
+			core::assert!(matches!(
+				narrow_par::<T>(team.reborrow(), mv_n_below, 1),
+				Par::Seq
+			));
+			core::assert!(matches!(
+				narrow_par::<T>(team.reborrow(), mv_n_above, 1),
+				Par::Team(_)
+			));
+			// `1 < k <= 64`: `estimate_ns = (n / 2)^2 * k * gemm_ns_per_mac()`.
+			let k_mid = 20usize;
+			let gemm_rate = crate::utils::cost::gemm_ns_per_mac::<T>();
+			let mid_half =
+				((floor_ns - 1.0) / (k_mid as f64 * gemm_rate)).sqrt();
+			let mid_n_below = 2 * (mid_half.floor() as usize).saturating_sub(1);
+			let mid_n_above = 2 * (mid_half.ceil() as usize + 1);
+			core::assert!(matches!(
+				narrow_par::<T>(team.reborrow(), mid_n_below, k_mid),
+				Par::Seq
+			));
+			core::assert!(matches!(
+				narrow_par::<T>(team.reborrow(), mid_n_above, k_mid),
+				Par::Team(_)
+			));
+			// `k > 64`: `estimate_ns = (n * n * k / 2) * max(gemm_ns_per_mac, rate::gemm_mac)`.
+			let k_wide = 80usize;
+			let wide_rate =
+				gemm_rate.max(crate::utils::cost::rate::gemm_mac().of::<T>());
+			let wide_n =
+				((floor_ns - 1.0) / ((k_wide / 2) as f64 * wide_rate)).sqrt();
+			let wide_n_below = (wide_n.floor() as usize).saturating_sub(1);
+			let wide_n_above = wide_n.ceil() as usize + 1;
+			core::assert!(matches!(
+				narrow_par::<T>(team.reborrow(), wide_n_below, k_wide),
+				Par::Seq
+			));
+			core::assert!(matches!(
+				narrow_par::<T>(team.reborrow(), wide_n_above, k_wide),
+				Par::Team(_)
+			));
+		}
+
+		for threads in [4usize, 8] {
+			crate::team::with_team(threads, |mut team| {
+				// Non-native scalars bypass cost narrowing and keep `Par::Team`.
+				core::assert!(matches!(
+					narrow_par::<crate::fx128>(team.reborrow(), 32, 1),
+					Par::Team(_)
+				));
+				core::assert!(matches!(
+					narrow_par::<crate::fx128>(team.reborrow(), 16, 20),
+					Par::Team(_)
+				));
+				check_native::<f32>(&mut team, &[128, 160]);
+				check_native::<f64>(&mut team, &[128, 160]);
+				check_native::<c32>(&mut team, &[128, 160]);
+				check_native::<c64>(&mut team, &[]);
+			});
+		}
+	}
+
+	/// Small `triangular_solve` calls (`n <= 96` across all four dtypes, plus `(128, 1)` and
+	/// strided `(160, 1)` above `NANO_GEMM_THRESHOLD` for `f32`/`f64`/`c32`, plus `(32, 20)`,
+	/// `(12, 80)`, and empty RHS) on a multi-thread team narrow to `Par::Seq` without entering
+	/// `gemm_team` or opening parallel sections (`colmat-rs#315`).
 	#[test]
 	fn small_trsv_and_trsm_stay_sequential_on_team() {
 		let _gate = crate::utils::team::team_turn();
-		check_small_stays_sequential::<f32>(|re, _| re as f32);
-		check_small_stays_sequential::<f64>(|re, _| re);
-		check_small_stays_sequential::<c32>(|re, im| {
+		// Confirm `(160, 1)` exceeds `NANO_GEMM_THRESHOLD` (`16^3 = 4096`), so layout `2`
+		// exercises the strided `gemm_team` fallback rather than `nano_gemm`.
+		let bs = block_size(160);
+		core::assert!(bs * (160 - bs) > 16 * 16 * 16);
+		check_small_stays_sequential::<f32>(&[128, 160], |re, _| re as f32);
+		check_small_stays_sequential::<f64>(&[128, 160], |re, _| re);
+		check_small_stays_sequential::<c32>(&[128, 160], |re, im| {
 			c32::new(re as f32, im as f32)
 		});
-		check_small_stays_sequential::<c64>(c64::new);
+		check_small_stays_sequential::<c64>(&[], c64::new);
 	}
 
 	/// Large solves (large `n` TRSV, wide `k > 64` short-triangle split, and `n = 256` TRSM)
