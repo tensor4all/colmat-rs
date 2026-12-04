@@ -55,6 +55,14 @@ pub enum LsmrError<T> {
 		rel_residual: T,
 	},
 }
+impl<T: core::fmt::Debug> core::fmt::Display for LsmrError<T> {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence { .. } => f.write_str("LSMR did not converge"),
+		}
+	}
+}
+impl<T: core::fmt::Debug> core::error::Error for LsmrError<T> {}
 /// The power of two nearest `x` (rounding to the nearer neighbour, so a value inside
 /// `[1/sqrt(2), sqrt(2))` gives one), or one when `x` is zero or non-finite.
 ///

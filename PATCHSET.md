@@ -48,6 +48,15 @@ upstream `faer`.
   Evidence is the `banded_cholesky` LAPACK validation family and public contract
   tests. [Design and verification](docs/worklogs/2026-12-03-banded-cholesky-351.md).
 
+- EXPERIMENT: `Display` and `core::error::Error` for every public error type that lacked them
+  ([#348](https://github.com/tensor4all/colmat-rs/issues/348)): `linalg::{svd, evd, gevd, polar}`
+  (including `linalg::evd::{SylvesterError, BalanceError}`), `TryReserveError`,
+  `matrix_free::{conjugate_gradient, bicgstab, lsmr}` and `utils::approx`. Unconditional
+  (`core::fmt`, `core::error`), no `source()`, messages taken from the variant docs; the doc of
+  `EvdError::NoConvergence` is corrected to match what the functions return.
+  `linalg::lu::partial_pivoting::factor::LdltError` is left out on maintainer request. Upstream
+  faer at Codeberg `0ecd846` has the same gap; nothing was filed upstream (deferred-feedback
+  rule). Evidence: `faer/tests/error_traits.rs`; no performance claim.
 - EXPERIMENT: packed QL and RQ factorizations, `linalg::ql::no_pivoting` and
   `linalg::rq::no_pivoting` (`_in_place` kernel, the QR/LQ scratch query for the
   same shape, `Par`,

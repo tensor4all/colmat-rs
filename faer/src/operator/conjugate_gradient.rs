@@ -45,6 +45,23 @@ pub enum CgError<T: ComplexField> {
 		rel_residual: T::Real,
 	},
 }
+impl<T: ComplexField> core::fmt::Display for CgError<T> {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NonPositiveDefiniteOperator => f.write_str(
+				"conjugate gradient: operator, or the preconditioned residual \
+				 product, is not positive definite",
+			),
+			Self::NonPositiveDefinitePreconditioner => f.write_str(
+				"conjugate gradient: preconditioner is not positive definite",
+			),
+			Self::NoConvergence { .. } => {
+				f.write_str("conjugate gradient did not converge")
+			},
+		}
+	}
+}
+impl<T: ComplexField> core::error::Error for CgError<T> {}
 impl<T: RealField> Default for CgParams<T> {
 	#[inline]
 	fn default() -> Self {

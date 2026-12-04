@@ -17,6 +17,18 @@ pub struct SchurEigenvalueError {
 	/// First row of the rejected conjugate block.
 	pub position: usize,
 }
+impl core::fmt::Display for SchurEigenvalueError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		let Self { position } = self;
+		write!(
+			f,
+			"generalized Schur eigenvalue extraction failed: cannot scale or \
+			 evaluate the real conjugate block at row {position} in the \
+			 working precision"
+		)
+	}
+}
+impl core::error::Error for SchurEigenvalueError {}
 
 fn equilibrate<T: RealField>(
 	a: &mut [T; 4],

@@ -41,9 +41,22 @@ use tridiag::TridiagParams;
 /// eigendecomposition error
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EvdError {
-	/// reached max iterations
+	/// the iteration did not converge, or the input or result was nonfinite;
+	/// an entry point may also return it for an input condition listed in its
+	/// `# Errors` section
 	NoConvergence,
 }
+impl core::fmt::Display for EvdError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence => f.write_str(
+				"eigendecomposition did not converge, or the input or result \
+				 was not finite",
+			),
+		}
+	}
+}
+impl core::error::Error for EvdError {}
 /// schur to eigendecomposition conversion parameters
 #[derive(Clone, Copy, Debug)]
 pub struct EvdFromSchurParams {
@@ -1765,6 +1778,17 @@ pub struct SchurReorderError {
 	/// Current first row of the moving block, after the last successful swap.
 	pub position: usize,
 }
+impl core::fmt::Display for SchurReorderError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		let Self { position } = self;
+		write!(
+			f,
+			"Schur block swap rejected as ill-conditioned; moving block \
+			 starts at row {position}"
+		)
+	}
+}
+impl core::error::Error for SchurReorderError {}
 /// Workspace for [`reorder_schur_real`] and [`reorder_schur_cplx`]: a copy of
 /// the rows and columns of `t` and the columns of `q` that one adjacent swap
 /// updates, so that a rejected swap can be undone.

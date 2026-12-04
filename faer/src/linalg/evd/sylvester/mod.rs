@@ -43,6 +43,22 @@ pub enum SylvesterError {
 	/// except for non-finite input, where it is not written.
 	NoConvergence,
 }
+impl core::fmt::Display for SylvesterError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NearCommonEigenvalues => f.write_str(
+				"Sylvester equation: A and -B (Lyapunov: A and -A^H) have \
+				 common or very close eigenvalues; X holds a perturbed \
+				 solution",
+			),
+			Self::NoConvergence => f.write_str(
+				"Sylvester solve failed: non-finite input, Schur \
+				 nonconvergence, or a solution that is not representable",
+			),
+		}
+	}
+}
+impl core::error::Error for SylvesterError {}
 
 /// what `?TRSYL`/`?TRSYL3` return besides the solution: the solution written to
 /// `C` solves $\mathrm{op}(A) X \pm X \mathrm{op}(B) = \mathrm{scale} \cdot

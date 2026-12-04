@@ -125,6 +125,25 @@ pub enum BicgError<T> {
 		iter_count: usize,
 	},
 }
+impl<T: core::fmt::Debug> core::fmt::Display for BicgError<T> {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence { .. } => f.write_str(
+				"BiCGSTAB reached the iteration limit without converging",
+			),
+			Self::Breakdown { iter_count, .. } => {
+				let s = if *iter_count == 1 { "" } else { "s" };
+				write!(
+					f,
+					"BiCGSTAB broke down numerically after {iter_count} \
+					 iteration{s}; the last accepted iterate is kept in the \
+					 output"
+				)
+			},
+		}
+	}
+}
+impl<T: core::fmt::Debug> core::error::Error for BicgError<T> {}
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 /// executes bicgstab using the provided preconditioners
 ///
