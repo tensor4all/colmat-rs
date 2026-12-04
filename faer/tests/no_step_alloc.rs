@@ -592,6 +592,73 @@ fn parallel_regions_allocate_nothing() {
 				}
 			}
 
+			// Lower-triangular product cut into equal-area column ranges: allocation-free across
+			// architectures (x86 kernel path for native dtypes on x86_64, generic flat split
+			// elsewhere and for `fx128` on every target).
+			{
+				use colmat::linalg::matmul::triangular::{
+					BlockStructure, matmul as tri_matmul,
+				};
+				let (n, k) = (257usize, 128usize);
+				let a = sample(n, k, 34);
+				let b = sample(k, n, 35);
+				let mut c = sample(n, n, 36);
+				for block in [
+					BlockStructure::TriangularLower,
+					BlockStructure::StrictTriangularLower,
+				] {
+					let (allocs, _, parallel, st) = counted_stats(|| {
+						tri_matmul(
+							c.as_mut(),
+							block,
+							colmat::Accum::Add,
+							a.as_ref(),
+							BlockStructure::Rectangular,
+							b.as_ref(),
+							BlockStructure::Rectangular,
+							-1.0,
+							par.reborrow(),
+						);
+					});
+					assert!(
+						parallel > 0 && st.gemm_lower_by_area > 0,
+						"tri_matmul {block:?}, width {width}: did not dispatch lower_by_area: {st:?}"
+					);
+					assert_eq!(
+						allocs, 0,
+						"tri_matmul {block:?}, width {width}"
+					);
+				}
+				let (fn_, fk) = (192usize, 64usize);
+				let fa = Mat::<colmat::fx128>::from_fn(fn_, fk, |i, j| {
+					colmat::fx128::from_f64(a[(i, j)])
+				});
+				let fb = Mat::<colmat::fx128>::from_fn(fk, fn_, |i, j| {
+					colmat::fx128::from_f64(b[(i, j)])
+				});
+				let mut fc = Mat::<colmat::fx128>::from_fn(fn_, fn_, |i, j| {
+					colmat::fx128::from_f64(c[(i, j)])
+				});
+				let (allocs, _, parallel, st) = counted_stats(|| {
+					tri_matmul(
+						fc.as_mut(),
+						BlockStructure::TriangularLower,
+						colmat::Accum::Add,
+						fa.as_ref(),
+						BlockStructure::Rectangular,
+						fb.as_ref(),
+						BlockStructure::Rectangular,
+						colmat::fx128::from_f64(-1.0),
+						par.reborrow(),
+					);
+				});
+				assert!(
+					parallel > 0 && st.gemm_lower_by_area > 0,
+					"tri_matmul fx128, width {width}: did not dispatch lower_by_area: {st:?}"
+				);
+				assert_eq!(allocs, 0, "tri_matmul fx128, width {width}");
+			}
+
 			// `join_sized`, the LU swap stage's split, with closures that capture
 			let mut left = [0usize; 4];
 			let mut right = [0usize; 4];
