@@ -96,9 +96,10 @@ pub struct BicgInfo<T> {
 }
 /// algorithm error
 ///
-/// Both variants carry the residual of the last finite iterate, so a caller can restart
-/// from the returned `out`. A [`Breakdown`](BicgError::Breakdown) is a numerical
-/// breakdown (a vanishing direction, `rho`/`alpha`/`omega` in the scalar recurrences);
+/// Both variants carry the residual of the last accepted iterate. It is kept
+/// in `out`, with no promise that restarting from it helps. A
+/// [`Breakdown`](BicgError::Breakdown) is a numerical breakdown (a vanishing
+/// direction, `rho`/`alpha`/`omega` in the scalar recurrences);
 /// [`NoConvergence`](BicgError::NoConvergence) means `max_iters` was reached.
 #[derive(Copy, Clone, Debug)]
 #[non_exhaustive]
@@ -112,14 +113,15 @@ pub enum BicgError<T> {
 	},
 	/// numerical breakdown: a direction or a step vanished
 	///
-	/// In the scalar recurrences this is `rho = 0`, `alpha = 0` or `omega = 0`; in this
-	/// block implementation it is the equivalent rank test on `r̃ᵀ v`, a half step that is
-	/// not finite, or a new residual that is not finite. The last finite iterate stays in
-	/// `out`, and one usually restarts from it rather than raising `max_iters`.
+	/// In the scalar recurrences this is `rho = 0`, `alpha = 0` or `omega = 0`;
+	/// in this block implementation it is the equivalent rank test on `r̃ᵀ v`,
+	/// a half step that is not finite, or a new residual that is not finite.
+	/// The last accepted iterate stays in `out`; restarting from it is not
+	/// guaranteed to help.
 	Breakdown {
-		/// absolute residual at the last finite iterate
+		/// absolute residual at the last accepted iterate
 		abs_residual: T,
-		/// relative residual at the last finite iterate
+		/// relative residual at the last accepted iterate
 		rel_residual: T,
 		/// number of iterations executed, the breakdown included
 		iter_count: usize,
@@ -154,14 +156,14 @@ impl<T: core::fmt::Debug> core::error::Error for BicgError<T> {}
 /// `core::ops::ControlFlow<()>` to request a stop. A stopped iterate remains in
 /// `out`; the returned info has `stopped = true` and does not imply convergence.
 /// Initial convergence needs no update and does not call the callback, and a
-/// numerical breakdown does not call it either: the last finite iterate (a kept
+/// numerical breakdown does not call it either: the last accepted iterate (a kept
 /// half step included) remains in `out` and the error carries its residual.
 ///
 /// # Errors
 /// Returns [`BicgError::Breakdown`] when the iteration breaks down -- the rank test on
 /// `r̃ᵀ v` reports no direction left, the half step is not finite, or the new residual is
 /// not finite -- and [`BicgError::NoConvergence`] when `max_iters` is reached first. Both
-/// carry the residual of the last finite iterate.
+/// carry the residual of the last accepted iterate.
 #[track_caller]
 pub fn bicgstab<T: ComplexField, C: IterationControl>(
 	out: MatMut<'_, T>,

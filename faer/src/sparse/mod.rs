@@ -112,7 +112,12 @@ impl From<alloc::collections::TryReserveError> for FaerError {
 impl core::fmt::Display for FaerError {
 	#[inline]
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-		core::fmt::Debug::fmt(self, f)
+		match self {
+			Self::IndexOverflow => f.write_str(
+				"sparse index exceeds the maximum value of its index type",
+			),
+			Self::OutOfMemory => f.write_str("sparse allocation failed"),
+		}
 	}
 }
 impl core::error::Error for FaerError {}
@@ -138,10 +143,27 @@ impl From<FaerError> for CreationError {
 impl core::fmt::Display for CreationError {
 	#[inline]
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-		core::fmt::Debug::fmt(self, f)
+		match self {
+			Self::Generic(e) => {
+				write!(f, "failed to create a sparse matrix: {e}")
+			},
+			Self::OutOfBounds { row, col } => write!(
+				f,
+				"sparse matrix entry is out of bounds at row {row}, column \
+				 {col}"
+			),
+		}
 	}
 }
-impl core::error::Error for CreationError {}
+impl core::error::Error for CreationError {
+	#[inline]
+	fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+		match self {
+			Self::Generic(e) => Some(e),
+			Self::OutOfBounds { .. } => None,
+		}
+	}
+}
 #[inline(always)]
 pub(crate) fn windows2<I>(
 	slice: &[I],
