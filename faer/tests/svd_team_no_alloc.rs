@@ -39,8 +39,8 @@ std::thread_local! {
 /// lands inside whichever warm call is being counted, and the count reports
 /// libtest's three allocations as faer's (#362: f64 n = 1024 F on the CI
 /// runner, f32 on a Zen 2 host). The harness thread is therefore excluded. The
-/// test body and the team's workers never run on `main` (`check_all` asserts
-/// this for the body), so no allocation of the measured call is dropped.
+/// test body and the team's workers never run on `main` (the `assert_ne!` in
+/// the test asserts this for the body), so no allocation of the measured call is dropped.
 ///
 /// `thread::current()` can allocate the first time a thread calls it, and that
 /// allocation comes back into this allocator. `IN_COUNT` makes the nested call
@@ -140,7 +140,8 @@ macro_rules! warm {
 	}};
 }
 
-/// a warm thin `svd` on a team of two allocates nothing
+/// a warm thin `svd` allocates nothing on teams of 2, 4 and 8
+
 #[test]
 #[cfg_attr(
 	not(target_arch = "x86_64"),
@@ -155,23 +156,29 @@ fn svd_on_a_team_allocates_nothing() {
 		"the test body runs on the harness thread, whose allocations are not \
 		 counted"
 	);
-	colmat::team::with_team(2, |mut par| {
-		let mut failures = Vec::new();
-		for (m, n) in [(400, 300), (300, 400)] {
-			let c = warm!(f64, m, n, par, |i, j| noise(i, j, 1));
-			println!("f64 {m}x{n}: {c}");
-			if c != 0 {
-				failures.push(format!("f64 {m}x{n}: {c} allocations"));
+	for width in [2, 4, 8] {
+		colmat::team::with_team(width, |mut par| {
+			let mut failures = Vec::new();
+			for (m, n) in [(400, 300), (300, 400)] {
+				let c = warm!(f64, m, n, par, |i, j| noise(i, j, 1));
+				println!("f64 {m}x{n} team {width}: {c}");
+				if c != 0 {
+					failures.push(format!(
+						"f64 {m}x{n} team {width}: {c} allocations"
+					));
+				}
+				let c = warm!(c64, m, n, par, |i, j| c64::new(
+					noise(i, j, 1),
+					noise(j, i, 2)
+				));
+				println!("c64 {m}x{n} team {width}: {c}");
+				if c != 0 {
+					failures.push(format!(
+						"c64 {m}x{n} team {width}: {c} allocations"
+					));
+				}
 			}
-			let c = warm!(c64, m, n, par, |i, j| c64::new(
-				noise(i, j, 1),
-				noise(j, i, 2)
-			));
-			println!("c64 {m}x{n}: {c}");
-			if c != 0 {
-				failures.push(format!("c64 {m}x{n}: {c} allocations"));
-			}
-		}
-		assert!(failures.is_empty(), "warm calls allocated: {failures:#?}");
-	});
+			assert!(failures.is_empty(), "warm calls allocated: {failures:#?}");
+		});
+	}
 }
