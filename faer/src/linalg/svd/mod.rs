@@ -1182,6 +1182,830 @@ pub fn pseudoinverse_from_svd_with_tolerance<T: ComplexField>(
 		par,
 	);
 }
+
+/// truncated-svd least squares parameters for [`lstsq_from_svd`] and
+/// [`svd_lstsq`]
+///
+/// # Rank cut-off
+///
+/// let $k = \min(m, n)$ and $\sigma_j$ the real part of `s[j]` for $j < k$:
+/// [`svd`] writes the singular values as real numbers stored in `T`, so an
+/// imaginary part is ignored. let $\sigma_\max = \max_{j < k} |\sigma_j|$, the
+/// maximum over all `k` entries, not `s[0]`: `s` need not be sorted, there is
+/// no precondition and no panic on its order, and computing $\sigma_\max$ costs
+/// one extra $O(k)$ pass. the threshold is
+///
+/// $$\text{tol} = \max(\text{abs\_tol}, \text{rel\_tol} \cdot \sigma_\max)$$
+///
+/// - `abs_tol` absent counts as `0`; `rel_tol` absent means $\max(m, n) \cdot
+///   \varepsilon$, the default of [`pseudoinverse_from_svd`].
+/// - the tolerances are `f64` and the comparison is made in `T::Real`:
+///   `abs_tol` is rounded to `T::Real`. for $\text{rel\_tol} \cdot
+///   \sigma_\max$, the mantissa of `rel_tol` is first rounded to the precision
+///   of `T::Real` (its exponent is kept), then multiplied by the mantissa of
+///   $\sigma_\max$ in `T::Real` and rounded, and both exponents are applied
+///   afterwards (one more rounding if the result is subnormal). so neither an
+///   `f64` `rel_tol` below the range of `f32` nor a subnormal $\sigma_\max$
+///   loses the threshold, but the threshold is not the correctly rounded
+///   product: for `f32`, `rel_tol = 0.5 + 3 * 2^-27` rounds to `0.5` first, so
+///   with $\sigma_\max = 1.5$ the threshold is `0.75`, not the `0.75 + 2^-24`
+///   the exact product rounds to.
+/// - a negative or NaN `abs_tol` counts as `0`; `+inf` stays, and drops every
+///   finite $\sigma_j$. the relative term $\text{rel\_tol} \cdot \sigma_\max$
+///   counts as `0` when $\sigma_\max$ is not finite (a NaN $\sigma_j$ included)
+///   or when the product is negative or NaN (`inf * 0`, a NaN or negative
+///   `rel_tol`). so an infinite `rel_tol` drops every finite $\sigma_j$ only
+///   when $\sigma_\max$ is finite and positive. so $\text{tol} \ge 0$ always,
+///   and a zero singular value is never inverted.
+/// - $\sigma_j$ is kept unless $\sigma_j \le \text{tol}$ (strict: a value equal
+///   to the threshold is dropped), and [`SvdLstsqInfo::rank`] is the number
+///   kept. `rel_tol` is relative to $\sigma_\max$, **not** to the previous
+///   singular value.
+/// - for non-increasing `s`, as [`svd`] returns it, the kept values are a
+///   prefix and `rank` is its length. the routines do not rely on the order: a
+///   kept value is used wherever it sits.
+/// - non-finite: a NaN $\sigma_j$ is never $\le \text{tol}$, so it is kept and
+///   propagates into $X$ rather than silently lowering the rank. a NaN or
+///   infinite $\sigma_\max$ does not raise the threshold: it only removes the
+///   relative term, and the threshold is then `abs_tol`.
+///
+/// LAPACK `?gelss` with `rcond < 0` uses $\varepsilon \sigma_1$ (with a
+/// safe-minimum floor) instead of this default (`dgelss.f`, LAPACK 3.12.0).
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::svd::SvdLstsqParams;
+/// use colmat::{Spec, auto};
+///
+/// // keep singular values above 1e-10 * sigma_max, plus an absolute floor
+/// let params: Spec<SvdLstsqParams, f64> = Spec::new(SvdLstsqParams {
+///     rel_tol: Some(1e-10),
+///     abs_tol: Some(1e-300),
+///     ..auto!(f64)
+/// });
+/// assert_eq!(params.rel_tol, Some(1e-10));
+///
+/// // the default: abs_tol = 0, rel_tol = max(m, n) * eps
+/// let default: Spec<SvdLstsqParams, f64> = Default::default();
+/// assert_eq!((default.abs_tol, default.rel_tol), (None, None));
+/// ```
+#[derive(Copy, Clone, Debug)]
+pub struct SvdLstsqParams {
+	/// absolute singular value tolerance (see [rank cut-off](SvdLstsqParams#rank-cut-off))
+	pub abs_tol: Option<f64>,
+	/// singular value tolerance relative to the largest one (see
+	/// [rank cut-off](SvdLstsqParams#rank-cut-off))
+	pub rel_tol: Option<f64>,
+	#[doc(hidden)]
+	pub non_exhaustive: NonExhaustive,
+}
+impl<T: ComplexField> Auto<T> for SvdLstsqParams {
+	#[inline]
+	fn auto() -> Self {
+		Self {
+			abs_tol: None,
+			rel_tol: None,
+			non_exhaustive: NonExhaustive(()),
+		}
+	}
+}
+/// information about a truncated-svd least squares solve
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::svd::*;
+/// use colmat::{Mat, Par};
+/// use dyn_stack::{MemBuffer, MemStack};
+///
+/// // A = 0: every singular value is dropped, X = 0 and the rank is 0
+/// let a = Mat::<f64>::zeros(3, 2);
+/// let b = Mat::<f64>::ones(3, 1);
+/// let mut x = Mat::<f64>::ones(2, 1);
+/// let mut s = colmat::diag::Diag::<f64>::zeros(2);
+/// let mut mem = MemBuffer::new(svd_lstsq_scratch::<f64>(
+///     3,
+///     2,
+///     1,
+///     colmat::ParShape::Seq,
+///     Default::default(),
+/// ));
+/// let info: SvdLstsqInfo = svd_lstsq(
+///     a.as_ref(),
+///     x.as_mut(),
+///     s.as_mut(),
+///     b.as_ref(),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+///     Default::default(),
+///     Default::default(),
+/// )?;
+/// assert_eq!(info.rank, 0);
+/// assert!(x.as_ref().norm_max() == 0.0);
+/// # Ok::<(), SvdError>(())
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SvdLstsqInfo {
+	/// number of singular values kept (see
+	/// [rank cut-off](SvdLstsqParams#rank-cut-off)); `0` when every one is dropped
+	/// or when $\min(m, n) = 0$
+	pub rank: usize,
+}
+
+/// computes the layout of the workspace required by [`lstsq_from_svd`] for an
+/// `nrows x ncols` matrix and `rhs_ncols` right-hand sides
+///
+/// the request is exact: the `k x nrhs` product $U_k^H B$ and one
+/// `nrows x 1` rescaled column of `rhs` for the [range](lstsq_from_svd#range)
+/// repair; nothing when `min(nrows, ncols) == 0` or `rhs_ncols == 0`, where the
+/// solve returns before it takes any.
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::svd::lstsq_from_svd_scratch;
+/// let req = lstsq_from_svd_scratch::<f64>(5, 3, 2, colmat::ParShape::Seq);
+/// let _buffer = dyn_stack::MemBuffer::new(req);
+/// ```
+pub fn lstsq_from_svd_scratch<T: ComplexField>(
+	nrows: usize,
+	ncols: usize,
+	rhs_ncols: usize,
+	par: ParShape,
+) -> StackReq {
+	// the `k x nrhs` product `U_k^H B`, then the `m x 1` power-of-two rescaled
+	// copy of one column of `B` that the range repair takes (see
+	// `lstsq_from_svd`'s `# Range`); the gemm calls need no scratch. with
+	// `k == 0` or `nrhs == 0` the solve returns before it takes any
+	_ = par;
+	let k = Ord::min(nrows, ncols);
+	if k == 0 || rhs_ncols == 0 {
+		return StackReq::EMPTY;
+	}
+	StackReq::all_of(&[
+		temp_mat_scratch::<T>(k, rhs_ncols),
+		temp_mat_scratch::<T>(nrows, 1),
+	])
+}
+
+/// `tol * x` for a finite `x >= 0`, with both binary exponents applied after
+/// the product of the mantissas, so that neither an `f64` tolerance below the
+/// range of `R` (an `f32`, say) nor a subnormal `x` loses the product before
+/// its exponent is restored. `tol = m_t 2^e_t` and `x = m_x 2^e_x` with
+/// `m_t, m_x in [1, 2)`: `m_x m_t in [1, 4)` is rounded once (after `m_t` is
+/// rounded to `R`), and `2^(e_t + e_x)` is applied in exact power-of-two steps,
+/// with one rounding if the result is subnormal. a zero, negative, NaN or
+/// infinite `tol`, and a zero `x`, are multiplied directly, as before
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(tol > 0)` is not `tol <= 0`: it also takes a NaN
+fn mul_by_f64_tolerance<R: RealField>(tol: f64, x: &R) -> R {
+	use linalg::gevd::{exponent_of, mul_pow2 as scale_pow2};
+	if tol == f64::INFINITY && *x > zero::<R>() && x.is_finite() {
+		// `inf * x` directly: in double-double arithmetic (`fx128`) the
+		// product of an infinity and a finite value is NaN, not `+inf`
+		return infinity::<R>();
+	}
+	if !(tol > 0.0) || !tol.is_finite() || !(*x > zero::<R>()) || !x.is_finite()
+	{
+		return from_f64::<R>(tol) * x;
+	}
+	// both splits are exact power-of-two scalings
+	let e_t = exponent_of::<f64>(&tol);
+	let m_t = scale_pow2::<f64>(&tol, -e_t);
+	let e_x = exponent_of(x);
+	let m_x = scale_pow2(x, -e_x);
+	scale_pow2::<R>(&(m_x * from_f64::<R>(m_t)), e_t + e_x)
+}
+
+/// the threshold of the [rank cut-off](SvdLstsqParams#rank-cut-off): `tol >= 0`
+/// and never NaN, so that `!(sigma <= tol)` keeps a NaN singular value and
+/// drops a zero one
+fn lstsq_threshold<T: ComplexField>(
+	s: ColRef<'_, T>,
+	nrows: usize,
+	ncols: usize,
+	params: &SvdLstsqParams,
+) -> T::Real {
+	let abs: T::Real = match params.abs_tol {
+		Some(tol) => from_f64::<T::Real>(tol),
+		None => zero(),
+	};
+	// a negative or NaN absolute tolerance counts as 0
+	let abs = if abs >= zero::<T::Real>() {
+		abs
+	} else {
+		zero()
+	};
+	// sigma_max, and whether any singular value is NaN (`fmax` would drop it)
+	let mut smax = zero::<T::Real>();
+	let mut nan = false;
+	for j in 0..Ord::min(nrows, ncols) {
+		let x = s[j].real().abs();
+		if is_nan(&x) {
+			nan = true;
+		} else if x > smax {
+			smax = x;
+		}
+	}
+	// the relative term counts as 0 when sigma_max is not finite, or when the
+	// product is negative or NaN (`inf * 0`)
+	let rel_term = if nan || !smax.is_finite() {
+		zero()
+	} else {
+		// an explicit `rel_tol` keeps its exponent until after the product (an
+		// `f64` tolerance can lie below the range of an `f32` while the product
+		// does not); the default is formed in `T::Real` directly
+		let term = match params.rel_tol {
+			Some(tol) => mul_by_f64_tolerance::<T::Real>(tol, &smax),
+			None => {
+				eps::<T::Real>()
+					* from_f64::<T::Real>(Ord::max(nrows, ncols) as f64)
+					* smax
+			},
+		};
+		if term >= zero::<T::Real>() {
+			term
+		} else {
+			zero()
+		}
+	};
+	if abs >= rel_term { abs } else { rel_term }
+}
+
+/// `w_K = U_K^H b`, one product per maximal run of kept indices, so a dropped
+/// column of `u` is not read and its row of `w` is not written
+fn lstsq_project<T: ComplexField>(
+	w: MatMut<'_, T>,
+	u: MatRef<'_, T>,
+	b: MatRef<'_, T>,
+	kept: &impl Fn(usize) -> bool,
+	par: Par,
+) {
+	let mut w = w;
+	let mut par = par;
+	let k = w.nrows();
+	let mut j = 0;
+	while j < k {
+		if !kept(j) {
+			j += 1;
+			continue;
+		}
+		let start = j;
+		while j < k && kept(j) {
+			j += 1;
+		}
+		linalg::matmul::matmul(
+			w.rb_mut().get_mut(start..j, ..),
+			Accum::Replace,
+			u.get(.., start..j).adjoint(),
+			b,
+			one(),
+			par.reborrow(),
+		);
+	}
+}
+
+/// divides the kept rows of `w` by `sigma_j`, scaled by `2^q`: `q == 0` is the
+/// plain quotient; otherwise `w_j 2^(q - e_j) / m_j` with `sigma_j = m_j
+/// 2^e_j`, `m_j in [1, 2)`, so the shift is exact and the division by `m_j` is
+/// the one rounding. a dropped row is never read or written
+fn lstsq_divide_kept_rows<T: ComplexField>(
+	w: MatMut<'_, T>,
+	s: ColRef<'_, T>,
+	kept: &impl Fn(usize) -> bool,
+	q: isize,
+) {
+	use linalg::gevd::{exponent_of, mul_pow2 as scale_pow2};
+	let mut w = w;
+	for j in 0..w.nrows() {
+		if !kept(j) {
+			continue;
+		}
+		let sigma = s[j].real();
+		if q != 0 {
+			let ej = exponent_of(&sigma);
+			let inv_m = scale_pow2(&sigma, -ej).recip();
+			let shift = q - ej;
+			z!(w.rb_mut().row_mut(j))
+				.for_each(|uz!(e)| *e = scale_pow2(e, shift).mul_real(&inv_m));
+			continue;
+		}
+		let inv = sigma.recip();
+		if inv.is_finite() {
+			z!(w.rb_mut().row_mut(j)).for_each(|uz!(e)| *e = e.mul_real(&inv));
+		} else {
+			// a subnormal sigma has an infinite reciprocal, although
+			// `w / sigma` is representable: scale sigma by an exact power of
+			// two (`1 / sqrt(min_positive)`) until its reciprocal is finite,
+			// and scale the quotient back
+			let c = min_positive::<T::Real>().sqrt().recip();
+			let inv = sigma.mul_pow2(&c).recip();
+			z!(w.rb_mut().row_mut(j))
+				.for_each(|uz!(e)| *e = e.mul_real(&inv).mul_pow2(&c));
+		}
+	}
+}
+
+/// `x = V_K W_K`, one product per maximal run of kept indices (for the
+/// non-increasing output of `svd` that is a single prefix); a dropped row of
+/// `w` and the matching column of `v` are never read
+fn lstsq_apply_v<T: ComplexField>(
+	x: MatMut<'_, T>,
+	v: MatRef<'_, T>,
+	w: MatRef<'_, T>,
+	kept: &impl Fn(usize) -> bool,
+	par: Par,
+) {
+	let mut x = x;
+	let mut par = par;
+	let k = w.nrows();
+	let mut first = true;
+	let mut j = 0;
+	while j < k {
+		if !kept(j) {
+			j += 1;
+			continue;
+		}
+		let start = j;
+		while j < k && kept(j) {
+			j += 1;
+		}
+		linalg::matmul::matmul(
+			x.rb_mut(),
+			if first { Accum::Replace } else { Accum::Add },
+			v.get(.., start..j),
+			w.get(start..j, ..),
+			one(),
+			par.reborrow(),
+		);
+		first = false;
+	}
+}
+
+#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat like pseudoinverse_from_svd_with_tolerance
+/// solves $\min \|A X - B\|_2$ with minimum $\|X\|_2$ after truncating the
+/// singular values of $A$, given its thin svd factors $S$, $U$ and $V$
+/// (`?gelss` from an existing svd)
+///
+/// with $A = U S V^H$ of shape `(m, n)`, $k = \min(m, n)$ and the kept set $K$
+/// of the [rank cut-off](SvdLstsqParams#rank-cut-off), $X$ is overwritten with
+///
+/// $$X = \sum_{j \in K} v_j \sigma_j^{-1} u_j^H B,$$
+///
+/// and the number of kept values is returned in [`SvdLstsqInfo::rank`]. a tall,
+/// square or wide $A$ is accepted.
+///
+/// - `x` is `n x nrhs` and is only written, never read: a previous content does
+///   not matter.
+/// - `rhs` is $B$, `m x nrhs`. a NaN or infinity in `rhs` propagates into `x`
+///   when `rank > 0`.
+/// - non-finite singular values do not switch the cut-off off. a NaN $\sigma_j$
+///   is kept, and a NaN or infinite $\sigma_\max$ only removes the relative
+///   term, so $\text{tol} \ge 0$ and a zero $\sigma_j$ is never inverted. this
+///   deliberately differs from
+///   [`ColPivQrParams`](crate::linalg::qr::col_pivoting::factor::ColPivQrParams),
+///   which ignores its tolerances on non-finite input: there that only means
+///   not truncating, here it would mean dividing by zero. see the [rank
+///   cut-off](SvdLstsqParams#rank-cut-off).
+/// - `u` is `m x k'` and `v` is `n x k'` with `k' >= k`, and `s` has at least
+///   `k` entries; only the first `k` of each are read, so thin and full factors
+///   both work.
+/// - `rank == 0` (every value dropped, $A = 0$, `m == 0` or `n == 0`) writes $X
+///   = 0$. `nrhs == 0` writes nothing and still reports the rank.
+///
+/// # Range
+/// every right-hand side is first solved with the plain arithmetic, all at
+/// once: $W_K = U_K^H B$, each kept row divided by $\sigma_j$, then
+/// $X = V_K W_K$. a column is then solved again on its own when its column of
+/// $X$ came out non-finite from a finite `rhs` column (an intermediate
+/// overflowed), or when that `rhs` column's largest entry is below
+/// `sfmin / eps` (the projection may have underflowed). the repair:
+///
+/// - shifts the `rhs` column by the smallest power of two that brings its
+///   largest entry into `[sfmin / eps, eps / sfmin)`, the bounds LAPACK
+///   `?gelss` rescales $B$ into;
+/// - scales that column's quotients $(u_j^H b) / \sigma_j$ down by a power of
+///   two only if the largest would leave that range;
+/// - undoes both shifts on that column of $X$ once.
+///
+/// a column never shares a scale with another, and a column the plain
+/// arithmetic handles is left exactly as it computed it. magnitudes are
+/// `max(|re|, |im|)`, so a finite complex entry near the largest finite value
+/// is not mistaken for a non-finite one. accuracy is normwise per column: in a
+/// repaired column, an entry far below the column's largest (by more than
+/// about the exponent range of `T::Real`) can be lost to underflow, and an
+/// entry of $X$ is infinite only when its value exceeds the largest finite
+/// value. a NaN or an infinity in `rhs` or in a kept $\sigma_j$, or a
+/// non-finite projection that the shift does not cure (a NaN in `u`, say), is
+/// not repaired and propagates. the bounds assume factors with orthonormal
+/// columns, as [`svd`] returns them. a subnormal $\sigma_j$ is divided, not
+/// inverted.
+///
+/// on every call this costs one pass over `rhs` and one over `x`; a repaired
+/// column also costs a copy of its `rhs` column and two matrix-vector products.
+///
+/// the workspace is sized by [`lstsq_from_svd_scratch`] with the same `m`, `n`
+/// and `nrhs`. the call makes no allocation of its own. the products go through
+/// [`linalg::matmul::matmul`]: its native kernel runs on x86_64 with `std` and
+/// AVX-512F or AVX2 with FMA; on other targets, without `std`, or on an x86_64
+/// CPU without those features it falls back to the `gemm` crate, which may
+/// allocate a packing buffer above its retention cap (tensor4all/faer#56).
+///
+/// # Panics
+/// panics if `u.nrows() != rhs.nrows()`, `v.nrows() != x.nrows()`,
+/// `x.ncols() != rhs.ncols()`, `u.ncols() < k`, `v.ncols() < k` or `s.dim() <
+/// k`. factors already truncated to `r < k` columns are therefore rejected:
+/// pass the thin factors and set the [rank cut-off](SvdLstsqParams#rank-cut-off)
+/// instead.
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::svd::*;
+/// use colmat::{Mat, Par, mat};
+/// use dyn_stack::{MemBuffer, MemStack};
+///
+/// // rank 1: the second singular value is zero up to rounding
+/// let a = mat![[1.0f64, 1.0], [1.0, 1.0], [0.0, 0.0]];
+/// let b = mat![[2.0f64], [2.0], [0.0]];
+/// let (m, n) = (a.nrows(), a.ncols());
+/// let k = Ord::min(m, n);
+///
+/// let mut s = colmat::diag::Diag::<f64>::zeros(k);
+/// let mut u = Mat::<f64>::zeros(m, k);
+/// let mut v = Mat::<f64>::zeros(n, k);
+/// let mut mem = MemBuffer::new(svd_scratch::<f64>(
+///     m,
+///     n,
+///     ComputeSvdVectors::Thin,
+///     ComputeSvdVectors::Thin,
+///     colmat::ParShape::Seq,
+///     Default::default(),
+/// ));
+/// svd(
+///     a.as_ref(),
+///     s.as_mut(),
+///     Some(u.as_mut()),
+///     Some(v.as_mut()),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+///     Default::default(),
+/// )
+/// .unwrap();
+///
+/// let mut x = Mat::<f64>::zeros(n, 1);
+/// let mut mem = MemBuffer::new(lstsq_from_svd_scratch::<f64>(
+///     m,
+///     n,
+///     1,
+///     colmat::ParShape::Seq,
+/// ));
+/// let info = lstsq_from_svd(
+///     x.as_mut(),
+///     s.as_ref(),
+///     u.as_ref(),
+///     v.as_ref(),
+///     b.as_ref(),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+///     Default::default(),
+/// );
+/// assert_eq!(info.rank, 1);
+/// // the minimum-norm solution of x0 + x1 = 2
+/// assert!((x[(0, 0)] - 1.0).abs() < 1e-14 && (x[(1, 0)] - 1.0).abs() < 1e-14);
+/// ```
+pub fn lstsq_from_svd<T: ComplexField>(
+	x: MatMut<'_, T>,
+	s: DiagRef<'_, T>,
+	u: MatRef<'_, T>,
+	v: MatRef<'_, T>,
+	rhs: MatRef<'_, T>,
+	par: Par,
+	stack: &mut MemStack,
+	params: Spec<SvdLstsqParams, T>,
+) -> SvdLstsqInfo {
+	let mut x = x;
+	let mut par = par;
+	let (m, n) = (u.nrows(), v.nrows());
+	let nrhs = rhs.ncols();
+	let k = Ord::min(m, n);
+	assert!(u.nrows() == rhs.nrows());
+	assert!(v.nrows() == x.nrows());
+	assert!(x.ncols() == rhs.ncols());
+	assert!(u.ncols() >= k);
+	assert!(v.ncols() >= k);
+	assert!(s.dim() >= k);
+
+	let s = s.column_vector();
+	let tol = lstsq_threshold::<T>(s, m, n, &params);
+	// keep sigma_j unless sigma_j <= tol: a NaN is kept, a zero never is
+	#[allow(clippy::neg_cmp_op_on_partial_ord)]
+	// `!(<=)` is not `>`: it keeps a NaN
+	let kept = |j: usize| !(s[j].real() <= tol);
+	let rank = (0..k).filter(|&j| kept(j)).count();
+	if rank == 0 {
+		x.fill(zero());
+		return SvdLstsqInfo { rank };
+	}
+	if nrhs == 0 {
+		return SvdLstsqInfo { rank };
+	}
+
+	let u = u.get(.., ..k);
+	let v = v.get(.., ..k);
+	// W = U_k^H B, with the kept rows scaled by 1 / sigma_j. a dropped row is
+	// never read, so what a dropped column of U holds (a NaN, say) stays there
+	//
+	// `W` is zero-initialized, not left uninitialized: the stack temporary can
+	// only be viewed as an initialized `MatMut`, and the ordinary `matmul` may
+	// form `&mut` to a destination element before writing it (the row-major
+	// matvec route does), which `temp_mat_uninit` forbids. the overwrite-only
+	// `matmul_with_conj_uninit` needs a `MatUninitMut`, which the stack
+	// temporaries do not offer. the fill is `O(k nrhs)` against the product's
+	// `O(m k nrhs)`.
+	let (mut w, stack) = temp_mat_zeroed::<T, _, _>(k, nrhs, stack);
+	let mut w = w.as_mat_mut();
+
+	// fast path: the plain arithmetic, every right-hand side at once
+	lstsq_project(w.rb_mut(), u, rhs, &kept, par.reborrow());
+	lstsq_divide_kept_rows(w.rb_mut(), s, &kept, 0);
+	lstsq_apply_v(x.rb_mut(), v, w.rb(), &kept, par.reborrow());
+
+	// range repair (see `# Range`), one right-hand side at a time, so a column
+	// never shares a scale with another. a column is redone when its solution
+	// came out non-finite from a finite `B` (an intermediate overflowed) or
+	// when its largest entry is below `smlnum` (the projection may have
+	// underflowed). `smlnum` and `bignum` are the bounds `?gelss` scales `B`
+	// into (`dgelss.f` 384-387 and 415-431, LAPACK 3.12.0). magnitudes are
+	// `max(|re|, |im|)`, which cannot overflow for a finite entry (`|re| +
+	// |im|` can). a non-finite kept `sigma_j` turns the repair off, so it
+	// propagates
+	use linalg::gevd::{exponent_of, mul_pow2 as scale_pow2};
+	let smlnum = min_positive::<T::Real>() / eps::<T::Real>();
+	let bignum = smlnum.recip();
+	let (e_lo, e_hi) = (exponent_of(&smlnum), exponent_of(&bignum));
+	let finite = |e: &T| e.real().is_finite() && e.imag().is_finite();
+	let mag = |e: &T| {
+		let (re, im) = (e.real().abs(), e.imag().abs());
+		if re >= im { re } else { im }
+	};
+	if (0..k).all(|j| !kept(j) || s[j].real().is_finite()) {
+		for c in 0..nrhs {
+			let b = rhs.get(.., c..c + 1);
+			let mut bmax = zero::<T::Real>();
+			let mut b_finite = true;
+			z!(b).for_each(|uz!(e)| {
+				if !finite(e) {
+					b_finite = false;
+				} else {
+					let a = mag(e);
+					if a > bmax {
+						bmax = a;
+					}
+				}
+			});
+			if !b_finite || bmax == zero::<T::Real>() {
+				continue;
+			}
+			let mut x_finite = true;
+			z!(x.rb().get(.., c..c + 1)).for_each(|uz!(e)| {
+				if !finite(e) {
+					x_finite = false;
+				}
+			});
+			if x_finite && bmax >= smlnum {
+				continue;
+			}
+			// step 1: the smallest power-of-two shift that brings the column's
+			// largest entry into `[smlnum, bignum)`, as `?gelss` does for `B`
+			let eb = if bmax < smlnum {
+				e_lo - exponent_of(&bmax)
+			} else if bmax >= bignum {
+				e_hi - 1 - exponent_of(&bmax)
+			} else {
+				0
+			};
+			let mut wc = w.rb_mut().get_mut(.., c..c + 1);
+			if eb != 0 {
+				let (mut bs, _) = temp_mat_zeroed::<T, _, _>(m, 1, &mut *stack);
+				let mut bs = bs.as_mat_mut();
+				z!(bs.rb_mut(), b).for_each(|uz!(d, e)| *d = scale_pow2(e, eb));
+				lstsq_project(wc.rb_mut(), u, bs.rb(), &kept, par.reborrow());
+			} else {
+				lstsq_project(wc.rb_mut(), u, b, &kept, par.reborrow());
+			}
+			// step 2: the largest quotient of the column is about `2^E`,
+			// `E = max_j (exponent(|p_j|) - exponent(sigma_j))`. above `e_hi`
+			// the column's quotients are scaled down by `2^(e_hi - E)`, so `V`
+			// sums values below `2^(e_hi + 2)`; otherwise they are left as they
+			// are
+			let mut emax: Option<isize> = None;
+			let mut p_finite = true;
+			for j in 0..k {
+				if !kept(j) {
+					continue;
+				}
+				let p = &wc[(j, 0)];
+				if !finite(p) {
+					p_finite = false;
+					break;
+				}
+				let a = mag(p);
+				if a > zero::<T::Real>() {
+					let e = exponent_of(&a) - exponent_of(&s[j].real());
+					emax = Some(emax.map_or(e, |me| Ord::max(me, e)));
+				}
+			}
+			if !p_finite {
+				// a non-finite projection of a finite `B` that the shift did
+				// not cure (a NaN or an infinity in `U`): the fast-path column
+				// stands, so it propagates
+				continue;
+			}
+			let q = match emax {
+				Some(e) if e > e_hi => e_hi - e,
+				_ => 0,
+			};
+			lstsq_divide_kept_rows(wc.rb_mut(), s, &kept, q);
+			// step 3: the column of `X`, and both shifts undone once
+			let mut xc = x.rb_mut().get_mut(.., c..c + 1);
+			lstsq_apply_v(xc.rb_mut(), v, wc.rb(), &kept, par.reborrow());
+			let undo = -(eb + q);
+			if undo != 0 {
+				z!(xc).for_each(|uz!(e)| *e = scale_pow2(e, undo));
+			}
+		}
+	}
+	SvdLstsqInfo { rank }
+}
+
+/// computes the layout of the workspace required by [`svd_lstsq`] for an
+/// `nrows x ncols` matrix and `rhs_ncols` right-hand sides
+///
+/// the request is the thin $U$ (`nrows x k`) and $V$ (`ncols x k`) plus the
+/// larger of [`svd_scratch`] (thin, thin) and [`lstsq_from_svd_scratch`]. it is
+/// sufficient, and the solve part is tight; the [`svd_scratch`] part is a
+/// sufficient query inherited from [`svd`], which can be larger than the
+/// minimum `svd` needs (a few hundred bytes on small matrices), so the total is
+/// not claimed to be the minimum.
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::svd::svd_lstsq_scratch;
+/// let req = svd_lstsq_scratch::<f64>(
+///     5,
+///     3,
+///     2,
+///     colmat::ParShape::Seq,
+///     Default::default(),
+/// );
+/// let _buffer = dyn_stack::MemBuffer::new(req);
+/// ```
+pub fn svd_lstsq_scratch<T: ComplexField>(
+	nrows: usize,
+	ncols: usize,
+	rhs_ncols: usize,
+	par: ParShape,
+	svd_params: Spec<SvdParams, T>,
+) -> StackReq {
+	let size = Ord::min(nrows, ncols);
+	StackReq::all_of(&[
+		temp_mat_scratch::<T>(nrows, size),
+		temp_mat_scratch::<T>(ncols, size),
+		StackReq::any_of(&[
+			svd_scratch::<T>(
+				nrows,
+				ncols,
+				ComputeSvdVectors::Thin,
+				ComputeSvdVectors::Thin,
+				par,
+				svd_params,
+			),
+			lstsq_from_svd_scratch::<T>(nrows, ncols, rhs_ncols, par),
+		]),
+	])
+}
+
+#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat like svd
+/// solves $\min \|A X - B\|_2$ with minimum $\|X\|_2$ after truncating the
+/// singular values of $A$ (LAPACK `?gelss`): the thin [`svd`] of $A$ followed
+/// by [`lstsq_from_svd`], all in one workspace
+///
+/// - `a` is $A$, `m x n`, tall, square or wide; it is not modified.
+/// - `x` is `n x nrhs` and is only written, never read.
+/// - `s` receives the `min(m, n)` singular values of $A$ in non-increasing
+///   order, as `?gelss` returns them.
+/// - `rhs` is $B$, `m x nrhs`. it is not checked: a NaN or infinity in `rhs`
+///   propagates into `x` when `rank > 0`; `rank == 0` writes $X = 0$ whatever
+///   `rhs` holds.
+/// - `params` sets the [rank cut-off](SvdLstsqParams#rank-cut-off); the number
+///   of kept singular values is returned in [`SvdLstsqInfo::rank`]. `rank == 0`
+///   (including $A = 0$, `m == 0` and `n == 0`) writes $X = 0$ and is `Ok`.
+///   `nrhs == 0` writes nothing to `x` and still reports the rank.
+///
+/// # Range
+/// [`svd`] rescales $A$, and the solve repairs a right-hand side whose plain
+/// arithmetic over- or underflowed as described under [`lstsq_from_svd`]'s
+/// `# Range` (`A = [1e307; 1e307]`, `B = [1.5e308; 1.5e308]`, say, gives a
+/// finite $X$, about 15).
+///
+/// the workspace is sized by [`svd_lstsq_scratch`] with the same `m`, `n`,
+/// `nrhs` and `svd_params`. the call makes no allocation of its own. the
+/// allocation behaviour of its two parts is inherited: [`svd`] on a team
+/// allocates inside (measured at 400 x 300 on x86_64, on the base revision
+/// too), and the products may allocate through the `gemm` crate wherever
+/// [`linalg::matmul::matmul`] falls back to it (see [`lstsq_from_svd`]). on
+/// `Par::Seq` on x86_64 with `std` and AVX-512F or AVX2 with FMA a warm call
+/// allocates nothing.
+///
+/// # Errors
+/// returns [`SvdError::NoConvergence`] exactly when [`svd`] does on `a`: a
+/// non-finite entry in `a`, an svd iteration that fails to converge, or a
+/// singular value that is not finite after restoring the input scale. `x` and
+/// `s` are then unspecified. no other error is returned: a rank of `0` is `Ok`.
+///
+/// # Panics
+/// panics if `x.nrows() != a.ncols()`, `rhs.nrows() != a.nrows()`,
+/// `x.ncols() != rhs.ncols()` or `s.dim() != min(a.nrows(), a.ncols())`.
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::svd::*;
+/// use colmat::{Mat, Par, mat};
+/// use dyn_stack::{MemBuffer, MemStack};
+///
+/// // wide: the minimum-norm solution of an underdetermined system
+/// let a = mat![[2.0f64, 0.0, 0.0], [0.0, 1.0, 0.0]];
+/// let b = mat![[4.0f64], [3.0]];
+/// let (m, n) = (a.nrows(), a.ncols());
+///
+/// let mut x = Mat::<f64>::zeros(n, 1);
+/// let mut s = colmat::diag::Diag::<f64>::zeros(Ord::min(m, n));
+/// let mut mem = MemBuffer::new(svd_lstsq_scratch::<f64>(
+///     m,
+///     n,
+///     1,
+///     colmat::ParShape::Seq,
+///     Default::default(),
+/// ));
+/// let info = svd_lstsq(
+///     a.as_ref(),
+///     x.as_mut(),
+///     s.as_mut(),
+///     b.as_ref(),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+///     Default::default(),
+///     Default::default(),
+/// )?;
+/// assert_eq!(info.rank, 2);
+/// assert!((x[(0, 0)] - 2.0).abs() < 1e-14);
+/// assert!((x[(1, 0)] - 3.0).abs() < 1e-14);
+/// assert!(x[(2, 0)].abs() < 1e-14);
+/// # Ok::<(), SvdError>(())
+/// ```
+pub fn svd_lstsq<T: ComplexField>(
+	a: MatRef<'_, T>,
+	x: MatMut<'_, T>,
+	s: DiagMut<'_, T>,
+	rhs: MatRef<'_, T>,
+	par: Par,
+	stack: &mut MemStack,
+	params: Spec<SvdLstsqParams, T>,
+	svd_params: Spec<SvdParams, T>,
+) -> Result<SvdLstsqInfo, SvdError> {
+	let mut s = s;
+	let mut par = par;
+	let (m, n) = a.shape();
+	assert!(x.nrows() == a.ncols());
+	assert!(rhs.nrows() == a.nrows());
+	assert!(x.ncols() == rhs.ncols());
+	assert!(s.dim() == Ord::min(a.nrows(), a.ncols()));
+
+	let k = Ord::min(m, n);
+	// zero-initialized, so that `svd` never sees uninitialized elements
+	// whatever route it takes (`O((m + n) k)` against its `O(m n k)`)
+	let (mut u, stack) = temp_mat_zeroed::<T, _, _>(m, k, stack);
+	let (mut v, stack) = temp_mat_zeroed::<T, _, _>(n, k, stack);
+	let mut u = u.as_mat_mut();
+	let mut v = v.as_mat_mut();
+	svd(
+		a,
+		s.rb_mut(),
+		Some(u.rb_mut()),
+		Some(v.rb_mut()),
+		par.reborrow(),
+		stack,
+		svd_params,
+	)?;
+	Ok(lstsq_from_svd(
+		x,
+		s.rb(),
+		u.rb(),
+		v.rb(),
+		rhs,
+		par,
+		stack,
+		params,
+	))
+}
 #[cfg(test)]
 mod tests {
 	mod qr_stall;
@@ -2114,6 +2938,46 @@ mod tests {
 			let rec = u.as_ref().get(.., ..size)
 				* s.as_ref() * v.as_ref().get(.., ..size).transpose();
 			assert!((&rec - &a).norm_max() < 1e-12);
+		}
+	}
+	mod lstsq_svd_f32 {
+		type Real = f32;
+		type Scalar = f32;
+		fn cx(re: Real, _im: Real) -> Scalar {
+			re
+		}
+		mod lstsq {
+			include!("tests/lstsq.rs");
+		}
+	}
+	mod lstsq_svd_f64 {
+		type Real = f64;
+		type Scalar = f64;
+		fn cx(re: Real, _im: Real) -> Scalar {
+			re
+		}
+		mod lstsq {
+			include!("tests/lstsq.rs");
+		}
+	}
+	mod lstsq_svd_c32 {
+		type Real = f32;
+		type Scalar = crate::c32;
+		fn cx(re: Real, im: Real) -> Scalar {
+			Scalar::new(re, im)
+		}
+		mod lstsq {
+			include!("tests/lstsq.rs");
+		}
+	}
+	mod lstsq_svd_c64 {
+		type Real = f64;
+		type Scalar = crate::c64;
+		fn cx(re: Real, im: Real) -> Scalar {
+			Scalar::new(re, im)
+		}
+		mod lstsq {
+			include!("tests/lstsq.rs");
 		}
 	}
 }

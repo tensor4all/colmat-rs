@@ -14,7 +14,7 @@ It maps mathematical operations. There is no binding, no `PyObject`, and no dtyp
 | `np.linalg.inv(a)` | `a.partial_piv_lu(par).inverse(par)` (`faer/src/linalg/solvers.rs:58`). |
 | `np.linalg.det(a)` | `a.determinant(par)` (`faer/src/mat/matref.rs:1718`). |
 | `np.linalg.cholesky(a)` | `a.llt(Side::Lower, par)` (`faer/src/linalg/solvers.rs:451`); `L()` returns `L` with `A = L L^H`. |
-| `np.linalg.lstsq(a, b, rcond=None)` | `a.qr(par).solve_lstsq(&b, par)` for a tall full-rank `A` (`faer/src/linalg/solvers.rs:420`, `:851`); `a.svd(par).solve_lstsq(..)` for a rank-deficient or wide problem. |
+| `np.linalg.lstsq(a, b, rcond=None)` | `a.qr(par).solve_lstsq(&b, par)` for a tall `A` known to have full column rank at the cut-off you care about (the QR path has no rank cut-off; `rcond` is not applied) (`faer/src/linalg/solvers.rs:420`, `:872`); `linalg::svd::svd_lstsq` for a rank-deficient or wide problem (`SvdLstsqParams { rel_tol: Some(rcond), .. }` is `rcond` for `rcond >= 0`; it returns the rank in `SvdLstsqInfo` and the singular values in `s`). The default cut-off is not NumPy's: both are `eps * max(m, n)`, but NumPy computes float32 and complex64 inputs in double precision, so its `eps` is the double one, while colmat uses the type's own (on f32, `diag(1, 1e-8)` is rank 2 in NumPy and rank 1 here; pass `rel_tol` explicitly to match). `a.svd(par).solve_lstsq(..)` needs `m >= n` and cuts at `sigma == 0`. |
 | `np.linalg.qr(a, mode="reduced")` | `let qr = a.qr(par); qr.compute_thin_Q(par)` and `qr.thin_R()` (`faer/src/linalg/solvers.rs:1403`, `:1376`). |
 | `np.linalg.svd(a, full_matrices=False)` | `a.thin_svd(par)` (`faer/src/linalg/solvers.rs:442`); `full_matrices=True` is `a.svd(par)` (`:434`). |
 | `np.linalg.svdvals(a)` | `a.singular_values(par)` (`faer/src/linalg/solvers.rs:587`). |
@@ -61,9 +61,9 @@ factorisation if an upstream `numpy` view would have been non-contiguous too.
 - **Column pivoting direction.** SciPy's `qr(pivoting=True)` gives `A[:, perm] = Q R`. Here the
   identity is `A P^T = Q R` (`faer/src/linalg/qr/col_pivoting/mod.rs:2`), which is the same statement
   read from the other side.
-- **`lstsq` returns one thing.** `solve_lstsq` returns `x`; NumPy also returns the residual, the rank
-  and the singular values. Compute the residual with `matmul` (`b - A x`) and get the rank from the
-  singular values.
+- **`lstsq` returns less than NumPy.** `solve_lstsq` returns `x` only. `svd_lstsq` also returns the rank
+  (`SvdLstsqInfo::rank`) and writes the singular values into the `s` you pass; neither returns the
+  residual, which you compute with `matmul` (`b - A x`).
 - **No broadcasting, no `einsum`, no stacked arrays.** Every operation is one matrix against one
   matrix, with shapes checked (statically when the shapes are const generics, otherwise by assert).
   A batch of matrices is a loop or a call per item.
@@ -94,6 +94,6 @@ factorisation if an upstream `numpy` view would have been non-contiguous too.
 ## Open gaps
 
 No `interpolative`, no `einsum`/broadcasting, no batched or stacked arrays, no dtype promotion, no
-`matrix_power`. `np.linalg.lstsq`'s residual/rank/singular-value return has to be assembled by hand.
+`matrix_power`. `np.linalg.lstsq`'s residual has to be assembled by hand (the rank and singular values come from `svd_lstsq`).
 The sparse modules (`colmat::sparse`) are out of scope for this page: their API is not a translation of
 `scipy.sparse`.

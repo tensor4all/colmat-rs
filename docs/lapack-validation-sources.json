@@ -200,6 +200,11 @@
       "lines": 256
     },
     {
+      "path": "LIN/dqrt15.f",
+      "sha": "1c5f9e47bb01cbd315b12e2646cc216dbc96a04f",
+      "lines": 312
+    },
+    {
       "path": "LIN/dqrt16.f",
       "sha": "cb4ba183a6aa8964e623c8905153195e2855857d",
       "lines": 216
@@ -523,6 +528,11 @@
       "path": "LIN/zqrt14.f",
       "sha": "80c8ac56f1b1492a1234b0a920decaf6b826970d",
       "lines": 256
+    },
+    {
+      "path": "LIN/zqrt15.f",
+      "sha": "f58b9e38bce4e95357a8f29f0c5f2246cde5ebde",
+      "lines": 318
     },
     {
       "path": "LIN/zqrt16.f",

@@ -152,7 +152,7 @@ fn pow2_32<T: RealField>() -> (T, T) {
 
 /// `floor(log2(x))` for a finite `x > 0`, computed by exact power-of-two
 /// steps (`T` has no `frexp`)
-fn exponent_of<T: RealField>(x: &T) -> isize {
+pub(crate) fn exponent_of<T: RealField>(x: &T) -> isize {
 	let two = one::<T>() + one::<T>();
 	let half = two.recip();
 	let (p32, q32) = pow2_32::<T>();
@@ -184,7 +184,7 @@ fn exponent_of<T: RealField>(x: &T) -> isize {
 /// `2^e'`, a normal number, so a result in the subnormal range is rounded once
 /// rather than once per step (repeated halving of a subnormal can round a
 /// nonzero result to zero)
-fn mul_pow2<T: ComplexField>(x: &T, e: isize) -> T {
+pub(crate) fn mul_pow2<T: ComplexField>(x: &T, e: isize) -> T {
 	let two = one::<T::Real>() + one::<T::Real>();
 	let half = two.recip();
 	let (p32, q32) = pow2_32::<T::Real>();

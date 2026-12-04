@@ -133,8 +133,16 @@ There is no `truncated_svd` and no rank argument on the owning methods.
   diagonal yourself, or use a truncated SVD.
 - **SVD**: `thin_svd` (`solvers.rs:442`) gives `U`, `S`, `V` with `min(m, n)` columns; a rank-`r`
   approximation is the leading `r` columns of `U`, `S` and `V`, which you slice with
-  `submatrix(0, 0, .., r)` on the returned views. `Svd::pseudoinverse` (`solvers.rs:1619`) is the
-  only built-in rank-aware operation.
+  `submatrix(0, 0, .., r)` on the returned views. `Svd::pseudoinverse` (`solvers.rs:1851`) cuts
+  the spectrum at `max(m, n) * eps * sigma_max`.
+- **Truncated-SVD least squares** (LAPACK `?gelss`): `linalg::svd::svd_lstsq` from `A`, or
+  `linalg::svd::lstsq_from_svd` from thin factors you already have, each with a `*_scratch` query.
+  They solve `min ||A X - B||` with minimum `||X||` for tall, square or wide `A`, keeping `sigma_j`
+  unless `sigma_j <= max(abs_tol, rel_tol * sigma_max)` (strict; relative to the largest singular
+  value, not the previous one; default `rel_tol = max(m, n) * eps`), and return the number kept in
+  `SvdLstsqInfo::rank` (`svd_lstsq` also writes the singular values). Set the cut-off through
+  `SvdLstsqParams { rel_tol: Some(..), ..auto!(T) }`. `Svd::solve_lstsq` instead needs `m >= n` and
+  cuts only at `sigma == 0`.
 
 ## Threads: the caller owns the team
 

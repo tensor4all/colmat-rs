@@ -23,7 +23,8 @@ type, so one Rust function serves all four where the algorithm applies to comple
 | `?geqlf`, `?orgql`, `?ungql` | QL factorization, form `Q` | `ql_in_place`, `ql::no_pivoting::unitary::unitary` | `faer/src/linalg/ql/no_pivoting/factor.rs:40`, `faer/src/linalg/ql/no_pivoting/unitary.rs:28` |
 | `?gerqf`, `?orgrq`, `?ungrq` | RQ factorization, form `Q` | `rq_in_place`, `rq::no_pivoting::unitary::unitary` | `faer/src/linalg/rq/no_pivoting/factor.rs:41`, `faer/src/linalg/rq/no_pivoting/unitary.rs:28` |
 | `?gels` | Least squares through QR | `Qr::solve_lstsq` (`SolveLstsq`) | `faer/src/linalg/solvers.rs:851` |
-| `?gelsd`, `?gelss` | Least squares / minimum norm through SVD | `Svd::solve_lstsq` (`SolveLstsq`) | `faer/src/linalg/solvers.rs:851` |
+| `?gelss` | Minimum-norm least squares through the SVD, rank and singular values returned; tall, square or wide `A` | `linalg::svd::svd_lstsq` (cut-off `SvdLstsqParams { rel_tol: Some(rcond), .. }` for `rcond >= 0`; for `rcond < 0`, where `?gelss` uses `eps * sigma_1` on the rescaled matrix with a safe-minimum floor, pass roughly `rel_tol: Some(eps)`, not the sentinel `-1`, which colmat treats as no relative cut-off; the default cut-off is `max(m, n) * eps`, not `?gelss`'s) | `faer/src/linalg/svd/mod.rs:1961` |
+| `?gelsd` | Least squares / minimum norm through the SVD | `Svd::solve_lstsq` (`SolveLstsq`; `m >= n`, cut-off at `sigma == 0`) | `faer/src/linalg/solvers.rs:872` |
 | `?pbtrf('L')`, `?pbtrs('L')` | Positive-definite banded Cholesky and reusable solves | `linalg::cholesky::banded::cholesky_in_place`, then `BandedLltRef::solve_in_place` | `faer/src/linalg/cholesky/banded/mod.rs` |
 | `?potrf` | Cholesky, `A = L L^H` | `MatRef::llt(side, par)`, or `cholesky_in_place` | `faer/src/linalg/solvers.rs:451`, `faer/src/linalg/cholesky/llt/factor.rs:67` |
 | `?pstrf` | Cholesky with complete pivoting and a rank stop | `cholesky_in_place` (pivoted LLT) | `faer/src/linalg/cholesky/llt_pivoting/factor.rs:47` |

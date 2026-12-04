@@ -118,6 +118,29 @@ upstream `faer`.
   allocation gate, residual and back-transformation tests are recorded in the
   proposing PR. No performance claim or adoption is made. [Design and verification scope](docs/worklogs/2026-11-17-gevd-from-saved-schur.md).
 
+- EXPERIMENT: truncated-SVD minimum-norm least squares, `linalg::svd::{lstsq_from_svd,
+  svd_lstsq}` (the LAPACK `?gelss` analogue), for f32/f64/c32/c64
+  ([#347](https://github.com/tensor4all/colmat-rs/issues/347)).
+  - Scratch queries: exact for `lstsq_from_svd`, and empty when `k` or `nrhs` is 0. `svd_lstsq`'s
+    query is sufficient, because it includes `svd`'s.
+  - `SvdLstsqParams { abs_tol, rel_tol }` with a strict cut-off and the default
+    `rel_tol = max(m, n) * eps`. `rel_tol * sigma_max` is formed from `rel_tol`'s mantissa
+    rounded to the real type times `sigma_max`'s, with the exponents applied afterwards (an
+    infinite `rel_tol` is returned as `+inf` directly). `SvdLstsqInfo::rank` returns the number kept.
+  - Tall, square and wide `A`; separate `x` and `rhs`; no allocation of its own.
+  - The solve is `W_K = U_K^H B` over the kept runs only, the kept rows divided by `sigma`, and
+    `X = V_K W_K`. A column whose plain solution over- or underflowed is redone on its own with
+    power-of-two shifts of its `B` column and its quotients, undone on that column of `X` (one
+    `m x 1` column of scratch). Every call scans `B` and `X` once.
+  - Independent of `SolveLstsqCore`, which is unchanged. The default cut-off is not `?gelss`'s.
+  - Tests: unit tests in `linalg::svd::tests::lstsq` (four dtypes), `faer/tests/svd_lstsq.rs`,
+    `faer/tests/svd_lstsq_no_alloc.rs` and `faer/tests/svd_lstsq_team_no_alloc.rs`. The latter's
+    `svd_lstsq` half is ignored, because `svd` on a team allocates (#375).
+  - LAPACK: DRVLS's `?gelss` results 11-14 in the `lstsq` family, 882 + 12 calls per dtype with 0
+    diagnostics.
+  - No performance claim.
+  Record: [worklog](docs/worklogs/2026-12-02-svd-lstsq-347.md).
+
 ## Status legend
 
 - **TODO** — not started. The issue column names the driving issue, or `—`.
