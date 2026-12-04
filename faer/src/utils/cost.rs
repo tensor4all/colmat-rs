@@ -712,6 +712,43 @@ pub(crate) fn par_can_pay_time_team(
 		)
 }
 
+/// Fast-path nanosecond check matching [`par_can_pay_time`] without constructing a [`Duration`].
+///
+/// Adds 1 ns of headroom for `Duration::from_secs_f64` rounding so it never rejects a region that
+/// [`par_can_pay_time`] on [`serial_time`] would accept.
+#[inline]
+pub(crate) fn par_can_pay_ns(
+	par: &crate::Par,
+	estimate_ns: f64,
+	sections: u32,
+) -> bool {
+	match par {
+		crate::Par::Seq => false,
+		#[cfg(feature = "threadteam")]
+		crate::Par::Team(team) => {
+			if team.size().get() < 2 {
+				return false;
+			}
+			let min_cost = team
+				.dispatch_costs()
+				.min_cost(threadteam::DispatchKind::Team);
+			if min_cost == Duration::MAX {
+				return false;
+			}
+			if sections == 0 {
+				return true;
+			}
+			let min_ns = min_cost.as_nanos().min(u64::MAX as u128) as f64;
+			estimate_ns + 1.0 >= PAYS * f64::from(sections) * min_ns
+		},
+		#[cfg(not(feature = "threadteam"))]
+		_ => {
+			let _ = (estimate_ns, sections);
+			false
+		},
+	}
+}
+
 /// The widest width in `2..=degree` at which a region of serial time `estimate` that opens
 /// `sections` sections pays on `par`, or 1 (sequential) when none does.
 ///
@@ -1066,6 +1103,78 @@ impl ParShape {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_can_pay_ns_matches_par_can_pay_time() {
+		assert!(!super::par_can_pay_ns(&crate::Par::Seq, 1e12, 1));
+		// Exercise an actual 1-participant `Par::Team` (not `with_team(1)` which returns `Seq`).
+		let team = threadteam::Pool::builder()
+			.threads(1)
+			.acquire_timeout(core::time::Duration::from_secs(30))
+			.build()
+			.unwrap()
+			.into_team(1)
+			.expect("an idle pool");
+		let mut exec = team.exec(1);
+		exec.team(|t| {
+			let par = crate::Par::Team(t);
+			assert_eq!(par.degree(), 1);
+			assert!(!super::par_can_pay_ns(&par, 1e12, 1));
+		})
+		.expect("a team token for an idle team");
+		crate::team::with_team(4, |par| {
+			let min_ns = par.shape().min_dispatch_cost().as_nanos() as f64;
+			assert!(super::par_can_pay_ns(&par, 0.0, 0));
+			for sections in [1u32, 2] {
+				let floor = super::PAYS * f64::from(sections) * min_ns;
+				// Well below the floor: both reject.
+				let low = (floor - 10.0).max(0.0);
+				assert!(!super::par_can_pay_ns(&par, low, sections));
+				assert!(!super::par_can_pay_time(
+					&par,
+					super::serial_time(1, low),
+					sections,
+				));
+				// Around and above the floor: `par_can_pay_ns` never falsely rejects when
+				// `par_can_pay_time` accepts.
+				for delta in [-2.0, -0.5, -0.01, 0.0, 0.01, 0.5, 2.0, 100.0] {
+					let ns = (floor + delta).max(0.0);
+					let exact = super::par_can_pay_time(
+						&par,
+						super::serial_time(1, ns),
+						sections,
+					);
+					let fast = super::par_can_pay_ns(&par, ns, sections);
+					if exact {
+						assert!(
+							fast,
+							"sections={sections}, ns={ns}, floor={floor}"
+						);
+					}
+				}
+			}
+		});
+	}
+
+	/// `triangular_solve::narrow_par` relies on `rate::matvec()` bounding `gemm_ns_per_mac` for
+	/// every native scalar and host class (so strided `k == 1` GEMM fallbacks stay bounded).
+	#[test]
+	fn matvec_rate_bounds_gemm_mac_on_every_host_class() {
+		for class in super::HostClass::ALL {
+			let r = super::Rates::for_class(class);
+			assert!(r.matvec.of::<f32>() >= r.gemm_single.real, "{class:?} f32");
+			assert!(r.matvec.of::<f64>() >= r.gemm_mac.real, "{class:?} f64");
+			assert!(
+				r.matvec.of::<crate::c32>() >= r.gemm_single.cplx,
+				"{class:?} c32"
+			);
+			assert!(
+				r.matvec.of::<crate::c64>() >= r.gemm_mac.cplx,
+				"{class:?} c64"
+			);
+		}
+	}
+
 	/// The look-ahead step model (faer#168): never on one participant; on 4 participants no
 	/// overlap when the update is short against the panel and a one-participant panel when it is
 	/// long; a one-participant panel at 16 when the update dominates; a panel group of 4 at 64 when
