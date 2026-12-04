@@ -17,7 +17,7 @@ its packed 8x6 tile (`syrk_lower_block`); this change routes the LLT trailing up
   team call cuts the triangle's rows into equal-area blocks on the 8-row tile and gives one block
   to each participant. The kernel computes every entry's depth sum the same way whatever the
   block, so the update itself does not depend on the team width. This is a property of the
-  update only: the lab record saw a whole team factor differ in bits from the sequential one at
+  update only: the [2026-11-23 comments on #257](https://github.com/tensor4all/colmat-rs/issues/257) saw a whole team factor differ in bits from the sequential one at
   `n >= 512` with this route on and off alike, which is in the generic parts of the recursion.
   The width is capped at `lower_area_parts(n, n, 8)` so no rounded cut leaves a participant
   empty. Each block packs the right-hand panel up to its own last row, so a team packs
@@ -30,7 +30,7 @@ its packed 8x6 tile (`syrk_lower_block`); this change routes the LLT trailing up
   `n <= 192` on `1T` (the generic path keeps its small-matrix kernels there). Floors of 64, 96,
   128 and 192 were scanned: 96-192 remove the small-size loss and keep the large-size gain; 128
   was taken.
-- **Dropped from the 2026-11-23 lab version: the staged panel solve.** The lab change also staged
+- **Dropped from the 2026-11-23 prototype on #257: the staged panel solve.** The prototype also staged
   the diagonal block of the panel solve into a per-thread buffer. That path has no CPU gate (it
   would change every `f64` `std` host) and it was measured only on the i9-9900K, so it is left for
   a separate change with its own guard cells.
@@ -39,12 +39,14 @@ its packed 8x6 tile (`syrk_lower_block`); this change routes the LLT trailing up
 ## Verification conclusions and constraints
 
 - i9-9900K (Coffee Lake, AVX2, macOS), `f64` `cholesky_in_place` with the default `LltParams`,
-  base = main `3d826ff4`, three interleaved processes per cell
-  ([evidence](evidence/2026-12-04-llt-packed-syrk-257/i9-9900K-base-vs-branch.tsv)): `1T` 0.76x of
-  base at `n = 512`, 0.56x at 1024, 0.50x at 2048; `4T` 0.88x, 0.59x, 0.48x. The residual
-  `max |A - L L^T|` is the same as base to the printed digits. The 1024 `1T` cell is 15.6 -> 8.7
-  ms, against the 6.5-6.6 ms the lab record measured for OpenBLAS `dpotrf_` on this host (not
-  re-measured here).
+  base = main `3d826ff4` against this change as committed (`cab19e45`), three interleaved processes
+  per cell ([evidence](evidence/2026-12-04-llt-packed-syrk-257/i9-9900K-base-vs-branch.tsv)):
+  `1T` 0.74x of base at `n = 512`, 0.56x at 1024, 0.49x at 2048; `4T` 0.85x, 0.58x, 0.48x; `8T`
+  0.91x, 0.62x, 0.49x. `n <= 128` is 1.00-1.01x (never routed). The residual
+  `max |A - L L^T|` is the same as base to the printed digits. The 1024 `1T` cell is 15.4 -> 8.6
+  ms, against the 6.5-6.6 ms the 2026-11-23 comments on #257 measured for OpenBLAS `dpotrf_` on
+  this host (not re-measured here). The crate's `--lib` suite (969 tests) and `no_step_alloc`
+  pass on this host, where the route is taken.
 - The floor scan is in [evidence](evidence/2026-12-04-llt-packed-syrk-257/i9-9900K-row-floor.tsv).
   Below the floor the code is the base code, so the cells at `n <= 128` show the host's noise:
   about +-5 % at `1T` and +-9 % at `4T` (macOS, no CPU-set control, background load 4-8).
@@ -61,8 +63,8 @@ its packed 8x6 tile (`syrk_lower_block`); this change routes the LLT trailing up
   are paired same-host measurements on a loaded desktop, and the campaign has no host the kernel
   admits. Whether an Intel AVX2 campaign cell is required before merge is the maintainer's call.
 - Upstream faer was not measured. Not measured: Haswell server parts (admitted by the gate),
-  a vCPU-controlled campaign cell, and 8T. `c64`, `f32` and `c32` are unchanged (the packed kernel
+  and a vCPU-controlled campaign cell. `c64`, `f32` and `c32` are unchanged (the packed kernel
   is `f64` only).
-- The block-size question of #257: with the routed update, the lab record found 64 beats 32 for
+- The block-size question of #257: with the routed update, the 2026-11-23 comments on #257 found 64 beats 32 for
   `f64` on this part, so the "32 on AVX2" default from the 2026-11-22 ruling should be re-checked
   for `f64` before the per-ISA dispatch lands.

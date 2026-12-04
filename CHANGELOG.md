@@ -21,7 +21,7 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 - The `f64` LLT (`cholesky_in_place`) trailing update runs on `t4a-private-gemm-x86`'s packed lower
   syrk (`syrk_lower_block`) on the Intel cores that crate admits (Haswell, Skylake/Coffee Lake client),
   for blocks of at least 128 rows, on `Par::Seq` and on a team (#257). i9-9900K: 1T n = 1024 from
-  15.6 to 8.7 ms, n = 2048 from 138 to 69 ms. Other hosts and types are unchanged. On an admitted
+  15.4 to 8.6 ms, n = 2048 from 140 to 69 ms. Other hosts and types are unchanged. On an admitted
   CPU the factor's last bits change against 0.34; the update itself gives the same bits on every team
   width (the kernel's row blocks keep each entry's depth sum).
   [Decisions and limits](docs/worklogs/2026-12-04-llt-packed-syrk-257.md).
