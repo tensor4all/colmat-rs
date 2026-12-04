@@ -353,52 +353,80 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 		} else if deep {
 			#[cfg(feature = "rayon")]
 			{
-				use rayon::prelude::*;
-				// exactly `threads` balanced row ranges (at least four rows each), so the split runs
-				// at the width the gate chose
-				let n_chunks = threads;
-				let mut partials = alloc::vec![T::zero(); n_chunks * n * n];
+				// The strict upper triangle of `T` is split by columns, not by rows: every task
+				// reduces over all of `basis_bot` for a column range of its own, so the tasks
+				// write disjoint parts of `T` and no `n x n` partial per task is allocated (a
+				// per-call `Vec` here was the heap allocation of a warm `svd` on a team,
+				// colmat-rs#375). Column `j` costs `~ j` rows of products, so the boundaries
+				// `n sqrt(k / threads)` give every task the same area.
+				struct Shared<T>(*mut T, isize, isize);
+				// SAFETY: each task builds a view of its own column range only, and the ranges
+				// are disjoint; the pointer outlives the region (`householder_factor` is
+				// borrowed for it)
+				unsafe impl<T: Send> Sync for Shared<T> {}
+				unsafe impl<T: Send> Send for Shared<T> {}
+				let (rs, cs) = (
+					householder_factor.row_stride(),
+					householder_factor.col_stride(),
+				);
+				let shared = Shared(householder_factor.as_ptr_mut(), rs, cs);
+				let shared = &shared;
 				let source = basis_bot;
+				let bound = |k: usize| -> usize {
+					if k >= threads {
+						n
+					} else {
+						(((n as f64) * (k as f64 / threads as f64).sqrt())
+							as usize)
+							.min(n)
+					}
+				};
 				crate::utils::thread::with_width(par, threads, |par| {
 					crate::utils::thread::for_each(
 						par,
-						n_chunks,
-						partials.par_chunks_mut(n * n).enumerate(),
-						|(index, part)| {
-							let (lo, len) =
-								crate::utils::thread::par_split_indices(
-									rows, index, n_chunks,
+						threads,
+						0..threads,
+						|index| {
+							let (c0, c1) = (bound(index), bound(index + 1));
+							if c1 <= c0 {
+								return;
+							}
+							let w = c1 - c0;
+							// SAFETY: columns `c0..c1` of `T` belong to this task alone
+							let mut cols = unsafe {
+								MatMut::from_raw_parts_mut(
+									shared.0.offset(c0 as isize * shared.2),
+									c1,
+									w,
+									shared.1,
+									shared.2,
+								)
+							};
+							let right = source.subcols(c0, w);
+							if c0 > 0 {
+								matmul(
+									cols.rb_mut().subrows_mut(0, c0),
+									Accum::Add,
+									source.subcols(0, c0).adjoint(),
+									right,
+									one(),
+									Par::Seq,
 								);
-							let hi = lo + len;
-							let mut part =
-								MatMut::from_column_major_slice_mut(part, n, n);
-							matmul_with_conj(
-								part.rb_mut(),
-								Accum::Replace,
-								source.subrows(lo, hi - lo).transpose(),
-								Conj::Yes,
-								source.subrows(lo, hi - lo),
-								Conj::No,
+							}
+							triangular::matmul(
+								cols.rb_mut().subrows_mut(c0, w),
+								BlockStructure::UnitTriangularUpper,
+								Accum::Add,
+								right.adjoint(),
+								BlockStructure::Rectangular,
+								right,
+								BlockStructure::Rectangular,
 								one(),
 								Par::Seq,
 							);
 						},
 					)
 				});
-				for index in 0..n_chunks {
-					let part = MatRef::from_column_major_slice(
-						&partials[index * n * n..(index + 1) * n * n],
-						n,
-						n,
-					);
-					for col in 0..n {
-						for row in 0..col {
-							householder_factor[(row, col)] =
-								householder_factor[(row, col)].clone()
-									+ part[(row, col)].clone();
-						}
-					}
-				}
 			}
 		} else {
 			triangular::matmul(
