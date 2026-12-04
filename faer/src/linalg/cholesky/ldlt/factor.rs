@@ -504,17 +504,22 @@ fn cholesky_fallback<T: ComplexField>(
 /// kernel `syrk_lower_block` (#257); everything else keeps the generic triangular product.
 ///
 /// Returns the number of packed row blocks, `0` when the generic product ran.
-#[inline]
+///
+/// The type check and the row floor are made here, inline, and the packed path itself is never
+/// inlined, so a type or a size the route never takes compiles to the generic product alone, the
+/// same code as before the route existed.
+#[inline(always)]
 fn llt_trailing_update<T: ComplexField>(
 	l: MatRef<'_, T>,
 	mut c: MatMut<'_, T>,
-	par: Par,
+	mut par: Par,
 ) -> usize {
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	let par = match packed_syrk::update(l, c.rb_mut(), par) {
-		Ok(blocks) => return blocks,
-		Err(par) => par,
-	};
+	if const { T::IS_NATIVE_F64 } && l.nrows() >= packed_syrk::MIN_ROWS {
+		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow()) {
+			return blocks;
+		}
+	}
 	linalg::matmul::triangular::matmul(
 		c,
 		BlockStructure::TriangularLower,
@@ -599,15 +604,16 @@ mod packed_syrk {
 	}
 
 	/// `C -= L L^T` through the packed kernel, returning the number of row blocks it was cut into,
-	/// or `Err(par)` untouched when the route does not apply (the caller then runs the generic
-	/// product with the same `par`).
-	pub(super) fn update<'a, T: ComplexField>(
+	/// or `None`, with `c` untouched, when the route does not apply (the caller then runs the
+	/// generic product).
+	#[inline(never)]
+	pub(super) fn update<T: ComplexField>(
 		l: MatRef<'_, T>,
 		c: MatMut<'_, T>,
-		par: Par<'a>,
-	) -> Result<usize, Par<'a>> {
+		par: Par<'_>,
+	) -> Option<usize> {
 		if const { !T::IS_NATIVE_F64 } {
-			return Err(par);
+			return None;
 		}
 		let n = l.nrows();
 		let k = l.ncols();
@@ -623,7 +629,7 @@ mod packed_syrk {
 			|| (n > 1 && c.col_stride() <= 0)
 			|| !admitted()
 		{
-			return Err(par);
+			return None;
 		}
 		// a column stride is unused (and may be anything) for a single column
 		let lda = if k > 1 { l.col_stride() as usize } else { n };
@@ -672,7 +678,7 @@ mod packed_syrk {
 			);
 			if width < 2 {
 				block(0, n);
-				return Ok(1);
+				return Some(1);
 			}
 			if width < team.size().get() {
 				crate::utils::team::note_width(width);
@@ -684,11 +690,11 @@ mod packed_syrk {
 					block(r0, r1 - r0);
 				}
 			});
-			return Ok(blocks.into_inner());
+			return Some(blocks.into_inner());
 		}
 		let _ = par;
 		block(0, n);
-		Ok(1)
+		Some(1)
 	}
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
