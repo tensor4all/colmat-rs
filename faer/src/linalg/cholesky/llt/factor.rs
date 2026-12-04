@@ -20,11 +20,20 @@ pub struct LltInfo {
 /// error in the $LL^\top$ factorization
 #[derive(Copy, Clone, Debug)]
 pub enum LltError {
-	NonPositivePivot { index: usize },
+	/// a pivot was not strictly positive
+	NonPositivePivot {
+		/// zero-based index of the pivot
+		index: usize,
+	},
 }
 impl core::fmt::Display for LltError {
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-		core::fmt::Debug::fmt(self, f)
+		match self {
+			Self::NonPositivePivot { index } => write!(
+				f,
+				"LLT factorization has a non-positive pivot at index {index}"
+			),
+		}
 	}
 }
 impl core::error::Error for LltError {}

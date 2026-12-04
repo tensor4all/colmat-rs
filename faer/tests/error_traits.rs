@@ -1,7 +1,8 @@
 //! Every public error type implements `Display` and `core::error::Error`
-//! (tensor4all/colmat-rs#348): each variant prints a non-empty message and
-//! has no `source()`, and an error converts into `Box<dyn Error + Send +
-//! Sync>`.
+//! (tensor4all/colmat-rs#348): each variant prints a non-empty message, and a
+//! wrapping variant forwards its inner error from `source()`; the others
+//! return `None` (tensor4all/colmat-rs#374). An error converts into `Box<dyn
+//! Error + Send + Sync>`.
 //!
 //! A new public error type must be added to this file, with one `check` per
 //! variant. The list was last cross-checked with `grep -rnE "pub
@@ -10,6 +11,8 @@
 //! `linalg::lu::partial_pivoting::factor::LdltError` is excluded on purpose, on
 //! the maintainer's request:
 //! https://github.com/tensor4all/colmat-rs/issues/348#issuecomment-7351852280
+
+use core::error::Error;
 
 use colmat::TryReserveError;
 use colmat::linalg::cholesky::ldlt::factor::LdltError;
@@ -39,6 +42,11 @@ use colmat::utils::approx::{
 fn check(e: &dyn core::error::Error) {
 	assert!(!e.to_string().is_empty(), "empty Display for {e:?}");
 	assert!(e.source().is_none(), "unexpected source for {e:?}");
+}
+
+fn check_with_source(e: &dyn core::error::Error) {
+	assert!(!e.to_string().is_empty(), "empty Display for {e:?}");
+	assert!(e.source().is_some(), "missing source for {e:?}");
 }
 
 #[test]
@@ -97,15 +105,87 @@ fn allocation_and_sparse_errors() {
 	assert!(text.contains("24") && text.contains('8'), "{text}");
 	check(&FaerError::IndexOverflow);
 	check(&FaerError::OutOfMemory);
-	check(&CreationError::Generic(FaerError::OutOfMemory));
+	check_with_source(&CreationError::Generic(FaerError::OutOfMemory));
 	check(&CreationError::OutOfBounds { row: 1, col: 2 });
-	check(&SparseLltError::Numeric(LltError::NonPositivePivot {
+	check_with_source(&SparseLltError::Numeric(LltError::NonPositivePivot {
 		index: 0,
 	}));
-	check(&SparseLltError::Generic(FaerError::IndexOverflow));
+	check_with_source(&SparseLltError::Generic(FaerError::IndexOverflow));
 	check(&LuError::SymbolicSingular { index: 0 });
 	check(&LuError::NumericSingular { index: 0 });
-	check(&LuError::Generic(FaerError::OutOfMemory));
+	check_with_source(&LuError::Generic(FaerError::OutOfMemory));
+}
+
+#[test]
+fn display_names_the_failure() {
+	let text = LltError::NonPositivePivot { index: 3 }.to_string();
+	assert!(text.contains("pivot") && text.contains('3'), "{text}");
+	assert!(!text.contains("NonPositivePivot"), "{text}");
+
+	let text = LdltError::ZeroPivot { index: 3 }.to_string();
+	assert!(text.contains("pivot") && text.contains('3'), "{text}");
+	assert!(!text.contains("ZeroPivot"), "{text}");
+
+	let text = FaerError::IndexOverflow.to_string();
+	assert!(text.contains("index") && text.contains("maximum"), "{text}");
+	let text = FaerError::OutOfMemory.to_string();
+	assert!(text.contains("allocation"), "{text}");
+
+	let text = CreationError::OutOfBounds { row: 4, col: 5 }.to_string();
+	assert!(
+		text.contains("out of bounds")
+			&& text.contains('4')
+			&& text.contains('5'),
+		"{text}"
+	);
+	let text = CreationError::Generic(FaerError::OutOfMemory).to_string();
+	assert!(
+		text.contains("create") && text.contains("allocation"),
+		"{text}"
+	);
+
+	let text = SparseLltError::Numeric(LltError::NonPositivePivot { index: 3 })
+		.to_string();
+	assert!(text.contains("LLT") && text.contains('3'), "{text}");
+	let text = SparseLltError::Generic(FaerError::IndexOverflow).to_string();
+	assert!(text.contains("LLT") && text.contains("index"), "{text}");
+
+	let text = LuError::SymbolicSingular { index: 4 }.to_string();
+	assert!(text.contains("symbolic") && text.contains('4'), "{text}");
+	let text = LuError::NumericSingular { index: 4 }.to_string();
+	assert!(text.contains("numeric") && text.contains('4'), "{text}");
+	let text = LuError::Generic(FaerError::OutOfMemory).to_string();
+	assert!(text.contains("LU") && text.contains("allocation"), "{text}");
+}
+
+#[test]
+fn wrapping_errors_forward_source() {
+	let e = CreationError::Generic(FaerError::IndexOverflow);
+	let source = e.source().expect("CreationError::Generic source");
+	assert_eq!(source.to_string(), FaerError::IndexOverflow.to_string());
+
+	let e = SparseLltError::Numeric(LltError::NonPositivePivot { index: 1 });
+	let source = e.source().expect("sparse LltError::Numeric source");
+	assert_eq!(
+		source.to_string(),
+		LltError::NonPositivePivot { index: 1 }.to_string()
+	);
+
+	let e = SparseLltError::Generic(FaerError::OutOfMemory);
+	let source = e.source().expect("sparse LltError::Generic source");
+	assert_eq!(source.to_string(), FaerError::OutOfMemory.to_string());
+
+	let e = LuError::Generic(FaerError::OutOfMemory);
+	let source = e.source().expect("LuError::Generic source");
+	assert_eq!(source.to_string(), FaerError::OutOfMemory.to_string());
+
+	assert!(LuError::SymbolicSingular { index: 0 }.source().is_none());
+	assert!(LuError::NumericSingular { index: 0 }.source().is_none());
+	assert!(
+		CreationError::OutOfBounds { row: 0, col: 0 }
+			.source()
+			.is_none()
+	);
 }
 
 #[test]

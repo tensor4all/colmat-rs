@@ -827,11 +827,20 @@ pub struct LdltInfo {
 /// error in the $LDL^\top$ factorization.
 #[derive(Copy, Clone, Debug)]
 pub enum LdltError {
-	ZeroPivot { index: usize },
+	/// a pivot was zero
+	ZeroPivot {
+		/// zero-based index of the pivot
+		index: usize,
+	},
 }
 impl core::fmt::Display for LdltError {
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-		core::fmt::Debug::fmt(self, f)
+		match self {
+			Self::ZeroPivot { index } => write!(
+				f,
+				"LDLT factorization has a zero pivot at index {index}"
+			),
+		}
 	}
 }
 impl core::error::Error for LdltError {}

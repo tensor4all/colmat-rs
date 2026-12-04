@@ -131,6 +131,15 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   `SelfAdjointGevdError::NoConvergence` now says it reports a failure of the reduced
   eigendecomposition. `linalg::lu::partial_pivoting::factor::LdltError` is left out.
 
+- Error-type follow-ups to #348. `conjugate_gradient` reports a failed preconditioner check as
+  `CgError::NonPositiveDefinitePreconditioner`; the operator check still reports
+  `NonPositiveDefiniteOperator` (#373). The six error types that already had `Display` and
+  `core::error::Error` now print the failure instead of their `Debug` output
+  (`linalg::cholesky::{llt, ldlt}::factor::{LltError, LdltError}`, sparse `FaerError`,
+  `CreationError`, and sparse `linalg::{LltError, LuError}`), and the wrapping variants forward
+  the inner error from `source()` (#374). The BiCGSTAB docs no longer say a caller can restart
+  from `out`.
+
 # colmat 0.34.0 (tensor4all fork; with colmat-traits 0.25.0)
 
 Changes since `t4a-faer` 0.33.0 (tag `faer-v0.33.0`). Numbers are tensor4all/faer issues or PRs; each change has its row in `PATCHSET.md`.

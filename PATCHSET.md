@@ -57,6 +57,17 @@ upstream `faer`.
   `linalg::lu::partial_pivoting::factor::LdltError` is left out on maintainer request. Upstream
   faer at Codeberg `0ecd846` has the same gap; nothing was filed upstream (deferred-feedback
   rule). Evidence: `faer/tests/error_traits.rs`; no performance claim.
+
+- EXPERIMENT: error-type follow-ups to #348 ([#373](https://github.com/tensor4all/colmat-rs/issues/373),
+  [#374](https://github.com/tensor4all/colmat-rs/issues/374)). `conjugate_gradient` returns
+  `CgError::NonPositiveDefinitePreconditioner` when the Cholesky check of `rᴴ z` fails; the
+  six types that already had `Display`/`Error` print the failure instead of `Debug` and
+  forward `source()` for `CreationError::Generic`, sparse `LltError::{Numeric, Generic}` and
+  `LuError::Generic`. The BiCGSTAB docs no longer promise that restarting from `out` helps.
+  Upstream faer at Codeberg `0ecd846` has the same `Debug`-printing impls, so those hunks are a
+  rebase cost; nothing was filed upstream (deferred-feedback rule).
+  Evidence: `faer/tests/error_traits.rs`, the CG regression test; no performance claim.
+
 - EXPERIMENT: packed QL and RQ factorizations, `linalg::ql::no_pivoting` and
   `linalg::rq::no_pivoting` (`_in_place` kernel, the QR/LQ scratch query for the
   same shape, `Par`,
