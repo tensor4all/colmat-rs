@@ -24,6 +24,19 @@ upstream `faer`.
   (`n = 64..512`, `1T thr=16` and `4T`), 2.4x-3.2x faster on `f32`, full `eigh`
   1.20x-1.81x faster. [Design, evidence and limits](docs/worklogs/2026-12-03-eigh-secular-repair-simd-165.md).
 
+## Pending SVD experiment
+
+- **EXPERIMENT (draft)**: small-n thin SVD. The bidiagonal QR leaf's bulge chase builds its
+  rotations as `p / r`, `-q / r` with an unscaled `r = sqrt(p^2 + q^2)`
+  (`bidiag_svd::sweep_givens`, native f32/f64 inside a safe range, `make_givens` otherwise). The divide-and-conquer merge's secular-equation sums run in SIMD lanes for native
+  f32/f64 (`secular_sum_native`, same terms, different addition order)
+  ([#271](https://github.com/tensor4all/colmat-rs/issues/271)). Results of sizes that reach either
+  path change in the last bits. Route, threshold (40) and threading are unchanged. Apple M1, 1T,
+  paired with `main` `dcd94124`, thin U+V: f64 0.87-0.88 at n = 32-128 and 0.92 at 256, f32
+  0.84-0.88, c64 0.93-0.97, c32 0.91-0.95. Zen, OpenBLAS/PureBLAS, team widths and the campaign
+  acceptance arm are not measured.
+  [Breakdown, rejected strip-kernel deferral, threshold lead](docs/worklogs/2026-12-04-small-svd-qr-leaf-secular.md).
+
 ## Pending public API extension
 
 - EXPERIMENT: general banded LU with partial pivoting and reusable solves,

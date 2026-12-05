@@ -281,6 +281,33 @@ pub(crate) fn secular_eq_root_finder<T: RealField>(
 	}
 	(shift, mu_cur)
 }
+/// The rotation `JacobiRotation::make_givens(p, q)` describes (`c = p / r`, `s = -q / r`,
+/// `r = hypot(p, q)`), for the bulge chase of [`qr_algorithm`]. The chase makes one rotation after
+/// another, each from the last, so a rotation's latency is the sweep's: with both arguments
+/// inside `(sqrt(min_positive), sqrt(max_positive / 2))` for a native real type, `r` is formed as
+/// `sqrt(p^2 + q^2)` and the two quotients are independent, instead of a quotient, a square root
+/// and a reciprocal in a row behind a magnitude comparison. Every other input keeps `make_givens`.
+///
+/// The unscaled-range idea is that of LAPACK's `dlartg` (Reference-LAPACK v3.12.1,
+/// `SRC/dlartg.f90`; Anderson, ACM TOMS Algorithm 978); no LAPACK code is ported here. The sign
+/// convention is `make_givens`'s (`r > 0`), not `dlartg`'s (`c >= 0`), and the upper bound is
+/// `sqrt(max_positive / 2)`, which keeps `p^2 + q^2` finite.
+#[inline(always)]
+fn sweep_givens<T: RealField>(p: &T, q: &T) -> JacobiRotation<T> {
+	if const { T::IS_NATIVE_F64 || T::IS_NATIVE_F32 } {
+		let rtmin = &min_positive::<T>().sqrt();
+		let rtmax = &max_positive::<T>().mul_pow2(from_f64::<T>(0.5)).sqrt();
+		let (pa, qa) = (&p.abs(), &q.abs());
+		if *pa > *rtmin && *pa < *rtmax && *qa > *rtmin && *qa < *rtmax {
+			let r = &(p * p + q * q).sqrt();
+			return JacobiRotation {
+				c: p / r,
+				s: -q / r,
+			};
+		}
+	}
+	JacobiRotation::make_givens(p.copy(), q.copy())
+}
 pub(super) fn qr_algorithm<T: RealField>(
 	diag: ColMut<'_, T, usize, ContiguousFwd>,
 	subdiag: ColMut<'_, T, usize, ContiguousFwd>,
@@ -457,7 +484,7 @@ pub(super) fn qr_algorithm<T: RealField>(
 			let mut y = diag[start].abs2() - mu;
 			let mut z = &diag[start] * &subdiag[start];
 			for k in start..end1 {
-				let rot = JacobiRotation::make_givens(y.copy(), z.copy());
+				let rot = sweep_givens(&y, &z);
 				if k > start {
 					subdiag[k - 1] = (&rot.c * &y - &rot.s * &z).abs();
 				}
@@ -476,7 +503,7 @@ pub(super) fn qr_algorithm<T: RealField>(
 					let (k, k1) = u.two_cols_mut(k, k1);
 					rot.apply_on_the_right_in_place((k1, k));
 				}
-				let rot = JacobiRotation::make_givens(y.copy(), z.copy());
+				let rot = sweep_givens(&y, &z);
 				diag_k = &rot.c * &y - &rot.s * &z;
 				diag[k] = diag_k;
 				let tmp = (
@@ -838,6 +865,14 @@ fn secular_eq<'N, T: RealField>(
 	col0_perm: ColRef<'_, T, Dim<'N>, ContiguousFwd>,
 	diag_perm: ColRef<'_, T, Dim<'N>, ContiguousFwd>,
 ) -> T {
+	if let Some(sum) = secular_sum_native::<T, false>(
+		col0_perm.as_slice(),
+		diag_perm.as_slice(),
+		shift,
+		mu,
+	) {
+		return one::<T>() + sum;
+	}
 	let mut res = one();
 	let n = diag_perm.nrows();
 	for i in n.indices() {
@@ -854,6 +889,18 @@ fn batch_secular_eq<'N, const N: usize, T: RealField>(
 	diag_perm: ColRef<'_, T, Dim<'N>, ContiguousFwd>,
 ) -> [T; N] {
 	let n = col0_perm.nrows();
+	if const { T::IS_NATIVE_F64 || T::IS_NATIVE_F32 } {
+		return core::array::from_fn(|j| {
+			one::<T>()
+				+ secular_sum_native::<T, true>(
+					col0_perm.as_slice(),
+					diag_perm.as_slice(),
+					&shift[j],
+					&mu[j],
+				)
+				.unwrap()
+		});
+	}
 	let mut res = [(); N].map(|_| one());
 	for i in n.indices() {
 		let c = &col0_perm[i].copy();
@@ -866,6 +913,156 @@ fn batch_secular_eq<'N, const N: usize, T: RealField>(
 	}
 	res
 }
+/// The pole terms of the secular equation summed in SIMD lanes, for native `f64` and `f32`
+/// (`None` for any other scalar): each term is formed exactly as the scalar loops of
+/// [`secular_eq`] (`ONE_DIVISION = false`: `(c / ((d - shift) - mu)) * (c / ((d + shift) + mu))`)
+/// and [`batch_secular_eq`] (`true`: `c^2 / (((d - shift) - mu) * ((d + shift) + mu))`) form it,
+/// and only the order of the additions differs: one partial sum per lane and two vectors per
+/// step, then the lanes, then the tail. The root finder evaluates the equation over every pole
+/// about twenty times per root, and the scalar loop is bound by the throughput of its divisions
+/// (tensor4all/colmat-rs#271).
+fn secular_sum_native<T: RealField, const ONE_DIVISION: bool>(
+	col0: &[T],
+	diag: &[T],
+	shift: &T,
+	mu: &T,
+) -> Option<T> {
+	crate::debug_assert!(col0.len() == diag.len());
+	if const { T::IS_NATIVE_F64 } {
+		// SAFETY: `T::IS_NATIVE_F64` guarantees that `T` is `f64`.
+		let sum = unsafe {
+			secular_sum_f64::<ONE_DIVISION>(
+				crate::hacks::coerce(col0),
+				crate::hacks::coerce(diag),
+				*crate::hacks::coerce::<_, &f64>(shift),
+				*crate::hacks::coerce::<_, &f64>(mu),
+			)
+		};
+		Some(unsafe { crate::hacks::coerce(sum) })
+	} else if const { T::IS_NATIVE_F32 } {
+		// SAFETY: `T::IS_NATIVE_F32` guarantees that `T` is `f32`.
+		let sum = unsafe {
+			secular_sum_f32::<ONE_DIVISION>(
+				crate::hacks::coerce(col0),
+				crate::hacks::coerce(diag),
+				*crate::hacks::coerce::<_, &f32>(shift),
+				*crate::hacks::coerce::<_, &f32>(mu),
+			)
+		};
+		Some(unsafe { crate::hacks::coerce(sum) })
+	} else {
+		None
+	}
+}
+macro_rules! secular_sum {
+	(
+		$name:ident,
+		$t:ty,
+		$as_simd:ident,
+		$splat:ident,
+		$add:ident,
+		$sub:ident,
+		$mul:ident,
+		$div:ident,
+		$reduce:ident $(,)?
+	) => {
+		fn $name<const ONE_DIVISION: bool>(
+			col0: &[$t],
+			diag: &[$t],
+			shift: $t,
+			mu: $t,
+		) -> $t {
+			struct Impl<'a, const ONE_DIVISION: bool> {
+				col0: &'a [$t],
+				diag: &'a [$t],
+				shift: $t,
+				mu: $t,
+			}
+			impl<const ONE_DIVISION: bool> pulp::WithSimd
+				for Impl<'_, ONE_DIVISION>
+			{
+				type Output = $t;
+
+				#[inline(always)]
+				fn with_simd<S: pulp::Simd>(self, simd: S) -> $t {
+					let Self {
+						col0,
+						diag,
+						shift,
+						mu,
+					} = self;
+					let (c_head, c_tail) = S::$as_simd(col0);
+					let (d_head, d_tail) = S::$as_simd(diag);
+					let vshift = simd.$splat(shift);
+					let vmu = simd.$splat(mu);
+					let term = |c, d| {
+						let lo = simd.$sub(simd.$sub(d, vshift), vmu);
+						let hi = simd.$add(simd.$add(d, vshift), vmu);
+						if ONE_DIVISION {
+							simd.$div(simd.$mul(c, c), simd.$mul(lo, hi))
+						} else {
+							simd.$mul(simd.$div(c, lo), simd.$div(c, hi))
+						}
+					};
+					let mut acc0 = simd.$splat(0.0);
+					let mut acc1 = simd.$splat(0.0);
+					let mut c_pairs = c_head.chunks_exact(2);
+					let mut d_pairs = d_head.chunks_exact(2);
+					for (c, d) in (&mut c_pairs).zip(&mut d_pairs) {
+						acc0 = simd.$add(acc0, term(c[0], d[0]));
+						acc1 = simd.$add(acc1, term(c[1], d[1]));
+					}
+					for (&c, &d) in
+						c_pairs.remainder().iter().zip(d_pairs.remainder())
+					{
+						acc0 = simd.$add(acc0, term(c, d));
+					}
+					let mut sum = simd.$reduce(simd.$add(acc0, acc1));
+					for (&c, &d) in c_tail.iter().zip(d_tail) {
+						let lo = (d - shift) - mu;
+						let hi = (d + shift) + mu;
+						sum += if ONE_DIVISION {
+							(c * c) / (lo * hi)
+						} else {
+							(c / lo) * (c / hi)
+						};
+					}
+					sum
+				}
+			}
+			<$t as ComplexField>::Arch::default().dispatch(
+				Impl::<ONE_DIVISION> {
+					col0,
+					diag,
+					shift,
+					mu,
+				},
+			)
+		}
+	};
+}
+secular_sum!(
+	secular_sum_f64,
+	f64,
+	as_simd_f64s,
+	splat_f64s,
+	add_f64s,
+	sub_f64s,
+	mul_f64s,
+	div_f64s,
+	reduce_sum_f64s,
+);
+secular_sum!(
+	secular_sum_f32,
+	f32,
+	as_simd_f32s,
+	splat_f32s,
+	add_f32s,
+	sub_f32s,
+	mul_f32s,
+	div_f32s,
+	reduce_sum_f32s,
+);
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
 // a negated ordered comparison is the unordered-aware test the code wants; swapping it changes NaN behaviour
@@ -2573,5 +2770,203 @@ mod tests {
 	fn prescale_outside_normal_range() {
 		prescale_is_scale_exact::<f64>();
 		prescale_is_scale_exact::<f32>();
+	}
+	/// a deterministic stream in `[-1, 1)`
+	fn lcg(state: &mut u64) -> f64 {
+		*state = state
+			.wrapping_mul(6364136223846793005)
+			.wrapping_add(1442695040888963407);
+		(*state >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+	}
+	/// The SIMD sums of `secular_eq` and `batch_secular_eq` (#271) form every term as the scalar
+	/// loops do; only the order of the additions differs, so they agree within the rounding of a
+	/// sum of `n` terms. Lengths up to 37 cross every SIMD width's pairs, odd vector and tail.
+	fn secular_sum_matches_scalar<T: RealField>() {
+		let eps = eps::<T>();
+		let mut state = 271;
+		for n in 0..=37usize {
+			for trial in 0..4 {
+				let diag: Vec<T> = (0..n)
+					.map(|i| from_f64::<T>(i as f64 + 0.5 * lcg(&mut state)))
+					.collect();
+				let col0: Vec<T> =
+					(0..n).map(|_| from_f64::<T>(lcg(&mut state))).collect();
+				// shifted near a pole as the root finder does, and far from all of them
+				let (shift, mu) = if trial % 2 == 0 && n > 0 {
+					let k = trial % n;
+					(
+						diag[k].copy(),
+						from_f64::<T>(1e-3 * (lcg(&mut state) + 1.5)),
+					)
+				} else {
+					(from_f64::<T>(0.25), from_f64::<T>(-0.125 * trial as f64))
+				};
+				for one_division in [false, true] {
+					let (mut sum, mut abs) = (zero::<T>(), zero::<T>());
+					for (c, d) in core::iter::zip(&col0, &diag) {
+						let lo = (d - &shift) - &mu;
+						let hi = (d + &shift) + &mu;
+						let term = if one_division {
+							c.abs2() / (lo * hi)
+						} else {
+							(c / &lo) * (c / &hi)
+						};
+						abs += term.abs();
+						sum += term;
+					}
+					let simd = if one_division {
+						secular_sum_native::<T, true>(&col0, &diag, &shift, &mu)
+					} else {
+						secular_sum_native::<T, false>(
+							&col0, &diag, &shift, &mu,
+						)
+					}
+					.unwrap();
+					let tol =
+						from_f64::<T>(2.0 * (n as f64 + 1.0)) * &eps * abs;
+					assert!((&simd - &sum).abs() <= tol);
+				}
+			}
+		}
+		// a root at a pole: the zero denominator's term is infinite in either order
+		let diag = [from_f64::<T>(1.0), from_f64::<T>(2.0), from_f64::<T>(3.0)];
+		let col0 = [from_f64::<T>(0.5), from_f64::<T>(0.5), from_f64::<T>(0.5)];
+		let (shift, mu) = (from_f64::<T>(2.0), zero::<T>());
+		let sum =
+			secular_sum_native::<T, false>(&col0, &diag, &shift, &mu).unwrap();
+		assert!(!sum.is_finite());
+	}
+	#[test]
+	fn secular_sum_simd() {
+		secular_sum_matches_scalar::<f64>();
+		secular_sum_matches_scalar::<f32>();
+		let zero = zero::<crate::fx128>();
+		assert!(
+			secular_sum_native::<crate::fx128, false>(&[], &[], &zero, &zero)
+				.is_none()
+		);
+	}
+	/// `sweep_givens` (#271) is `make_givens`'s rotation to rounding inside its range, and is
+	/// `make_givens` itself, bit for bit, outside it.
+	fn sweep_givens_matches_make_givens<T: RealField>() {
+		let eps = eps::<T>();
+		let tiny = min_positive::<T>().sqrt().mul_pow2(from_f64::<T>(0.25));
+		let huge = max_positive::<T>().sqrt();
+		let mut state = 2710;
+		for _ in 0..2000 {
+			let p = from_f64::<T>(
+				lcg(&mut state) * 10f64.powf(6.0 * lcg(&mut state)),
+			);
+			let q = from_f64::<T>(
+				lcg(&mut state) * 10f64.powf(6.0 * lcg(&mut state)),
+			);
+			let got = sweep_givens(&p, &q);
+			let want = JacobiRotation::make_givens(p.copy(), q.copy());
+			let tol = from_f64::<T>(4.0) * &eps;
+			assert!((&got.c - &want.c).abs() <= tol);
+			assert!((&got.s - &want.s).abs() <= tol);
+			assert!((got.c.abs2() + got.s.abs2() - one::<T>()).abs() <= tol);
+		}
+		let one = one::<T>();
+		for (p, q) in [
+			(zero::<T>(), one.copy()),
+			(one.copy(), zero()),
+			(-&one, zero()),
+			(zero(), zero()),
+			(tiny.copy(), one.copy()),
+			(one.copy(), -&tiny),
+			(huge.copy(), one.copy()),
+			(-&one, huge.copy()),
+			(tiny.copy(), tiny.copy()),
+			(infinity::<T>(), one.copy()),
+			(one.copy(), -infinity::<T>()),
+		] {
+			let got = sweep_givens(&p, &q);
+			let want = JacobiRotation::make_givens(p, q);
+			assert!(got.c == want.c && got.s == want.s);
+		}
+		// a NaN argument takes the fallback, which propagates it
+		let got = sweep_givens(&nan::<T>(), &one);
+		let want = JacobiRotation::make_givens(nan::<T>(), one.copy());
+		assert!(
+			got.c.is_nan() == want.c.is_nan()
+				&& got.s.is_nan() == want.s.is_nan()
+		);
+		// just inside both ends of the direct range: finite, and the rotation of `p = q`
+		let half = from_f64::<T>(0.5);
+		let edge_hi =
+			max_positive::<T>().mul_pow2(&half).sqrt() * (one.copy() - &eps);
+		let edge_lo = min_positive::<T>().sqrt() * (one.copy() + &eps);
+		for x in [edge_hi, edge_lo] {
+			let got = sweep_givens(&x, &x);
+			let r = half.sqrt();
+			let tol = from_f64::<T>(4.0) * &eps;
+			assert!(got.c.is_finite() && got.s.is_finite());
+			assert!((&got.c - &r).abs() <= tol && (&got.s + &r).abs() <= tol);
+		}
+	}
+	#[test]
+	fn sweep_givens_rotation() {
+		sweep_givens_matches_make_givens::<f64>();
+		sweep_givens_matches_make_givens::<f32>();
+	}
+	/// `qr_algorithm` over a whole bidiagonal of n = 32, the size a default thin SVD of a square
+	/// matrix below `recursion_threshold` (40) hands it, with the shifted sweeps' rotations from
+	/// `sweep_givens`: a graded and a random bidiagonal keep the reconstruction, the orthogonality
+	/// of both factors and the order (#271).
+	fn qr_leaf_at_32<T: RealField>() {
+		let n = 32;
+		let eps = eps::<T>();
+		let mut state = 32;
+		let graded = |i: usize| from_f64::<T>(0.5f64.powi(i as i32));
+		for random in [false, true] {
+			let mut d = Col::<T>::from_fn(n, |i| {
+				if random {
+					from_f64::<T>(lcg(&mut state))
+				} else {
+					graded(i)
+				}
+			});
+			let mut e = Col::<T>::from_fn(n, |i| {
+				if i + 1 == n {
+					zero()
+				} else if random {
+					from_f64::<T>(lcg(&mut state))
+				} else {
+					graded(i).mul_pow2(from_f64::<T>(0.5))
+				}
+			});
+			let original = bidiag_to_mat(
+				d.as_ref().try_as_col_major().unwrap(),
+				e.as_ref().try_as_col_major().unwrap(),
+			);
+			let mut u = Mat::<T>::identity(n, n);
+			let mut v = Mat::<T>::identity(n, n);
+			qr_algorithm(
+				d.as_mut().try_as_col_major_mut().unwrap(),
+				e.as_mut().try_as_col_major_mut().unwrap(),
+				Some(u.as_mut()),
+				Some(v.as_mut()),
+			)
+			.unwrap();
+			let norm = original.norm_max();
+			let tol = from_f64::<T>(8.0 * n as f64) * &eps;
+			let reconstructed = &u * d.as_diagonal() * v.transpose();
+			assert!((&reconstructed - &original).norm_max() <= &tol * &norm);
+			let id = Mat::<T>::identity(n, n);
+			assert!((u.transpose() * &u - &id).norm_max() <= tol);
+			assert!((v.transpose() * &v - &id).norm_max() <= tol);
+			for i in 0..n {
+				assert!(d[i] >= zero::<T>());
+				if i + 1 < n {
+					assert!(d[i] >= d[i + 1]);
+				}
+			}
+		}
+	}
+	#[test]
+	fn qr_leaf_small() {
+		qr_leaf_at_32::<f64>();
+		qr_leaf_at_32::<f32>();
 	}
 }
