@@ -497,8 +497,8 @@ pub(super) fn from_parts<T: ComplexField>(re: T::Real, im: T::Real) -> T {
 }
 
 /// `x / s` for a real `s`, componentwise (no squared denominator, so no
-/// underflow for a tiny `s`)
-fn div_real<T: ComplexField>(x: &T, s: &T::Real) -> T {
+/// underflow for a tiny `s`); one rounding per component
+pub(crate) fn div_real<T: ComplexField>(x: &T, s: &T::Real) -> T {
 	if T::IS_REAL {
 		from_real::<T>(&(real(x) / s))
 	} else {

@@ -17,7 +17,7 @@ mod balance;
 pub mod hessenberg;
 #[doc(hidden)]
 pub mod schur;
-mod sylvester;
+pub(crate) mod sylvester;
 /// self-adjoint tridiagonalization
 pub mod tridiag;
 pub(crate) mod tridiag_evd;

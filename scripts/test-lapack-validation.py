@@ -50,6 +50,12 @@ class Runner(unittest.TestCase):
         # the transposed QR family keeps its own name and does not fall into `qr`
         self.assertEqual(v.classify('linalg::lq::lapack::f64::lapack_lq_cases'), 'lq')
         self.assertEqual(v.classify('linalg::lq::lapack::c32::lapack_lq_reference'), 'lq')
+        # the ?gelss cases of the lstsq family (#347): case and parallel groups
+        self.assertEqual(v.classify('linalg::solvers::lapack::f64::lapack_lstsq_gelss_cases'), 'lstsq')
+        self.assertEqual(v.classify('linalg::solvers::lapack::c32::lapack_lstsq_gelss_parallel'), 'lstsq')
+        gelss = ['linalg::solvers::lapack::f32::lapack_lstsq_gelss_cases',
+                 'linalg::solvers::lapack::f32::lapack_lstsq_gelss_parallel']
+        self.assertEqual(v.expected_records({'svd': [], 'lstsq': gelss}), 2)
         self.assertEqual(v.classify('linalg::svd::tests::lapack_svd_f32::lapack::diagonal_families'), 'svd')
         self.assertEqual(v.classify('linalg::svd::bidiag_svd::tests::test_josef'), 'svd_large')
         self.assertIsNone(v.classify('linalg::svd::bidiag_svd::tests::test_deflation43'))

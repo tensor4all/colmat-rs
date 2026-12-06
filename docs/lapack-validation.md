@@ -55,7 +55,7 @@ and safe-minimum handling. Complex-modulus adaptations are identified explicitly
 | qr | implemented; passing | CHKQR/CHKQ3, QRT01/02/03 | 30 | qr::lapack | Free column pivoting; no fixed-column JPVT flags or QL/RQ/LQ |
 | lq | implemented; passing | LQT01/02/03, read for the transposed factorization; `?gelqf`/`?orglq` cross-check (opt-in, linked LAPACK) | 30 | lq::lapack | No pivoted LQ; the null block and the positive gauge are checked as properties of the same factors |
 | triangular | implemented; passing | CHKTR, TRT02 | 30 | triangular_solve::lapack | TRS contract; no overflow-scaled LATRS/RFS/CON |
-| lstsq | implemented; passing | DRVLS, QRT14/16/17 | 30 | solvers::lapack | Tall QR, supported SVD minimum-norm; no new driver algorithms |
+| lstsq | implemented; passing | DRVLS (QR, SVD minimum-norm, and the `?gelss` results 11-14 with QRT15 fixtures), QRT14/16/17 | 30 | solvers::lapack | Tall QR, supported SVD minimum-norm, `svd_lstsq` (`?gelss`: wide, rank-deficient, scaled); no GELSY/GELSD/GETSLS drivers, no DQRT12 |
 
 ## Original twelve reports
 
@@ -263,8 +263,11 @@ m>=n full-rank domain; known inconsistent residuals are orthogonal to A's column
 QRT16 residuals, QRT17 conjugate normal residuals and condition-scaled literal
 solutions are checked. QRT14's row-space property is checked by literal SVD
 minimum-norm/nullspace solutions instead of factoring an augmented matrix. SVD's
-current least-squares interface also requires m>=n: wide and epsilon-cutoff
-pseudoinverse contracts are omitted, not inferred. Rank-deficient cases retain #40.
+current `Svd::solve_lstsq` interface also requires m>=n and is not extended; the
+wide, rank-deficient and epsilon-cutoff contracts are those of `svd_lstsq` (#347), checked by
+the DRVLS `?gelss` results 11-14 (singular values against QRT15's, QRT16, QRT17 when m > rank,
+QRT14 against the generator's null space) on QRT15's rank types and its large and small
+scalings, with `rel_tol` set to DRVLS's RCOND. Rank-deficient cases of `Svd::solve_lstsq` retain #40.
 
 ### Fixed case manifests and range/dispatch coverage
 
@@ -359,9 +362,11 @@ misclassification, and this final run confirms complete counts.
 | indefinite | 3,376 | 7,840 | 24.68 | failures retained |
 | qr | 4,656 | 23,280 | 16.25 | pass |
 | triangular | 11,472 | 0 | 6.12 | failures retained |
-| lstsq | 784 | 3,136 | 0.83 | pass |
+| lstsq | 4,360 | 3,136 | 1.43 | pass |
 
 The `sylvester` row is from a later run of the #325 branch on the same macOS aarch64 host (the rest of the table is the run above, and `lapack-validation-results.json` is that run's snapshot); its principal calls are the four `cases` records (GET32, GET35 and SYL01) and its dependent calls the tiled and thread-team extensions, which are colmat's own.
+
+The `lstsq` row is from a later full run of the runner on the same host (`--limit-scale 3`; every other family passed in it), after the `?gelss` cases of #347 were added: the 784 principal calls of the run above plus 3,576 (882 + 12 per dtype). Its 1.43 s is the family's time inside that full run (20 tests); `lapack-validation-results.json` is the earlier run's snapshot.
 
 The failing families of that run, and the status of their findings:
 

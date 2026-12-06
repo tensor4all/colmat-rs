@@ -15,6 +15,7 @@ BLAS/LAPACK interface cannot express.
 - [README](README.md): scope, API status, parallel execution, upstream provenance, and the
   correctness and performance evidence (`## Why trust it`).
 - [API reference](https://docs.rs/colmat): public types, operations, and feature flags.
+- Minimum-norm least squares by truncated SVD (LAPACK `?gelss`), tall, square or wide `A`, rank and singular values returned: `colmat::linalg::svd::svd_lstsq` from `A`, `colmat::linalg::svd::lstsq_from_svd` from existing thin factors, each with a `*_scratch` query (exact for `lstsq_from_svd`; sufficient for `svd_lstsq`, which includes `svd`'s own sufficient query) and `SvdLstsqParams { abs_tol, rel_tol }` ([API reference](https://docs.rs/colmat/latest/colmat/linalg/svd/)).
 - [Usage skill for coding agents](skills/faer-usage/SKILL.md): which decomposition and entry point to
   call, the borrow and in-place forms, error types, scratch sizing, and caller owned teams.
 - [Migration overview](docs/migration/README.md): dependency setup, caller owned parallel regions, nested team rules, and a checked example.
