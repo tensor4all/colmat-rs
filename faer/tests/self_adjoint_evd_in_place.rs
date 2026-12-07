@@ -317,3 +317,165 @@ fn in_place_upper_c64() {
 		check_upper_c64(n);
 	}
 }
+
+/// Runs the in-place EVD on `a0` with only the `side` triangle filled (the
+/// other triangle is NaN) and returns `(a, s)`.
+macro_rules! run_in_place {
+	($T:ty, $nan:expr, $a0:expr, $side:expr, $par:expr) => {{
+		let a0: &Mat<$T> = $a0;
+		let n = a0.nrows();
+		let side: Side = $side;
+		let par: Par<'_> = $par;
+		let params = Spec::<SelfAdjointEvdParams, $T>::default();
+		let mut a = Mat::<$T>::zeros(n, n);
+		for j in 0..n {
+			for i in 0..n {
+				let keep = match side {
+					Side::Lower => i >= j,
+					Side::Upper => i <= j,
+				};
+				a[(i, j)] = if keep { a0[(i, j)] } else { $nan };
+			}
+		}
+		let mut s = Diag::<$T>::zeros(n);
+		let mut mem = MemBuffer::new(self_adjoint_evd_in_place_scratch::<$T>(
+			n,
+			side,
+			par.shape(),
+			params,
+		));
+		self_adjoint_evd_in_place(
+			a.as_mut(),
+			side,
+			s.as_mut(),
+			par,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap();
+		(a, s)
+	}};
+}
+
+fn check_team_f64(n: usize, side: Side, par: Par<'_>) {
+	let a0 = hermite_f64(n);
+	let (_, s_seq) = run_in_place!(f64, f64::NAN, &a0, side, Par::Seq);
+	let (a, s) = run_in_place!(f64, f64::NAN, &a0, side, par);
+	for j in 0..n {
+		assert!((s[j] - s_seq[j]).abs() < 1e-12);
+		for i in 0..n {
+			let mut acc = 0.0;
+			for k in 0..n {
+				acc += a0[(i, k)] * a[(k, j)];
+			}
+			assert!((acc - s[j] * a[(i, j)]).abs() < 1e-12);
+		}
+	}
+	for i in 0..n {
+		for j in 0..n {
+			let mut acc = 0.0;
+			for k in 0..n {
+				acc += a[(k, i)] * a[(k, j)];
+			}
+			let want = if i == j { 1.0 } else { 0.0 };
+			assert!((acc - want).abs() < 1e-12);
+		}
+	}
+}
+
+fn check_team_c64(n: usize, side: Side, par: Par<'_>) {
+	let a0 = hermite_c64(n);
+	let nan = c64::new(f64::NAN, f64::NAN);
+	let (_, s_seq) = run_in_place!(c64, nan, &a0, side, Par::Seq);
+	let (a, s) = run_in_place!(c64, nan, &a0, side, par);
+	for j in 0..n {
+		assert!((s[j] - s_seq[j]).norm() < 1e-12);
+		for i in 0..n {
+			let mut acc = c64::new(0.0, 0.0);
+			for k in 0..n {
+				acc += a0[(i, k)] * a[(k, j)];
+			}
+			assert!((acc - s[j] * a[(i, j)]).norm() < 1e-12);
+		}
+	}
+	for i in 0..n {
+		for j in 0..n {
+			let mut acc = c64::new(0.0, 0.0);
+			for k in 0..n {
+				acc += a[(k, i)].conj() * a[(k, j)];
+			}
+			let want = if i == j { 1.0 } else { 0.0 };
+			assert!((acc - c64::new(want, 0.0)).norm() < 1e-12);
+		}
+	}
+}
+
+#[test]
+fn in_place_team_f64() {
+	colmat::team::with_team(4, |mut par| {
+		for side in [Side::Lower, Side::Upper] {
+			for n in [1, 5, 32, 96] {
+				check_team_f64(n, side, par.reborrow());
+			}
+		}
+	});
+}
+
+#[test]
+fn in_place_team_c64() {
+	colmat::team::with_team(4, |mut par| {
+		for side in [Side::Lower, Side::Upper] {
+			for n in [1, 5, 32, 96] {
+				check_team_c64(n, side, par.reborrow());
+			}
+		}
+	});
+}
+
+/// The upper side of c64 against the copying path run on the equivalent
+/// lower-triangle input (the conjugate transpose of the upper triangle).
+/// Bitwise equality is not expected, because the upper side reads a different
+/// triangle, so the eigenvalues are compared to a tight tolerance and the
+/// eigenvectors through the residual of the lower-input oracle.
+#[test]
+fn in_place_upper_c64_matches_copying_lower() {
+	for n in [1, 5, 32] {
+		let a0 = hermite_c64(n);
+		let params = Spec::<SelfAdjointEvdParams, c64>::default();
+		// Lower triangle of the equivalent input: L[i][j] = conj(U[j][i]).
+		let mut low = Mat::<c64>::zeros(n, n);
+		for j in 0..n {
+			for i in j..n {
+				low[(i, j)] = a0[(j, i)].conj();
+			}
+		}
+		let mut s_ref = Diag::<c64>::zeros(n);
+		let mut u_ref = Mat::<c64>::zeros(n, n);
+		let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<c64>(
+			n,
+			ComputeEigenvectors::Yes,
+			Par::Seq.shape(),
+			params,
+		));
+		self_adjoint_evd(
+			low.as_ref(),
+			s_ref.as_mut(),
+			Some(u_ref.as_mut()),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap();
+		let nan = c64::new(f64::NAN, f64::NAN);
+		let (a, s) = run_in_place!(c64, nan, &a0, Side::Upper, Par::Seq);
+		for j in 0..n {
+			assert!((s[j] - s_ref[j]).norm() < 1e-12);
+			// Columns agree up to a unit phase; |<u_ref, a>| == 1.
+			let mut dot = c64::new(0.0, 0.0);
+			for k in 0..n {
+				dot += u_ref[(k, j)].conj() * a[(k, j)];
+			}
+			assert!((dot.norm() - 1.0).abs() < 1e-10);
+		}
+	}
+}
