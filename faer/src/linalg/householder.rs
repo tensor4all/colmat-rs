@@ -203,6 +203,53 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 	prev_block_size: usize,
 	par: Par,
 ) {
+	upgrade_impl(
+		householder_factor,
+		essentials,
+		block_size,
+		prev_block_size,
+		par,
+		None,
+	)
+}
+/// workspace [`upgrade_householder_factor_with_scratch`] draws from the caller's stack for a
+/// factor of `block_size` columns on a team of up to `threads` threads: one `block_size x
+/// block_size` partial per thread
+pub(crate) fn upgrade_householder_factor_scratch<T: ComplexField>(
+	block_size: usize,
+	threads: usize,
+) -> StackReq {
+	temp_mat_scratch::<T>(block_size * block_size, threads)
+}
+/// [`upgrade_householder_factor`] for a factor that is a single block (`block_size` equal to
+/// its size): the per-thread partials of the threaded `V^H V` reduction come from `stack`
+/// (see [`upgrade_householder_factor_scratch`]) instead of the heap. A factor of several
+/// blocks recurses through allocating calls.
+pub(crate) fn upgrade_householder_factor_with_scratch<T: ComplexField>(
+	householder_factor: MatMut<'_, T>,
+	essentials: MatRef<'_, T>,
+	block_size: usize,
+	prev_block_size: usize,
+	par: Par,
+	stack: &mut MemStack,
+) {
+	upgrade_impl(
+		householder_factor,
+		essentials,
+		block_size,
+		prev_block_size,
+		par,
+		Some(stack),
+	)
+}
+fn upgrade_impl<T: ComplexField>(
+	householder_factor: MatMut<'_, T>,
+	essentials: MatRef<'_, T>,
+	block_size: usize,
+	prev_block_size: usize,
+	par: Par,
+	stack: Option<&mut MemStack>,
+) {
 	assert!(all(
 		householder_factor.nrows() == householder_factor.ncols(),
 		essentials.ncols() == householder_factor.ncols(),
@@ -246,12 +293,13 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 	crate::utils::cost::trace::shape("", 0, 0, 0);
 	if width >= 2 && width < par.degree() {
 		return crate::utils::thread::with_width(par, width, |par| {
-			upgrade_householder_factor(
+			upgrade_impl(
 				householder_factor,
 				essentials,
 				block_size,
 				prev_block_size,
 				par,
+				stack,
 			)
 		});
 	}
@@ -272,21 +320,23 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 		let basis_right = basis_right.split_at_row(mid).1;
 		join_raw(
 			|parallelism| {
-				upgrade_householder_factor(
+				upgrade_impl(
 					tau_tl,
 					basis_left,
 					block_size,
 					prev_block_size,
 					parallelism,
+					None,
 				)
 			},
 			|parallelism| {
-				upgrade_householder_factor(
+				upgrade_impl(
 					tau_br,
 					basis_right,
 					block_size,
 					prev_block_size,
 					parallelism,
+					None,
 				)
 			},
 			par,
@@ -310,9 +360,11 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 		// `T += V_bot^H V_bot` reduces over every row below the basis' diagonal, so on a tall panel
 		// it is one serial kernel per task with an `n x n` output -- the same shape as the reduction
 		// the block apply splits, and it does not scale for the same reason: 0.271 ms at eight
-		// threads for `m = 4096, n = 16`, against 0.040 when its rows are split. The partials here
-		// are `n x n` each, tiny against the basis, and only the strict upper triangle is stored
-		// (the diagonal is the caller's `tau`), so the split costs almost nothing.
+		// threads for `m = 4096, n = 16`, against 0.040 when its rows are split. The partials are
+		// `n x n` each, tiny against the basis, and only the strict upper triangle is stored (the
+		// diagonal is the caller's `tau`), so the split costs almost nothing. A caller that holds
+		// scratch (`upgrade_householder_factor_with_scratch`, the SVD's bidiagonalization) lends
+		// the partials from its stack, so a warm call allocates nothing (colmat-rs#375).
 		let rows = basis_bot.nrows().unbound();
 		// shape conditions (`2 * n`, four rows per participant) as above, then the widest width
 		// that pays
@@ -357,7 +409,28 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 				// exactly `threads` balanced row ranges (at least four rows each), so the split runs
 				// at the width the gate chose
 				let n_chunks = threads;
-				let mut partials = alloc::vec![T::zero(); n_chunks * n * n];
+				let mut heap;
+				let partials: &mut [T] = match stack {
+					Some(stack) if n_chunks * n * n > 0 => {
+						// SAFETY: every partial is written whole (`Accum::Replace`) before it is
+						// read below
+						let (mut buf, _) = unsafe {
+							temp_mat_uninit::<T, _, _>(n * n, n_chunks, stack)
+						};
+						let buf = buf.as_mat_mut();
+						// SAFETY: the stack's column-major `n^2 x n_chunks` block is contiguous
+						unsafe {
+							core::slice::from_raw_parts_mut(
+								buf.as_ptr_mut(),
+								n_chunks * n * n,
+							)
+						}
+					},
+					_ => {
+						heap = alloc::vec![T::zero(); n_chunks * n * n];
+						&mut heap
+					},
+				};
 				let source = basis_bot;
 				crate::utils::thread::with_width(par, threads, |par| {
 					crate::utils::thread::for_each(
@@ -425,21 +498,23 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 			|parallelism| {
 				join_raw(
 					|parallelism| {
-						upgrade_householder_factor(
+						upgrade_impl(
 							tau_tl,
 							basis_left,
 							block_size,
 							prev_block_size,
 							parallelism,
+							None,
 						)
 					},
 					|parallelism| {
-						upgrade_householder_factor(
+						upgrade_impl(
 							tau_br,
 							basis_right,
 							block_size,
 							prev_block_size,
 							parallelism,
+							None,
 						)
 					},
 					parallelism,

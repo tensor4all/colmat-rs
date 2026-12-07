@@ -34,8 +34,13 @@ pub struct CgInfo<T: RealField> {
 #[derive(Copy, Clone, Debug)]
 pub enum CgError<T: ComplexField> {
 	/// operator was detected to not be positive definite
+	///
+	/// The Cholesky check of the step's `pᴴ A p` failed.
 	NonPositiveDefiniteOperator,
 	/// preconditioner was detected to not be positive definite
+	///
+	/// The Cholesky check of the preconditioned residual product `rᴴ z`, with
+	/// `z = M r`, failed, so `M` is not positive definite.
 	NonPositiveDefinitePreconditioner,
 	/// convergence failure
 	NoConvergence {
@@ -45,6 +50,22 @@ pub enum CgError<T: ComplexField> {
 		rel_residual: T::Real,
 	},
 }
+impl<T: ComplexField> core::fmt::Display for CgError<T> {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NonPositiveDefiniteOperator => f.write_str(
+				"conjugate gradient: operator is not positive definite",
+			),
+			Self::NonPositiveDefinitePreconditioner => f.write_str(
+				"conjugate gradient: preconditioner is not positive definite",
+			),
+			Self::NoConvergence { .. } => {
+				f.write_str("conjugate gradient did not converge")
+			},
+		}
+	}
+}
+impl<T: ComplexField> core::error::Error for CgError<T> {}
 impl<T: RealField> Default for CgParams<T> {
 	#[inline]
 	fn default() -> Self {
@@ -347,7 +368,9 @@ pub fn conjugate_gradient<T: ComplexField, C: IterationControl>(
 					Default::default(),
 				) {
 					Ok(ok) => ok,
-					Err(_) => return Err(CgError::NonPositiveDefiniteOperator),
+					Err(_) => {
+						return Err(CgError::NonPositiveDefinitePreconditioner);
+					},
 				};
 				let (mut beta, mut stack) =
 					unsafe { temp_mat_uninit::<T, _, _>(k, k, stack.rb_mut()) };
@@ -616,5 +639,99 @@ mod tests {
 		);
 		assert!(matches!(result, Err(CgError::NoConvergence { .. })));
 		assert!(out[(0, 0)] == 0.0);
+	}
+
+	fn preconditioner_check_is_preconditioner_error<T: ComplexField + Copy>() {
+		let one = from_f64::<T>(1.0);
+		let two = from_f64::<T>(2.0);
+		let neg_one = -one;
+		// `A = diag(1, 2)` is positive definite and `M = -I` is not, so the
+		// first operator check (`pᴴ A p = 3`) passes and the preconditioned
+		// residual product (`rᴴ z = -2`) is the check that fails.
+		let A = Mat::<T>::from_fn(2, 2, |i, j| {
+			if i == j {
+				if i == 0 { one } else { two }
+			} else {
+				zero()
+			}
+		});
+		let rhs = Mat::<T>::from_fn(2, 1, |_, _| one);
+		let precond = Mat::<T>::from_fn(2, 2, |i, j| {
+			if i == j { neg_one } else { zero() }
+		});
+		let precond = precond.as_ref();
+		let params = CgParams {
+			initial_guess: InitialGuessStatus::Zero,
+			..CgParams::default()
+		};
+		let out = &mut Mat::<T>::zeros(2, 1);
+		let result = conjugate_gradient(
+			out.as_mut(),
+			precond,
+			A.as_ref(),
+			rhs.as_ref(),
+			params,
+			|_| {},
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(conjugate_gradient_scratch(
+				precond,
+				A.as_ref(),
+				1,
+				ParShape::Seq,
+			))),
+		);
+		assert!(
+			matches!(result, Err(CgError::NonPositiveDefinitePreconditioner)),
+			"expected NonPositiveDefinitePreconditioner, got {result:?}"
+		);
+	}
+
+	fn operator_check_is_operator_error<T: ComplexField + Copy>() {
+		let minus_one = -from_f64::<T>(1.0);
+		let A = Mat::<T>::from_fn(2, 2, |i, j| {
+			if i == j { minus_one } else { zero() }
+		});
+		let rhs = Mat::<T>::from_fn(2, 1, |_, _| from_f64::<T>(1.0));
+		let precond = IdentityPrecond { dim: 2 };
+		let params = CgParams {
+			initial_guess: InitialGuessStatus::Zero,
+			..CgParams::default()
+		};
+		let out = &mut Mat::<T>::zeros(2, 1);
+		let result = conjugate_gradient(
+			out.as_mut(),
+			precond,
+			A.as_ref(),
+			rhs.as_ref(),
+			params,
+			|_| {},
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(conjugate_gradient_scratch(
+				precond,
+				A.as_ref(),
+				1,
+				ParShape::Seq,
+			))),
+		);
+		assert!(
+			matches!(result, Err(CgError::NonPositiveDefiniteOperator)),
+			"expected NonPositiveDefiniteOperator, got {result:?}"
+		);
+	}
+
+	#[test]
+	fn preconditioner_not_positive_definite() {
+		preconditioner_check_is_preconditioner_error::<f32>();
+		preconditioner_check_is_preconditioner_error::<f64>();
+		preconditioner_check_is_preconditioner_error::<c32>();
+		preconditioner_check_is_preconditioner_error::<c64>();
+	}
+
+	#[test]
+	fn operator_not_positive_definite() {
+		operator_check_is_operator_error::<f32>();
+		operator_check_is_operator_error::<f64>();
+		operator_check_is_operator_error::<c32>();
+		operator_check_is_operator_error::<c64>();
 	}
 }

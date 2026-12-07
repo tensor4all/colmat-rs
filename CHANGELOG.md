@@ -129,6 +129,25 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   columns. `L` and `R` sit where LAPACK's `?geqlf` and `?gerqf` put them; `Q` is kept in faer's
   block-reflector form, not LAPACK's `tau`, so the packed output is not an input for `?ormql`/`?unmrq`.
 
+- `Display` and `core::error::Error` for the public error types that lacked them (#348): `SvdError`,
+  `EvdError`, `SelfAdjointGevdError`, `GevdError`, `PolarError`, `SylvesterError`, `BalanceError`,
+  both `SchurReorderError`s (evd and gevd), `SchurEigenvalueError`, `TryReserveError`, `CgError`,
+  `BicgError`, `LsmrError` and the comparison errors of `utils::approx`. The impls are
+  unconditional (also under `no_std`), so these errors can sit in a `source()` chain,
+  `Box<dyn Error>` or `anyhow`. The doc of `EvdError::NoConvergence` now also names the
+  nonfinite input and result it was already returned for; the doc of
+  `SelfAdjointGevdError::NoConvergence` now says it reports a failure of the reduced
+  eigendecomposition. `linalg::lu::partial_pivoting::factor::LdltError` is left out.
+
+- Error-type follow-ups to #348. `conjugate_gradient` reports a failed preconditioner check as
+  `CgError::NonPositiveDefinitePreconditioner`; the operator check still reports
+  `NonPositiveDefiniteOperator` (#373). The six error types that already had `Display` and
+  `core::error::Error` now print the failure instead of their `Debug` output
+  (`linalg::cholesky::{llt, ldlt}::factor::{LltError, LdltError}`, sparse `FaerError`,
+  `CreationError`, and sparse `linalg::{LltError, LuError}`), and the wrapping variants forward
+  the inner error from `source()` (#374). The BiCGSTAB docs no longer say a caller can restart
+  from `out`.
+
 # colmat 0.34.0 (tensor4all fork; with colmat-traits 0.25.0)
 
 Changes since `t4a-faer` 0.33.0 (tag `faer-v0.33.0`). Numbers are tensor4all/faer issues or PRs; each change has its row in `PATCHSET.md`.
