@@ -496,6 +496,207 @@ fn cholesky_fallback<T: ComplexField>(
 	}
 	Ok(count)
 }
+/// The LLT trailing update `C -= L L^H` on the lower triangle of `C` (`L` is `n2 x k`, `C` is
+/// `n2 x n2`).
+///
+/// On the CPUs `t4a-private-gemm-x86` admits to its packed 8x6 AVX2 driver (Intel Haswell and
+/// Skylake/Coffee Lake client cores), a native `f64` update goes to its lower-triangular rank-`k`
+/// kernel `syrk_lower_block` (#257); everything else keeps the generic triangular product.
+///
+/// Returns the number of packed row blocks, `0` when the generic product ran.
+///
+/// The type check and the row floor are made here, inline, and the packed path itself is never
+/// inlined, so a type or a size the route never takes compiles to the generic product alone, the
+/// same code as before the route existed.
+#[inline(always)]
+fn llt_trailing_update<T: ComplexField>(
+	l: MatRef<'_, T>,
+	mut c: MatMut<'_, T>,
+	mut par: Par,
+) -> usize {
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	if const { T::IS_NATIVE_F64 } && l.nrows() >= packed_syrk::MIN_ROWS {
+		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow()) {
+			return blocks;
+		}
+	}
+	linalg::matmul::triangular::matmul(
+		c,
+		BlockStructure::TriangularLower,
+		Accum::Add,
+		l,
+		BlockStructure::Rectangular,
+		l.adjoint(),
+		BlockStructure::Rectangular,
+		-one::<T>(),
+		par,
+	);
+	0
+}
+/// The packed route of [`llt_trailing_update`].
+///
+/// The route is chosen from the CPU and the shape only, never from `par`: a sequential call is one
+/// `syrk_lower_block` over all rows, and a team call hands disjoint row blocks of the same kernel to
+/// its participants. The kernel computes every entry's depth sum the same way whatever the row
+/// block, so the update itself does not depend on the team width. That is a property of this update
+/// only: whether a whole team factor matches the sequential one also depends on the generic parts of
+/// the recursion (the panel solve, the diagonal blocks).
+///
+/// Each block packs the right-hand panel from row zero to its own last row, so a team of `p` packs
+/// `O(p n k)` instead of `O(n k)`; next to the `O(n^2 k / p)` update per participant this is small
+/// for the widths the cost model picks, and sharing one packed panel needs a kernel entry point
+/// that does not exist in 0.1.30.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+mod packed_syrk {
+	use crate::internal_prelude::*;
+	use private_gemm_x86::Accum as KernelAccum;
+
+	/// The kernel's depth limit (`SYRK_DEPTH_PANEL` in `t4a-private-gemm-x86` 0.1.30): it
+	/// rejects a deeper update, so the route checks it here before any block is handed out.
+	pub(super) const MAX_DEPTH: usize = 192;
+	/// Row blocks start on the kernel's 8-row tile.
+	const ROW_ALIGN: usize = 8;
+	/// Below this many rows the generic product (its small-matrix kernels) is faster than packing
+	/// for the 8x6 tile (#257, measured on the i9-9900K).
+	pub(super) const MIN_ROWS: usize = 128;
+
+	/// Whether the kernel admits this CPU. `syrk_lower_block` returns `false` before touching
+	/// anything when it does not, so a 1x1 update of a private buffer is a side-effect-free probe;
+	/// the answer is a property of the process and is asked once.
+	pub(super) fn admitted() -> bool {
+		static ADMITTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+		*ADMITTED.get_or_init(|| {
+			let l = [0.0f64];
+			let mut c = [0.0f64];
+			// SAFETY: `l` and `c` are distinct 1x1 column-major buffers with leading dimension 1.
+			unsafe {
+				private_gemm_x86::syrk_lower_block(
+					1,
+					1,
+					l.as_ptr(),
+					1,
+					c.as_mut_ptr(),
+					1,
+					-1.0,
+					KernelAccum::Add,
+					0,
+					1,
+				)
+			}
+		})
+	}
+
+	/// The first row of part `i` of `parts` when the rows of an `n x n` lower triangle are cut
+	/// into ranges of equal area. The rows above `r` hold `r (r + 1) / 2` entries, so the
+	/// boundary is about `n sqrt(i / parts)`, rounded up to the kernel's row tile. Integer only:
+	/// every host cuts the same way.
+	#[cfg_attr(not(feature = "threadteam"), allow(dead_code))]
+	pub(super) fn row_split(n: usize, i: usize, parts: usize) -> usize {
+		if i == 0 {
+			return 0;
+		}
+		if i >= parts {
+			return n;
+		}
+		let (n128, i128, p128) = (n as u128, i as u128, parts as u128);
+		let r = (n128 * n128 * i128 / p128).isqrt() as usize;
+		r.next_multiple_of(ROW_ALIGN).min(n)
+	}
+
+	/// `C -= L L^T` through the packed kernel, returning the number of row blocks it was cut into,
+	/// or `None`, with `c` untouched, when the route does not apply (the caller then runs the
+	/// generic product).
+	#[inline(never)]
+	pub(super) fn update<T: ComplexField>(
+		l: MatRef<'_, T>,
+		c: MatMut<'_, T>,
+		par: Par<'_>,
+	) -> Option<usize> {
+		if const { !T::IS_NATIVE_F64 } {
+			return None;
+		}
+		let n = l.nrows();
+		let k = l.ncols();
+		// Every argument check the kernel makes is repeated here, so once the route is taken no
+		// block can be refused after another one has written (asserted below).
+		if n < MIN_ROWS
+			|| k == 0 || k > MAX_DEPTH
+			|| c.nrows() != n
+			|| c.ncols() != n
+			|| l.row_stride() != 1
+			|| c.row_stride() != 1
+			|| (k > 1 && l.col_stride() <= 0)
+			|| (n > 1 && c.col_stride() <= 0)
+			|| !admitted()
+		{
+			return None;
+		}
+		// a column stride is unused (and may be anything) for a single column
+		let lda = if k > 1 { l.col_stride() as usize } else { n };
+		let ldc = if n > 1 { c.col_stride() as usize } else { 1 };
+		let lp = crate::utils::thread::Ptr(l.as_ptr() as *mut f64);
+		let cp = crate::utils::thread::Ptr(c.as_ptr_mut() as *mut f64);
+		// SAFETY (for both calls below): `T` is `f64` (`IS_NATIVE_F64`); `l` is `n x k` with row
+		// stride 1 and leading dimension `lda`, `c` is `n x n` with row stride 1 and leading
+		// dimension `ldc`, both views of live memory. `l` (the panel `A10`) and `c` (the trailing
+		// block `A11`) are disjoint parts of the factored matrix. Each call only touches the rows
+		// `[i0, i0 + rows)` of `c`, which no other call of this update touches.
+		let blocks = core::sync::atomic::AtomicUsize::new(0);
+		let block = |i0: usize, rows: usize| {
+			let (lp, cp) = (lp, cp);
+			let ok = unsafe {
+				private_gemm_x86::syrk_lower_block(
+					n,
+					k,
+					lp.0,
+					lda,
+					cp.0,
+					ldc,
+					-1.0,
+					KernelAccum::Add,
+					i0,
+					rows,
+				)
+			};
+			// The CPU was admitted and every shape condition was checked above: a refusal here
+			// would leave the update half done with no way back to the generic product.
+			core::assert!(ok);
+			blocks.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+		};
+		#[cfg(feature = "threadteam")]
+		if let Par::Team(team) = par {
+			// At most the parts that each hold `ROW_ALIGN` full rows of area, so no rounded cut
+			// collapses and no participant is woken for an empty block (faer#168).
+			let max_parts =
+				crate::utils::partition::lower_area_parts(n, n, ROW_ALIGN);
+			let estimate = crate::utils::cost::serial_time(
+				n.saturating_mul(n).saturating_mul(k) / 2,
+				crate::utils::cost::gemm_ns_per_mac::<T>(),
+			);
+			let width = crate::utils::cost::par_width_team(
+				&team, estimate, 1, max_parts,
+			);
+			if width < 2 {
+				block(0, n);
+				return Some(1);
+			}
+			if width < team.size().get() {
+				crate::utils::team::note_width(width);
+			}
+			crate::utils::team::run(team, width, &|i, parts| {
+				let (r0, r1) =
+					(row_split(n, i, parts), row_split(n, i + 1, parts));
+				if r0 < r1 {
+					block(r0, r1 - r0);
+				}
+			});
+			return Some(blocks.into_inner());
+		}
+		let _ = par;
+		block(0, n);
+		Some(1)
+	}
+}
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 pub(crate) fn cholesky_recursion_right_looking<T: ComplexField>(
 	A: MatMut<'_, T>,
@@ -566,17 +767,7 @@ pub(crate) fn cholesky_recursion_right_looking<T: ComplexField>(
 			}
 			let mut A10 = A10.rb_mut();
 			if is_llt {
-				linalg::matmul::triangular::matmul(
-					A11.rb_mut(),
-					BlockStructure::TriangularLower,
-					Accum::Add,
-					A10.rb(),
-					BlockStructure::Rectangular,
-					A10.rb().adjoint(),
-					BlockStructure::Rectangular,
-					-one::<T>(),
-					par.reborrow(),
-				);
+				llt_trailing_update(A10.rb(), A11.rb_mut(), par.reborrow());
 			} else {
 				if has_spicy_matmul::<T>() {
 					for k in 0..block_size {
@@ -1144,6 +1335,172 @@ mod llt_layout_tests {
 		}
 		run::<f64>(|re, _| re, |x| (x.to_bits(), 0));
 		run::<c64>(c64::new, |x| (x.re.to_bits(), x.im.to_bits()));
+	}
+
+	/// The row blocks of the packed trailing update (#257) start on the 8-row tile, are
+	/// nondecreasing, cover `0..n`, hold about equal parts of the triangle, and are all nonempty up
+	/// to the width the route caps a team at.
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn packed_syrk_row_blocks() {
+		use super::packed_syrk::row_split;
+		for n in [1usize, 7, 8, 9, 64, 128, 200, 517, 960, 2047] {
+			let cap = crate::utils::partition::lower_area_parts(n, n, 8);
+			for parts in 1..=64usize {
+				let cuts: alloc::vec::Vec<usize> =
+					(0..=parts).map(|i| row_split(n, i, parts)).collect();
+				assert!(
+					cuts[0] == 0 && cuts[parts] == n,
+					"n={n} parts={parts}"
+				);
+				for w in cuts.windows(2) {
+					assert!(w[0] <= w[1], "n={n} parts={parts} {cuts:?}");
+					if parts <= cap {
+						assert!(
+							w[0] < w[1],
+							"empty part: n={n} parts={parts} {cuts:?}"
+						);
+					}
+				}
+				for &r in &cuts[..parts] {
+					assert!(
+						r % 8 == 0 || r == n,
+						"n={n} parts={parts} {cuts:?}"
+					);
+				}
+				if n >= 64 * parts {
+					// each part within one 8-row band of the equal share
+					let area = |r: usize| r * (r + 1) / 2;
+					let share = area(n) / parts;
+					for w in cuts.windows(2) {
+						let got = area(w[1]) - area(w[0]);
+						assert!(
+							got.abs_diff(share) <= 8 * n,
+							"n={n} parts={parts} {cuts:?}"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	/// The LLT trailing update (packed on an admitted CPU, generic elsewhere) against the generic
+	/// triangular product: within a tolerance on `Par::Seq` and on teams of 2, 3 and 8, the strict
+	/// upper triangle untouched after every call, and the same bits when a call is repeated at a
+	/// fixed width. On an admitted CPU it also checks the dispatch boundaries: a 128-row update with
+	/// depth 192 takes the route (and a team cuts a large one into several blocks), 127 rows or
+	/// depth 193 do not. The shapes cover a partial 8-row tile and `k = 1`.
+	#[test]
+	fn llt_trailing_update_matches_generic() {
+		use linalg::matmul::triangular::BlockStructure;
+		fn run(l: MatRef<'_, f64>, c: MatMut<'_, f64>, par: Par) -> usize {
+			super::llt_trailing_update(l, c, par)
+		}
+		// whether this process takes the packed route at all (the kernel's CPU gate)
+		#[cfg(all(target_arch = "x86_64", feature = "std"))]
+		let admitted = super::packed_syrk::admitted();
+		#[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+		let admitted = false;
+		// the route each shape is expected to take on an admitted CPU, spelled out: the 128-row
+		// floor and the depth limit 192 are part of the contract under test
+		let expect_packed = |n: usize, k: usize| -> bool {
+			admitted
+				&& match (n, k) {
+					(127, 192) | (128, 193) => false,
+					(128, 192) | (131, 1) | (200, 64) | (517, 192) => true,
+					_ => false,
+				}
+		};
+		let sentinel = f64::from_bits(0x7ff8_dead_beef_0001);
+		for (n, k) in [
+			(1usize, 1usize),
+			(9, 64),
+			(127, 192),
+			(128, 192),
+			(128, 193),
+			(131, 1),
+			(200, 64),
+			(517, 192),
+		] {
+			let routed = expect_packed(n, k);
+			let l = Mat::<f64>::from_fn(n, k, |i, j| {
+				((i * 7 + j * 13) % 17) as f64 / 20.0 - 0.4
+			});
+			let c0 = Mat::<f64>::from_fn(n, n, |i, j| {
+				if i >= j {
+					((i * 3 + j * 5) % 11) as f64 + 1.0
+				} else {
+					sentinel
+				}
+			});
+			let mut want = c0.clone();
+			linalg::matmul::triangular::matmul(
+				want.as_mut(),
+				BlockStructure::TriangularLower,
+				Accum::Add,
+				l.as_ref(),
+				BlockStructure::Rectangular,
+				l.as_ref().adjoint(),
+				BlockStructure::Rectangular,
+				-1.0,
+				Par::Seq,
+			);
+			let check = |got: &Mat<f64>, what: &str| {
+				for j in 0..n {
+					for i in 0..n {
+						if i < j {
+							assert!(
+								got[(i, j)].to_bits() == sentinel.to_bits(),
+								"{what}: upper touched at ({i}, {j}), n={n} k={k}"
+							);
+						} else {
+							let tol = 1e-13 * (1.0 + want[(i, j)].abs());
+							assert!(
+								(got[(i, j)] - want[(i, j)]).abs() <= tol,
+								"{what}: n={n} k={k} ({i}, {j}): {} vs {}",
+								got[(i, j)],
+								want[(i, j)]
+							);
+						}
+					}
+				}
+			};
+			let mut seq = c0.clone();
+			let used = run(l.as_ref(), seq.as_mut(), Par::Seq);
+			assert!(
+				used == usize::from(routed),
+				"seq: n={n} k={k} blocks={used}"
+			);
+			check(&seq, "seq");
+			for width in [2usize, 3, 8] {
+				crate::team::with_team(width, |mut par| {
+					let mut first = c0.clone();
+					let used = run(l.as_ref(), first.as_mut(), par.reborrow());
+					assert!(
+						(used >= 1) == routed,
+						"team: n={n} k={k} width={width} blocks={used}"
+					);
+					if routed && n >= 512 {
+						assert!(
+							used >= 2,
+							"n={n} k={k} width={width}: one block"
+						);
+					}
+					check(&first, "team");
+					let mut again = c0.clone();
+					run(l.as_ref(), again.as_mut(), par);
+					for j in 0..n {
+						for i in j..n {
+							assert!(
+								again[(i, j)].to_bits()
+									== first[(i, j)].to_bits(),
+								"repeat: n={n} k={k} width={width} ({i}, {j})"
+							);
+						}
+					}
+				});
+			}
+		}
 	}
 
 	/// A row-major leaf runs the column-major SIMD leaf on a staged copy (#192): a matrix that is a
