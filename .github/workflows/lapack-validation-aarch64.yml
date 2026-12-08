@@ -57,12 +57,18 @@ jobs:
         run: python3 scripts/summarize-lapack-failures.py --summary --output target/lapack-validation | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Strict-triangle matmul tests (recorded failing on macOS arm64 in the first run)
         if: always()
-        run: cargo test --locked -p colmat --lib strict_triangle
+        # Not LAPACK families either: the log rides the artifact, so a failure here is named in the
+        # issue and not only in the job log. `shell: bash` is `-eo pipefail`, so the step still fails.
+        run: |
+          mkdir -p target/lapack-validation
+          cargo test --locked -p colmat --lib strict_triangle 2>&1 | tee target/lapack-validation/strict-triangle.log
       - name: LU team path against Par::Seq (#326)
         if: always()
         # Not LAPACK families, so `run-lapack-validation.py` leaves them out; run them here. Two at a
         # time: `.config/nextest.toml` keeps these tests one at a time for memory (#313).
-        run: cargo test --locked -p colmat --lib -- parallel_path_is_bit_identical threaded_lu_matches_the_sequential_one --test-threads=2
+        run: |
+          mkdir -p target/lapack-validation
+          cargo test --locked -p colmat --lib -- parallel_path_is_bit_identical threaded_lu_matches_the_sequential_one --test-threads=2 2>&1 | tee target/lapack-validation/lu-team-path.log
       - name: gemm fallback allocation (#58, known until #56)
         if: always()
         run: |
@@ -84,18 +90,32 @@ jobs:
 
   report-failure:
     needs: validation
-    if: ${{ github.event_name != 'pull_request' && always() && (needs.validation.result == 'failure' || needs.validation.result == 'cancelled') }}
+    # Only a run on `main` decides the state of `main`: a `workflow_dispatch` on a topic branch still
+    # runs the lane and still fails its job, it just does not write to the daily issue (#384).
+    if: ${{ always() && startsWith(github.ref, 'refs/heads/main') && github.event_name != 'pull_request' && (needs.validation.result == 'failure' || needs.validation.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
       contents: read
       issues: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch the evidence the family summary cannot name
+        # The non-family `cargo test` steps write their logs into the per-host artifacts, and this
+        # lane is a matrix, so `needs.<job>.outputs` would keep one host's summary: read both.
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lapack-validation-aarch64-*
+          path: target/lapack-validation-artifacts
       - name: Update the daily aarch64 validation issue
         uses: actions/github-script@v9
         env:
           VALIDATION_RESULT: ${{ needs.validation.result }}
+          ARTIFACT_LOGS: 'target/lapack-validation/{qz-recursive,strict-triangle,lu-team-path}.log'
+          ARTIFACT_LOGS_DIR: target/lapack-validation-artifacts
         with:
           script: |
             const report = require(`${process.env.GITHUB_WORKSPACE}/scripts/report-lapack-failure.cjs`);
@@ -103,5 +123,6 @@ jobs:
               github, context, server: process.env.GITHUB_SERVER_URL,
               result: process.env.VALIDATION_RESULT,
               title: 'Daily aarch64 LAPACK numerical validation is failing',
-              unexpected: 'see the per-host lapack-validation-aarch64 artifacts and the job summaries',
+              artifactLogs: process.env.ARTIFACT_LOGS || '',
+              artifactLogsDir: process.env.ARTIFACT_LOGS_DIR || '',
             });

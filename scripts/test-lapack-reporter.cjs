@@ -1,4 +1,7 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const report = require('./report-lapack-failure.cjs');
 const title = 'Scheduled LAPACK numerical validation is failing';
@@ -69,4 +72,101 @@ test('a lane with its own title keeps its own issue', async () => {
   await report({...args, title: lane});
   assert.deepEqual(calls.map(c => c[0]), ['getLabel', 'create']);
   assert.equal(calls[1][1].title, lane);
+});
+
+// A run off `main` decides nothing about `main`, so its body has to say where it came from
+// (tensor4all/colmat-rs#384: a `workflow_dispatch` on a topic branch painted the daily issue red).
+test('a run off main names its ref; a run on main does not', async () => {
+  const off = fixture({missing: true});
+  await report({...off.args, context: {...off.args.context, ref: 'refs/heads/fix/338-panel-group-aarch64'}});
+  const body = off.calls.at(-1)[1].body;
+  assert.match(body, /Ref: `refs\/heads\/fix\/338-panel-group-aarch64`/);
+  assert.match(body, /does not decide the state of `main`/);
+  const on = fixture({missing: true});
+  await report({...on.args, context: {...on.args.context, ref: 'refs/heads/main'}});
+  assert.doesNotMatch(on.calls.at(-1)[1].body, /Ref:/);
+});
+
+// The red of a lane whose failure is in a non-family `cargo test` step is named by that step's own
+// log, which now rides the artifact; the names have to reach the issue body.
+function artifact(files) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lapack-artifact-'));
+  for (const [name, contents] of Object.entries(files)) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, contents);
+  }
+  return root;
+}
+const log = (...checks) => [
+  'running 13 tests',
+  ...checks.map(name => `test ${name} ... FAILED`),
+  'test result: FAILED. 11 passed; 2 failed; 0 ignored',
+].join('\n');
+
+test('an empty family summary names the failing non-family checks from the artifact logs', async t => {
+  const dir = artifact({
+    'lapack-validation-aarch64-ubuntu-24.04-arm-7-1/lu-team-path.log': log(
+      'linalg::lu::lapack::f32::panel_group_is_bit_identical_to_the_leader_alone',
+      'linalg::f64::x',
+    ),
+    'lapack-validation-aarch64-macos-latest-7-1/lu-team-path.log': log(
+      'linalg::lu::lapack::f32::panel_group_is_bit_identical_to_the_leader_alone',
+    ),
+    'lapack-validation-aarch64-ubuntu-24.04-arm-7-1/lu.log': 'test result: ok. 16 passed; 0 failed',
+    'lapack-validation-aarch64-ubuntu-24.04-arm-7-1/summary.json': JSON.stringify({
+      unexpected: [], stale: [],
+    }),
+  });
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const {calls, args} = fixture({missing: true});
+  await report({
+    ...args, artifactLogsDir: dir,
+    artifactLogs: 'target/lapack-validation/{qz-recursive,strict-triangle,lu-team-path}.log',
+  });
+  const body = calls.at(-1)[1].body;
+  assert.match(body, /No LAPACK family failure is named for this run/);
+  assert.doesNotMatch(body, /New failures/);
+  assert.match(body, /Failing non-family checks \(read from the artifact logs\):/);
+  assert.match(body, /linalg::lu::lapack::f32::panel_group_is_bit_identical_to_the_leader_alone/);
+  assert.match(body, /linalg::f64::x/);
+  // listed once, not once per host that ran it
+  assert.equal(body.split('linalg::lu::lapack::f32::').length - 1, 1);
+  assert.match(body, /target\/lapack-validation\/\{qz-recursive,strict-triangle,lu-team-path\}\.log/);
+});
+
+test('without the artifact the body still says where the names are', async () => {
+  const {calls, args} = fixture({missing: true});
+  await report({...args, artifactLogs: 'target/lapack-validation/lu-team-path.log'});
+  const body = calls.at(-1)[1].body;
+  assert.match(body, /No LAPACK family failure is named for this run/);
+  assert.match(body, /non-family `cargo test` steps/);
+  assert.match(body, /target\/lapack-validation\/lu-team-path\.log/);
+  assert.match(body, /not part of `summary.json`/);
+  assert.doesNotMatch(body, /Failing non-family checks/);
+});
+
+// The aarch64 lane is a matrix job, so `needs.<job>.outputs` keeps one host's value; the reporter
+// reads the family failures of every host out of the artifacts it downloads instead.
+test('the family failures of every host are read from the downloaded summaries', async t => {
+  const dir = artifact({
+    'lapack-validation-aarch64-ubuntu-24.04-arm-7-1/summary.json': JSON.stringify({
+      unexpected: [{test: 'svd_bidiagonal_family::new_case', family: 'svd'}], stale: [],
+    }),
+    'lapack-validation-aarch64-macos-latest-7-1/summary.json': JSON.stringify({
+      unexpected: [{test: 'lu::other_case', family: 'lu'}],
+      stale: [{test: 'linalg::svd::tests::x', issue: 110}],
+    }),
+    'lapack-validation-aarch64-macos-latest-7-1/not-json/summary.json': 'not json',
+  });
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const {calls, args} = fixture({missing: true});
+  await report({...args, artifactLogsDir: dir});
+  const body = calls.at(-1)[1].body;
+  assert.match(body, /New failures \(not listed in scripts\/lapack-known-failures\.json\):/);
+  assert.match(body, /svd: svd_bidiagonal_family::new_case/);
+  assert.match(body, /lu: lu::other_case/);
+  assert.match(body, /remove it from/);
+  assert.match(body, /#110 linalg::svd::tests::x/);
+  assert.doesNotMatch(body, /No LAPACK family failure is named/);
 });

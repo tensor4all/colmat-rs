@@ -54,20 +54,34 @@ jobs:
 
   report-failure:
     needs: validation
-    if: ${{ always() && (needs.validation.result == 'failure' || needs.validation.result == 'cancelled') }}
+    # Only a run on `main` decides the state of `main`: a `workflow_dispatch` on a topic branch still
+    # runs the lane and still fails its job, it just does not write to the daily issue (#384).
+    if: ${{ always() && startsWith(github.ref, 'refs/heads/main') && (needs.validation.result == 'failure' || needs.validation.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
       contents: read
       issues: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch the evidence the family summary cannot name
+        # The non-family `cargo test` steps write their logs into the artifact; a missing artifact
+        # must not keep the issue from being written.
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lapack-validation-*
+          path: target/lapack-validation-artifacts
       - name: Update the scheduled validation issue
         uses: actions/github-script@v9
         env:
           VALIDATION_RESULT: ${{ needs.validation.result }}
           UNEXPECTED: ${{ needs.validation.outputs.unexpected }}
           STALE: ${{ needs.validation.outputs.stale }}
+          ARTIFACT_LOGS: 'target/lapack-validation/qz-recursive.log'
+          ARTIFACT_LOGS_DIR: target/lapack-validation-artifacts
         with:
           script: |
             const report = require(`${process.env.GITHUB_WORKSPACE}/scripts/report-lapack-failure.cjs`);
@@ -76,4 +90,6 @@ jobs:
               result: process.env.VALIDATION_RESULT,
               unexpected: process.env.UNEXPECTED || '',
               stale: process.env.STALE || '',
+              artifactLogs: process.env.ARTIFACT_LOGS || '',
+              artifactLogsDir: process.env.ARTIFACT_LOGS_DIR || '',
             });
