@@ -1,3 +1,4 @@
+// Note: does not compile as committed; reproducing the stage-timer lines requires adding temporary `TMP_SWEEP` and `TMP_T` `AtomicU64` accumulators back to `faer::linalg::qr::no_pivoting::factor` (ns elapsed in the sweep and `H`-build loops of `qr_in_place_small`).
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::qr::no_pivoting::factor as qrf;
 use faer::{Mat, Par};
