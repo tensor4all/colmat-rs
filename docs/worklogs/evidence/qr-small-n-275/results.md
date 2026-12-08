@@ -24,9 +24,10 @@ not comparable across hosts, only ratios.
 
 ## Stage attribution (colmat, temporary timers, not committed)
 
-`qr_in_place_small` is taken for both sizes because the measured matrix is column-major
-(`row_stride == 1`), `f64` is SIMD, `area <= 128 x 128`, and aspect `<= 32` (a **row-major**
-sequential square with `64 <= n < 192` instead goes through the `lq_in_place` transpose dual),
+`qr_in_place_small` is taken for both sizes: `Mat` is column-major with `row_stride == 1`
+(`faer/src/mat/matown.rs:779-781,1638-1649`), so `qr_in_place` goes straight to
+`qr_in_place_packed` and hits `small_path` (`A.row_stride() == 1 && m * n * weight <= 128 * 128 &&
+n <= 32 * m`, `f64` SIMD, `faer/src/linalg/qr/no_pivoting/factor.rs:101-118,921-948,995-996`),
 split at the end of the reflector sweep:
 
 | n | total us | reflector sweep us | compact-WY block factors `H` us |
@@ -34,12 +35,13 @@ split at the end of the reflector sweep:
 | 96 | 78.9 | 71.5 (91 %) | 5.3 (6.7 %) |
 | 128 | 162.6 | 151.1 (93 %) | 7.9 (4.9 %) |
 
-(Sweep and `H` include two `Instant::now()` pairs per call, a few tens of ns.) The committed
-`colmat_qr_probe.rs` does not compile as committed because reproducing the stage-timer printout
-requires adding the two temporary `TMP_SWEEP` / `TMP_T` atomics back to
-`faer::linalg::qr::no_pivoting::factor`. `geqrf!` produces no block factors, so `H` is work colmat
-does that PureBLAS's number does not: removing it entirely would move the ratio at n=128 from 1.075
-to about 1.02. The sweep is where the remaining time is.
+(Sweep and `H` include two `Instant::now()` pairs per call, a few tens of ns.) The stage table came
+from a local build with two temporary `TMP_SWEEP` / `TMP_T` atomics added to
+`faer::linalg::qr::no_pivoting::factor`, so the committed `colmat_qr_probe.rs` does not compile as
+committed and is not byte-for-byte the standalone probe/build that produced the table. `geqrf!`
+produces no block factors, so `H` is work colmat does that PureBLAS's number does not: removing it
+entirely would move the ratio at n=128 from 1.075 to about 1.02. The sweep is where the remaining
+time is.
 
 Instruction counts could not be taken: `perf_event_paranoid=4` on this host and no valgrind, and the
 setting cannot be changed without root. So "more work" versus "more overhead" is not settled by
