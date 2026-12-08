@@ -16,10 +16,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Skip duplicate push-to-main runs when the pushed tree is byte-identical to a PR head that
-  # already passed this workflow (same pattern as tensor4all/strided-rs#525, refs #306). Keep
-  # running when `Cargo.lock` or `rust-toolchain.toml` changed so `main`'s cache refreshes. On
-  # `pull_request`, `workflow_dispatch`, or any lookup error, `skip` stays false.
+  # Skip duplicate push-to-main runs when the pushed tree SHA equals the head tree SHA of a single
+  # merged PR that already passed this workflow (same pattern as tensor4all/strided-rs#525, refs
+  # #306). Keep running when `Cargo.lock` or `rust-toolchain.toml` changed so `main`'s cache
+  # refreshes. On `pull_request`, `workflow_dispatch`, or any lookup error, `skip` stays false.
   gate:
     name: gate
     runs-on: ubuntu-latest
@@ -135,11 +135,16 @@ jobs:
 
   testing:
     needs: gate
-    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
+    # The job runs on every event (#289), only its costly steps are skipped: `gate` skips the work on
+    # a push whose tree already passed this workflow, and `testing-stable-ubuntu-latest` is the
+    # documented replacement for the required `coverage` context -- a skipped job would publish no
+    # conclusion at all and leave the PR waiting for a check that never reports.
+    if: ${{ !cancelled() }}
     name: testing-${{ matrix.toolchain }}-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # Passing runs take 10-16 min; cap below the ~55 min runner-loss window (#289) so a stall
-    # fails with logs instead of dropping the runner.
+    # Passing runs take 10-16 min; cap below the ~55 min runner-loss window (#289). `timeout-minutes`
+    # bounds the job, it does not preserve logs: the run is reported as timed out, and the log of the
+    # step that was killed is not kept.
     timeout-minutes: 45
     # This is the one job that is supposed to move: its name promises "stable", and the point of
     # running it is to hear about a new stable breaking us before a user does. Without the override
@@ -156,29 +161,39 @@ jobs:
           - ubuntu-latest
 
     steps:
+      - name: skipped by design
+        if: ${{ needs.gate.outputs.skip == 'true' }}
+        run: |
+          echo "skipped by design: the pushed tree SHA equals the merged PR head's tree SHA and that head already passed this workflow (#306); nothing to test on this push"
+
       - name: Checkout source
+        if: ${{ needs.gate.outputs.skip != 'true' }}
         uses: actions/checkout@master
 
       - name: Install toolchain
+        if: ${{ needs.gate.outputs.skip != 'true' }}
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.gate.outputs.skip != 'true' }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install latest nextest
+        if: ${{ needs.gate.outputs.skip != 'true' }}
         uses: taiki-e/install-action@nextest
 
       - name: Install OpenBLAS by apt
         run: |
           sudo apt update
           sudo apt install -y libopenblas-dev liblapack-dev
-        if: ${{ matrix.os == 'ubuntu-latest' }}
+        if: ${{ matrix.os == 'ubuntu-latest' && needs.gate.outputs.skip != 'true' }}
 
       # Plain, uninstrumented run (#313) with `[profile.ci]` (no symbols) and nextest's `ci`
-      # profile (`test-threads = 2`, 5 min per-test terminate timeout, serialized heavy team
+      # profile (`test-threads = 2`, 10 min per-test terminate timeout, serialized heavy team
       # tests in `.config/nextest.toml`, #289). Coverage is measured once, nightly, in coverage.yml.
       - name: Test
+        if: ${{ needs.gate.outputs.skip != 'true' }}
         run: cd faer && cargo nextest run --cargo-profile ci --profile ci --features=unstable

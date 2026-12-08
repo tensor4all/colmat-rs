@@ -17,10 +17,10 @@ concurrency:
 # no debug info, which is what keeps `faer_ffi` from compiling for over an hour and from
 # growing to tens of GiB. Refs tensor4all-agent-rules, rules/common/repository.md, "Build Profiles".
 jobs:
-  # Skip duplicate push-to-main runs when the pushed tree is byte-identical to a PR head that
-  # already passed this workflow (same pattern as tensor4all/strided-rs#525, refs #306). Keep
-  # running when `Cargo.lock` or `rust-toolchain.toml` changed so `main`'s cache refreshes. On
-  # `pull_request`, `workflow_dispatch`, or any lookup error, `skip` stays false.
+  # Skip duplicate push-to-main runs when the pushed tree SHA equals the head tree SHA of a single
+  # merged PR that already passed this workflow (same pattern as tensor4all/strided-rs#525, refs
+  # #306). Keep running when `Cargo.lock` or `rust-toolchain.toml` changed so `main`'s cache
+  # refreshes. On `pull_request`, `workflow_dispatch`, or any lookup error, `skip` stays false.
   gate:
     name: gate
     runs-on: ubuntu-latest
@@ -170,10 +170,21 @@ jobs:
   # renames or drops this job must swap the required check to the new job name **in the same step**:
   # GitHub keeps waiting for a check that no longer reports, so every later PR stays permanently
   # unmergeable.
+  #
+  # For the same reason this job must not be skipped by `gate`: on the push where the heavy lanes are
+  # skipped no run would be created and the required context would stop publishing. The job therefore
+  # runs on every event (`!cancelled()` also runs it when `gate` itself failed) and the skip only
+  # turns its single step into a no-op that reports success under the unchanged check name.
   coverage:
     needs: gate
-    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
+    if: ${{ !cancelled() }}
     name: coverage
     runs-on: ubuntu-latest
     steps:
-      - run: echo "coverage floor runs nightly in coverage.yml (#313); nothing is measured on push/PR"
+      - name: skipped by design
+        if: ${{ needs.gate.outputs.skip == 'true' }}
+        run: |
+          echo "skipped by design: the pushed tree SHA equals the merged PR head's tree SHA and that head already passed this workflow (#306); this job measures nothing either way"
+      - name: nothing measured on push/PR
+        if: ${{ needs.gate.outputs.skip != 'true' }}
+        run: echo "coverage floor runs nightly in coverage.yml (#313); nothing is measured on push/PR"

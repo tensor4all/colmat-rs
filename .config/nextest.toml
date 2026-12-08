@@ -11,17 +11,20 @@
 heavy-lu = { max-threads = 1 }
 
 [profile.default]
-# Backstop for local and nightly instrumented runs (`coverage.yml`, where single tests take up to
-# ~5 min under llvm-cov): turns a hang into a named TIMEOUT instead of losing the runner.
-slow-timeout = { period = "60s", terminate-after = 15 }
+# Slow-test warning only: no `terminate-after` here on purpose. `cargo llvm-cov nextest` in
+# `coverage.yml` runs under this profile (it passes no `--profile`) and a single test takes up to
+# ~5 min once instrumented, so a per-test termination in the default profile would kill the nightly
+# coverage gate. The termination backstop lives in `[profile.ci]` below, the profile CI runs.
+slow-timeout = { period = "60s" }
 
+# `test(...)` is a substring match, so each entry must match the test's real name.
 [[profile.default.overrides]]
-filter = 'test(parallel_path_is_bit_identical) | test(lookahead_does_not_change_the_factorization) | test(panel_group_is_bit_identical_to_the_leader_alone) | test(llt_team_matches_sequential_bits) | test(u12_team_matches_sequential_and_is_reproducible_per_width) | test(divide_and_conquer_on_a_team_is_reproducible) | test(test_lookahead_matches_sequential) | test(schur_eigenvectors_on_a_team_allocate_nothing) | test(schur_eigenvectors_with_q_on_a_team_allocate_nothing) | test(svd_on_a_team_allocates_nothing)'
+filter = 'test(parallel_path_is_bit_identical) | test(lookahead_does_not_change_the_factorization) | test(lookahead_with_raised_threshold_does_not_change_the_factorization) | test(panel_group_is_bit_identical_to_the_leader_alone) | test(llt_team_matches_sequential_bits) | test(u12_team_matches_sequential_and_is_reproducible_per_width) | test(divide_and_conquer_on_a_team_is_reproducible) | test(test_lookahead_matches_sequential) | test(schur_eigenvectors_on_a_team_allocate_nothing) | test(schur_eigenvectors_with_q_on_a_team_allocate_nothing) | test(svd_on_a_team_allocates_nothing)'
 test-group = 'heavy-lu'
 
 # Uninstrumented CI profile (`run-tests.yml`, #289): cap concurrency to 2 on 4-vCPU hosted runners
 # so internal thread teams do not oversubscribe the host or starve the runner agent, and terminate
-# any single test that hangs past 5 min (>4x the ~71s slowest passing test) so logs are preserved.
+# any single test that hangs past 10 min (600 s, ~8x the ~71 s slowest passing test).
 [profile.ci]
 test-threads = 2
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 10 }
