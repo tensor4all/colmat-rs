@@ -83,6 +83,21 @@ fn factor_bits(a: MatRef<'_, Scalar>) -> alloc::vec::Vec<(u64, u64)> {
 		.collect()
 }
 
+/// The first entry, in row-major order, whose bits differ between `a` and `b`: `(row, col,
+/// a's bits, b's bits)`, or `None` when every entry agrees. The bit-identity assertions report it,
+/// so a divergence names its entry and not only the shape that produced it (tensor4all/colmat-rs#338).
+fn first_bit_difference(
+	a: MatRef<'_, Scalar>,
+	b: MatRef<'_, Scalar>,
+) -> Option<(usize, usize, (u64, u64), (u64, u64))> {
+	(0..a.nrows()).flat_map(|i| (0..a.ncols()).map(move |j| (i, j))).find_map(
+		|(i, j)| {
+			let (x, y) = (a[(i, j)].lookahead_bits(), b[(i, j)].lookahead_bits());
+			(x != y).then_some((i, j, x, y))
+		},
+	)
+}
+
 /// Bound on how far a team factor may be from the `Par::Seq` one: the LAPACK test ratio of this
 /// suite, `difference_ratio(team, seq, eps) = ||team - seq||_1 / (||seq||_1 * max(m, n) * eps)` on
 /// the packed `L \ U` factor, below LAPACK's usual threshold of 30 (as [`LOOKAHEAD_RATIO_BOUND`]).
@@ -450,11 +465,14 @@ fn panel_group_is_bit_identical_to_the_leader_alone() {
 					}
 					core::assert_eq!(g.1, alone.1, "{tag}: permutation");
 					core::assert_eq!(g.2, alone.2, "{tag}: transpositions");
-					core::assert_eq!(
-						factor_bits(g.0.as_ref()),
-						factor_bits(alone.0.as_ref()),
-						"{tag}: factor bits"
-					);
+					if let Some((i, j, group_bits, alone_bits)) =
+						first_bit_difference(g.0.as_ref(), alone.0.as_ref())
+					{
+						core::panic!(
+							"{tag}: factor bits differ first at ({i}, {j}): group \
+							 {group_bits:?}, alone {alone_bits:?}"
+						);
+					}
 				}
 			});
 		}
