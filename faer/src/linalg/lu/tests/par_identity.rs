@@ -83,17 +83,41 @@ fn factor_bits(a: MatRef<'_, Scalar>) -> alloc::vec::Vec<(u64, u64)> {
 		.collect()
 }
 
-/// The first entry, in row-major order, whose bits differ between `a` and `b`: `(row, col,
-/// a's bits, b's bits)`, or `None` when every entry agrees. The bit-identity assertions report it,
-/// so a divergence names its entry and not only the shape that produced it (tensor4all/colmat-rs#338).
+/// The first entry, in row-major order, whose bits differ between two factors: its position and
+/// the bits on either side.
+struct BitDifference {
+	row: usize,
+	col: usize,
+	left: (u64, u64),
+	right: (u64, u64),
+}
+impl core::fmt::Display for BitDifference {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		write!(
+			f,
+			"({}, {}): {:?} against {:?}",
+			self.row, self.col, self.left, self.right
+		)
+	}
+}
+
+/// The first entry, in row-major order, whose bits differ between `a` and `b`, or `None` when every
+/// entry agrees. The bit-identity assertions report it, so a divergence names its entry and not
+/// only the shape that produced it (tensor4all/colmat-rs#338).
 fn first_bit_difference(
 	a: MatRef<'_, Scalar>,
 	b: MatRef<'_, Scalar>,
-) -> Option<(usize, usize, (u64, u64), (u64, u64))> {
+) -> Option<BitDifference> {
 	(0..a.nrows()).flat_map(|i| (0..a.ncols()).map(move |j| (i, j))).find_map(
-		|(i, j)| {
-			let (x, y) = (a[(i, j)].lookahead_bits(), b[(i, j)].lookahead_bits());
-			(x != y).then_some((i, j, x, y))
+		|(row, col)| {
+			let (left, right) =
+				(a[(row, col)].lookahead_bits(), b[(row, col)].lookahead_bits());
+			(left != right).then_some(BitDifference {
+				row,
+				col,
+				left,
+				right,
+			})
 		},
 	)
 }
@@ -298,17 +322,22 @@ fn assert_lookahead_agrees(
 /// then skips the panel. The claim is that this changes the time, not the factorization: the same
 /// call at the same team width with the look-ahead switched off
 /// ([`pp::factor::LookaheadProbe::off`]) gives the same permutation and transposition count, and a
-/// factor within [`LOOKAHEAD_RATIO_BOUND`] of it. Exact bit identity is **not** asserted.
+/// factor within [`LOOKAHEAD_RATIO_BOUND`] of it. On x86_64 the factor must also be bit-identical;
+/// elsewhere exact bit identity is **not** asserted.
 ///
-/// Documented exception (do not re-open without new evidence): on aarch64 (Apple M-series,
-/// tensor4all/colmat-rs#244), the `f32`/`f64` 257 x 257 column-major factor at team width 4
-/// differs in its bits between look-ahead on and off, deterministically over three reruns, while
-/// every x86_64 run (evo, the ubuntu CI lanes) was bit-identical at every case here. The
-/// permutation agreed there. The cause is host-dependent summation order in the panel path: with
-/// the look-ahead a level's trailing product is two calls (the panel's columns on the team, the
-/// rest on the other members) instead of one, and the host's product kernels may block and sum the
-/// two differently from the single call. Bit identity across that split is not a property the
-/// product promises, so the feature does not promise it either.
+/// Why not on aarch64 (tensor4all/colmat-rs#244, cause found in #338): the `f32`/`f64` factors
+/// differ in their bits between look-ahead on and off, deterministically, while the permutation
+/// agrees; every x86_64 run (evo, the ubuntu CI lanes) was bit-identical at every case here. With
+/// the look-ahead a level's trailing product is two calls (the panel's columns, then the rest)
+/// instead of one, and a call at or below `NANO_GEMM_THRESHOLD` (`linalg::matmul`, `m * n * k <=
+/// 4096`) takes `nano_gemm`. On aarch64 `nano-gemm`'s real kernels accumulate with the unfused
+/// NEON `vmlaq_f32`/`vmlaq_f64` (`nano-gemm-codegen` 0.2.1), where `gemm` fuses the multiply-add,
+/// so a split that moves a product across the threshold rounds it differently; on x86_64 both
+/// fuse. Measured on Apple M5 Max: 16 of the 20 `f32` and of the 20 `f64` cases at width 4 and 8
+/// differ in their bits, and all 20 agree bit for bit when the `nano_gemm` route is switched off.
+/// Bit identity across the split is not a property the product promises, so the feature does not
+/// promise it either; the reproducibility promise (`docs/reproducibility.md`) is about a repeat
+/// of the same call.
 ///
 /// Every region on the whole team (`ParThreshold::Fixed(0)`) so the levels look ahead on any host,
 /// at shapes whose right children reach the panel through halves that do not halve evenly (a
@@ -372,6 +401,15 @@ fn lookahead_does_not_change_the_factorization() {
 					);
 					if width >= 4 {
 						assert_lookahead_agrees(&on, &off, &tag);
+						#[cfg(target_arch = "x86_64")]
+						if let Some(d) =
+							first_bit_difference(on.0.as_ref(), off.0.as_ref())
+						{
+							core::panic!(
+								"{tag}: factor bits differ with the look-ahead on and off \
+								 first at {d}"
+							);
+						}
 						core::assert!(
 							on.3 > 0,
 							"{tag}: the look-ahead did not run in this call"
@@ -424,13 +462,37 @@ fn lookahead_with_raised_threshold_does_not_change_the_factorization() {
 /// The panel group of the look-ahead (tensor4all/colmat-rs#330): the next panel is factored by `a`
 /// members that each own a block of its rows, with the pivot search of a column a max-location
 /// reduction across the group and one barrier per column. The pivot is the first row of the
-/// column's largest modulus whatever the blocks, and the scaling and the rank-one update are the
-/// serial leaf's per-element operations, so this is held to more than the ratio: the permutation
-/// and **every bit of the factor** equal those of the same call with the panel on the leader alone
-/// (`group = 1`), at every width and shape. Real types run the group's leaf (the count must be
-/// positive there); the complex ones take the serial leaf and must still agree.
+/// column's largest modulus whatever the blocks, and the group's leaf scales and updates with the
+/// serial leaf's per-element operations, so the leaf itself rounds like the serial one. The levels
+/// of the panel between its leaves run their swap and solve and their product on the group, in
+/// column chunks, and those do not (tensor4all/colmat-rs#338, below). Against the same call with
+/// the panel on the leader alone (`group = 1`), at every width and shape:
+///
+/// - the permutation and the transposition count are equal;
+/// - the factor is within [`SEQ_RATIO_BOUND`] of the leader-alone one (the bound the team-path
+///   checks above hold the column chunks to);
+/// - a second call at the same width and the same group returns the same factor bit for bit (the
+///   fixed-thread-count promise of tensor4all/colmat-rs#150, `docs/reproducibility.md`);
+/// - on x86_64 the factor is also bit-identical to the leader-alone one.
+///
+/// Measured on aarch64 (Apple M5 Max): the ratio was at most 0.103 (`f32`) and 0.101 (`f64`) over
+/// the 24 cases, nonzero in 12 of them.
+///
+/// Why only x86_64 is held to bit identity (#338): a level of the panel splits its `b x cols`
+/// unit-lower solve into column chunks on the group, and the solve's own inner product
+/// (`linalg::triangular_solve`, `16 x 16` by `16 x cols` at `b = 32`) then takes
+/// `nano_gemm` when `16 * 16 * chunk <= NANO_GEMM_THRESHOLD` (`linalg::matmul`, 4096) and the
+/// `gemm` kernel on the whole `cols = 32`. On aarch64 `nano-gemm`'s real kernels accumulate with
+/// the NEON multiply-accumulate `vmlaq_f32`/`vmlaq_f64` (`nano-gemm-codegen` 0.2.1, `aarch64`
+/// module), which rounds the product and the sum separately, while `gemm` uses fused
+/// multiply-adds; on x86_64 both use fused multiply-adds. In the `f64` 2048 x 520 factor at width
+/// 8, group 2, that is the 64-column panel's top level (`b = 32`, two chunks of 16), first visible
+/// at the panel's row 16, and it reaches the factor as 3 ULP in `f64` (6 in `f32`). With the
+/// `nano_gemm` route switched off, all four types were bit-identical to the leader alone on
+/// aarch64 (Apple M5 Max). The complex types take the serial leaf; they are bit-identical at these
+/// shapes on aarch64 too, but are held to the same contract, not to that.
 #[test]
-fn panel_group_is_bit_identical_to_the_leader_alone() {
+fn panel_group_agrees_with_the_leader_alone() {
 	// tall shapes so that every member owns `TEAM_LEAF_MIN_ROWS` rows of a leaf
 	for &(m, n) in &[(1024usize, 600usize), (700, 700), (2048, 520), (1100, 1100)] {
 		let a = lookahead_fixture(Ord::max(m, n)).get(..m, ..n).to_owned();
@@ -465,12 +527,38 @@ fn panel_group_is_bit_identical_to_the_leader_alone() {
 					}
 					core::assert_eq!(g.1, alone.1, "{tag}: permutation");
 					core::assert_eq!(g.2, alone.2, "{tag}: transpositions");
-					if let Some((i, j, group_bits, alone_bits)) =
+					let ratio = difference_ratio(
+						g.0.as_ref(),
+						alone.0.as_ref(),
+						Real::EPSILON,
+					);
+					core::assert!(
+						(ratio as f64) < SEQ_RATIO_BOUND,
+						"{tag}: L/U differ from the leader alone by ratio {ratio} >= \
+						 {SEQ_RATIO_BOUND}"
+					);
+					let again = lookahead_run_group(
+						a.clone().as_mut(),
+						par.reborrow(),
+						None,
+						true,
+						group,
+					);
+					core::assert_eq!(again.1, g.1, "{tag}: permutation on a repeat");
+					if let Some(d) =
+						first_bit_difference(again.0.as_ref(), g.0.as_ref())
+					{
+						core::panic!(
+							"{tag}: factor bits on a repeat at the same width and group \
+							 differ first at {d}"
+						);
+					}
+					#[cfg(target_arch = "x86_64")]
+					if let Some(d) =
 						first_bit_difference(g.0.as_ref(), alone.0.as_ref())
 					{
 						core::panic!(
-							"{tag}: factor bits differ first at ({i}, {j}): group \
-							 {group_bits:?}, alone {alone_bits:?}"
+							"{tag}: factor bits differ from the leader alone first at {d}"
 						);
 					}
 				}

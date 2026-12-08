@@ -269,7 +269,8 @@ const TEAM_LEAF_MAX_COLS: usize = 128;
 ///    [`leaf_step_simd`] and finds its next candidate.
 ///
 /// The scaling and the update are per element and use the serial leaf's
-/// operations, so the factor is bit for bit the serial leaf's. Slots are
+/// operations, so the leaf's output is bit for bit the serial leaf's (the
+/// levels around it in a panel group are not, on aarch64: #338). Slots are
 /// double-buffered by the parity of the column, so a member that is ahead never
 /// overwrites what a slower one still reads. `None` when the leaf does
 /// not qualify (not a contiguous real SIMD column-major matrix, too few rows,
@@ -1105,7 +1106,10 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 			// operations as without the split (the product's columns are independent), but the
 			// two product calls need not round like the single one: the factor agrees within a
 			// stated bound, and is bit-identical on x86_64 but not on aarch64 at every shape
-			// (`lu::tests::par_identity::lookahead_does_not_change_the_factorization`).
+			// (`lu::tests::par_identity::lookahead_does_not_change_the_factorization`). On
+			// aarch64 a call at or below `NANO_GEMM_THRESHOLD` takes `nano_gemm`, whose real
+			// kernels round the product and the sum separately (`vmlaq`) where `gemm` fuses them
+			// (#338), so a split that moves a product across the threshold changes its rounding.
 			#[cfg(test)]
 			if let Some(ran) = params.lookahead_probe.ran {
 				ran.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1125,7 +1129,9 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 			// the panel runs on the `group` members the model gave it (a group
 			// of one is the leader alone, `Par::Seq`): each owns a block of the
 			// panel's rows in its leaves, and the levels between them run their
-			// solve and product on the group
+			// solve and product on the group. Their column-chunked solve rounds
+			// like the whole one on x86_64 but not on aarch64 (#338, see
+			// `lu::tests::par_identity::panel_group_agrees_with_the_leader_alone`)
 			let factor_panel = |par: Par| {
 				lu_in_place_recursion_imp(
 					near,
