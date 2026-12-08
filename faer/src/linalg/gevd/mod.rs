@@ -23,7 +23,10 @@
 use crate::internal_prelude::*;
 use complex::Complex;
 use equator::assert;
-pub use linalg::evd::ComputeEigenvectors;
+pub use linalg::evd::{
+	ComputeEigenvectors, default_recommended_deflation_window,
+	default_recommended_shift_count,
+};
 mod reorder;
 mod schur_eigenvalues;
 pub use reorder::{
@@ -97,6 +100,16 @@ pub struct GeneralizedSchurParams {
 		matrix_dimension: usize,
 		active_block_dimension: usize,
 	) -> usize,
+	/// Optional runtime override for the relative cost estimate of shift chase
+	/// to matmul; takes precedence over
+	/// [`Self::relative_cost_estimate_of_shift_chase_to_matmul`] when `Some`
+	pub shift_chase_cost: Option<usize>,
+	/// Optional runtime override for the number of shifts; takes precedence
+	/// over [`Self::recommended_shift_count`] when `Some`
+	pub shift_count: Option<usize>,
+	/// Optional runtime override for the deflation window size; takes
+	/// precedence over [`Self::recommended_deflation_window`] when `Some`
+	pub deflation_window: Option<usize>,
 	/// Threshold to switch between blocked and unblocked code
 	pub blocking_threshold: usize,
 	/// Threshold of percent of aggressive-early-deflation window that must
@@ -104,6 +117,49 @@ pub struct GeneralizedSchurParams {
 	pub nibble_threshold: usize,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
+}
+impl GeneralizedSchurParams {
+	#[inline]
+	pub(crate) fn effective_shift_chase_cost(
+		&self,
+		matrix_dimension: usize,
+		active_block_dimension: usize,
+	) -> usize {
+		self.shift_chase_cost.unwrap_or_else(|| {
+			(self.relative_cost_estimate_of_shift_chase_to_matmul)(
+				matrix_dimension,
+				active_block_dimension,
+			)
+		})
+	}
+
+	#[inline]
+	pub(crate) fn effective_shift_count(
+		&self,
+		matrix_dimension: usize,
+		active_block_dimension: usize,
+	) -> usize {
+		self.shift_count.unwrap_or_else(|| {
+			(self.recommended_shift_count)(
+				matrix_dimension,
+				active_block_dimension,
+			)
+		})
+	}
+
+	#[inline]
+	pub(crate) fn effective_deflation_window(
+		&self,
+		matrix_dimension: usize,
+		active_block_dimension: usize,
+	) -> usize {
+		self.deflation_window.unwrap_or_else(|| {
+			(self.recommended_deflation_window)(
+				matrix_dimension,
+				active_block_dimension,
+			)
+		})
+	}
 }
 /// schur to eigendecomposition conversion parameters
 #[derive(Clone, Copy, Debug)]
@@ -123,7 +179,9 @@ pub struct GevdParams {
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
 }
-extern "C" fn default_relative_cost_estimate_of_shift_chase_to_matmul(
+/// default heuristic returning the relative cost estimate of shift chase to
+/// matmul for a QZ sweep
+pub extern "C" fn default_relative_cost_estimate_of_shift_chase_to_matmul(
 	n: usize,
 	nh: usize,
 ) -> usize {
@@ -138,6 +196,9 @@ impl<T: ComplexField> Auto<T> for GeneralizedSchurParams {
 				default_relative_cost_estimate_of_shift_chase_to_matmul,
 			recommended_shift_count: schur.recommended_shift_count,
 			recommended_deflation_window: schur.recommended_deflation_window,
+			shift_chase_cost: None,
+			shift_count: schur.shift_count,
+			deflation_window: schur.deflation_window,
 			blocking_threshold: schur.blocking_threshold,
 			nibble_threshold: schur.nibble_threshold,
 			non_exhaustive: NonExhaustive(()),
