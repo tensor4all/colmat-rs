@@ -28,7 +28,7 @@ BLAS/LAPACK interface cannot express.
 - [Upstream faer migration](docs/migration/upstream-faer.md): what changed from upstream, one call site at a time.
 - [Parallel API history](docs/par-team-migration.md): changes to `Par` and explicit team ownership.
 - [Benchmarks](https://tensor4all.org/colmat-benchmark/): published measurements and their conditions.
-- [LAPACK numerical validation](docs/lapack-validation.md): the 16 ported families, the call counts, and what is omitted.
+- [LAPACK numerical validation](docs/lapack-validation.md): ported families, including general banded LU, tridiagonal solves, and lower-band Cholesky.
 - [Upstream defect reports](upstream-reports/README.md): 40 defects reproduced against the published crates.
 - [PATCHSET](PATCHSET.md): differences from upstream and the status and evidence for each change.
 - [Adoption protocol](docs/adoption-protocol.md): verification and performance acceptance requirements for changes.

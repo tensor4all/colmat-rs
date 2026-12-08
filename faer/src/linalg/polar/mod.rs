@@ -70,6 +70,17 @@ pub enum PolarError {
 	/// not an error by itself
 	NoConvergence,
 }
+impl core::fmt::Display for PolarError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence => f.write_str(
+				"polar decomposition did not converge, the input was not \
+				 finite, or P is not representable",
+			),
+		}
+	}
+}
+impl core::error::Error for PolarError {}
 
 /// polar decomposition tuning parameters
 #[derive(Copy, Clone, Debug)]

@@ -12,6 +12,8 @@ type, so one Rust function serves all four where the algorithm applies to comple
 | `?getrf` | LU with partial (row) pivoting, `P A = L U` | `MatRef::partial_piv_lu(par)`, or `lu_in_place` | `faer/src/linalg/solvers.rs:408`, `faer/src/linalg/lu/partial_pivoting/factor.rs:625` |
 | `?getc2` | LU with complete pivoting | `MatRef::full_piv_lu(par)`, or `lu_in_place` | `faer/src/linalg/solvers.rs:414`, `faer/src/linalg/lu/full_pivoting/factor.rs:581` |
 | `?getrs`, `?gesv` | Solve from an existing LU / factor and solve | `Solve::solve_in_place`, `Solve::solve` | `faer/src/linalg/solvers.rs:119`, `:231` |
+| `?gbtrf`, `?gbtrs('N')` | Square general banded LU with partial pivoting and reusable solves | `linalg::lu::banded::lu_in_place`, then `BandedLuRef::solve_in_place` | `faer/src/linalg/lu/banded/mod.rs` |
+| `?gtsv` | General tridiagonal solve with partial pivoting | `linalg::lu::tridiagonal::solve_in_place` | `faer/src/linalg/lu/tridiagonal/mod.rs` |
 | `?getri` | Inverse from a factorization | `DenseSolve::inverse` | `faer/src/linalg/solvers.rs:58` |
 | `?gecon` | Reciprocal condition estimate | **No equivalent** | — |
 | `?geqrf` | QR factorization | `MatRef::qr(par)`, or `qr_in_place` | `faer/src/linalg/solvers.rs:420`, `faer/src/linalg/qr/no_pivoting/factor.rs:407` |
@@ -22,6 +24,7 @@ type, so one Rust function serves all four where the algorithm applies to comple
 | `?gerqf`, `?orgrq`, `?ungrq` | RQ factorization, form `Q` | `rq_in_place`, `rq::no_pivoting::unitary::unitary` | `faer/src/linalg/rq/no_pivoting/factor.rs:41`, `faer/src/linalg/rq/no_pivoting/unitary.rs:28` |
 | `?gels` | Least squares through QR | `Qr::solve_lstsq` (`SolveLstsq`) | `faer/src/linalg/solvers.rs:851` |
 | `?gelsd`, `?gelss` | Least squares / minimum norm through SVD | `Svd::solve_lstsq` (`SolveLstsq`) | `faer/src/linalg/solvers.rs:851` |
+| `?pbtrf('L')`, `?pbtrs('L')` | Positive-definite banded Cholesky and reusable solves | `linalg::cholesky::banded::cholesky_in_place`, then `BandedLltRef::solve_in_place` | `faer/src/linalg/cholesky/banded/mod.rs` |
 | `?potrf` | Cholesky, `A = L L^H` | `MatRef::llt(side, par)`, or `cholesky_in_place` | `faer/src/linalg/solvers.rs:451`, `faer/src/linalg/cholesky/llt/factor.rs:67` |
 | `?pstrf` | Cholesky with complete pivoting and a rank stop | `cholesky_in_place` (pivoted LLT) | `faer/src/linalg/cholesky/llt_pivoting/factor.rs:47` |
 | `?potri` | Inverse from a Cholesky factor | `DenseSolve::inverse` on the `Llt` object | `faer/src/linalg/solvers.rs:58` |
@@ -45,6 +48,7 @@ type, so one Rust function serves all four where the algorithm applies to comple
 | `?trsv`, `?trsm` | Triangular solve | `solve_lower_triangular_in_place`, `solve_upper_triangular_in_place` | `faer/src/linalg/triangular_solve.rs:283`, `:385` |
 | `?larfg` | Generate a Householder reflector | `make_householder_in_place` | `faer/src/linalg/householder.rs:117` |
 | `?lange`, `?lansy` | Matrix norms | `MatRef::norm_l2`, `norm_max`, `norm_l1` | `faer/src/mat/matref.rs:1669`, `:1658`, `:1691` |
+| `?trsyl`, `?trsyl3` | Sylvester equation with quasi-triangular operands | `sylvester_from_schur_real`, `sylvester_from_schur_cplx` (`TrsylMethod::Unblocked` is `?trsyl`, `Blocked` is `?trsyl3`); the Bartels-Stewart drivers `sylvester` and `continuous_lyapunov` add the Schur decompositions. `scale` and `info` come back as `TrsylReport { scale, near_common }` | `faer/src/linalg/evd/sylvester/mod.rs:222`, `:287`, `:387`, `:464` |
 | `?laexc`, `?trexc` | Swap blocks in a Schur form | `reorder_schur_real`, `reorder_schur_cplx` | `faer/src/linalg/gevd/reorder.rs:661`, `:722` |
 | `?getf2` | Unblocked LU panel | Not separately exposed; `lu_in_place` runs it internally | `faer/src/linalg/lu/partial_pivoting/factor.rs:625` |
 | `?gesdd` with `jobz='O'` and a workspace query | Optimal-workspace SVD | `svd_scratch` sizes the workspace; there is no `lwork = -1` query | `faer/src/linalg/svd/mod.rs:677` |
@@ -79,6 +83,6 @@ own row-major interface does the same copy, so this is the same cost, made invis
 ## Open gaps
 
 Condition estimation (`gecon`, `trcon`, `pocon`), `?syevr`'s range and Sturm-count interface,
-`?stebz`/`?stein`, the expert drivers (`?gesvx`, `?gelsy`, `?ggglm`), packed and banded storage, and
-the `lwork = -1` query convention have no equivalent. `docs/lapack-validation.md` lists which LAPACK
+`?stebz`/`?stein`, the expert drivers (`?gesvx`, `?gelsy`, `?ggglm`), packed storage, transposed banded LU solves,
+upper-band Cholesky, and the `lwork = -1` query convention have no equivalent. `docs/lapack-validation.md` lists which LAPACK
 test families were ported and which were deliberately omitted.

@@ -3,6 +3,30 @@ use super::gen_hessenberg::{make_givens, rot, trot};
 use crate::internal_prelude::*;
 use equator::assert;
 use linalg::matmul::matmul;
+/// `H[(k, k - 1)]` is negligible: below the global tolerance `atol`
+/// (`ulp * norm_max`), or below the local one of LAPACK >= 3.10 `zlaqz0`,
+/// `max(safmin, ulp * (|H[k, k]| + |H[k - 1, k - 1]|))`, which the blocked
+/// path already uses. The global test alone can miss a block whose eigenvalues
+/// are far larger than the active norm's rounding: a 2x2 block with a double
+/// eigenvalue keeps its subdiagonal at a few ulps of the diagonal and, when
+/// that lands just above `atol` (it does with FMA rounding), never deflates, so
+/// the iteration budget runs out and `alpha`, `beta` stay unwritten
+/// (tensor4all/colmat-rs#349).
+fn subdiag_negligible<T: ComplexField>(
+	H: MatRef<'_, T>,
+	k: usize,
+	atol: &T::Real,
+	strict: bool,
+) -> bool {
+	let h = H[(k, k - 1)].abs1();
+	if if strict { h < *atol } else { h <= *atol } {
+		return true;
+	}
+	let ulp = eps::<T::Real>();
+	let safmin = min_positive::<T::Real>();
+	H[(k, k - 1)].abs()
+		<= safmin.fmax(&ulp * (H[(k, k)].abs() + H[(k - 1, k - 1)].abs()))
+}
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn hessenberg_to_qz_unblocked<T: ComplexField>(
 	ilo: usize,
@@ -14,7 +38,7 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 	alpha: ColMut<'_, T>,
 	beta: ColMut<'_, T>,
 	eigvals_only: bool,
-) {
+) -> bool {
 	let mut H = A;
 	let mut T = B;
 	let mut Q = Q;
@@ -66,6 +90,8 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 	let btol = safmin.fmax(&ulp * &bnorm);
 	let ascale = safmin.fmax(&anorm).recip();
 	let bscale = safmin.fmax(&bnorm).recip();
+	// `false` when the iteration budget ran out with some block undeflated
+	let mut converged = ihi < ilo;
 	if ihi >= ilo {
 		'main_loop: for _ in 0..maxit {
 			'goto70: {
@@ -74,7 +100,7 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 						if ilast == ilo {
 							break 'goto60;
 						}
-						if H[(ilast, ilast - 1)].abs1() <= atol {
+						if subdiag_negligible(H.rb(), ilast, &atol, false) {
 							H[(ilast, ilast - 1)] = zero();
 							break 'goto60;
 						}
@@ -86,7 +112,8 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 							let ilazro;
 							if j == ilo {
 								ilazro = true;
-							} else if H[(j, j - 1)].abs1() < atol {
+							} else if subdiag_negligible(H.rb(), j, &atol, true)
+							{
 								H[(j, j - 1)] = zero();
 								ilazro = true;
 							} else {
@@ -286,6 +313,7 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 				beta[ilast] = T[(ilast, ilast)].copy();
 				ilast = ilast.wrapping_sub(1);
 				if ilast == usize::MAX || ilast < ilo {
+					converged = true;
 					break 'main_loop;
 				}
 				iiter = 0;
@@ -326,10 +354,22 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 					shift = &t1 - &rtdisc;
 				}
 			} else {
+				// stagnation: ten sweeps since the last deflation did not shrink
+				// the trailing subdiagonal below the (unchanged) tolerance. With a
+				// doubled eigenvalue the Wilkinson shift equals it and the sweeps
+				// only recycle rounding noise, so shift off it by a growing
+				// `sqrt(ulp)`-relative amount (#352).
+				let ad22 = H[(ilast, ilast)].mul_real(&ascale)
+					* T[(ilast, ilast)].mul_real(&bscale).recip();
+				let ad11 = H[(ilast - 1, ilast - 1)].mul_real(&ascale)
+					* T[(ilast - 1, ilast - 1)].mul_real(&bscale).recip();
+				let step =
+					one::<T>().mul_real(ulp.sqrt() * (ad11.abs() + ad22.abs()));
 				eshift = &eshift
 					+ H[(ilast, ilast - 1)].mul_real(&ascale)
-						* T[(ilast - 1, ilast - 1)].mul_real(&bscale).recip();
-				shift = eshift.copy();
+						* T[(ilast - 1, ilast - 1)].mul_real(&bscale).recip()
+					+ &step;
+				shift = &ad22 + &eshift;
 			}
 			let mut istart;
 			let mut ctemp;
@@ -435,6 +475,7 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 		alpha[j] = H[(j, j)].copy();
 		beta[j] = T[(j, j)].copy();
 	}
+	converged
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn chase_bulge_1x1<T: ComplexField>(
@@ -1231,6 +1272,36 @@ pub fn hessenberg_to_qz<T: ComplexField>(
 	params: GeneralizedSchurParams,
 	stack: &mut MemStack,
 ) {
+	_ = hessenberg_to_qz_converged(
+		A,
+		B,
+		Q,
+		Z,
+		alpha,
+		beta,
+		eigenvectors,
+		par,
+		params,
+		stack,
+	);
+}
+/// [`hessenberg_to_qz`] reporting whether the iteration converged: `false` when
+/// it gave up with some block undeflated, in which case the `alpha`, `beta`
+/// pairs of that block are not valid (tensor4all/colmat-rs#352).
+#[track_caller]
+#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
+pub(super) fn hessenberg_to_qz_converged<T: ComplexField>(
+	A: MatMut<'_, T>,
+	B: MatMut<'_, T>,
+	Q: Option<MatMut<'_, T>>,
+	Z: Option<MatMut<'_, T>>,
+	alpha: ColMut<'_, T>,
+	beta: ColMut<'_, T>,
+	eigenvectors: linalg::evd::ComputeEigenvectors,
+	par: Par,
+	params: GeneralizedSchurParams,
+	stack: &mut MemStack,
+) -> bool {
 	let eigvals_only = eigenvectors == linalg::evd::ComputeEigenvectors::No;
 	let n = A.nrows();
 	let (Q_nrows, Q_ncols) =
@@ -1248,7 +1319,7 @@ pub fn hessenberg_to_qz<T: ComplexField>(
 		Z_ncols == n,
 	));
 	if n == 0 {
-		return;
+		return true;
 	}
 	hessenberg_to_qz_blocked(
 		0,
@@ -1263,7 +1334,7 @@ pub fn hessenberg_to_qz<T: ComplexField>(
 		par,
 		params,
 		stack,
-	);
+	)
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn hessenberg_to_qz_blocked<T: ComplexField>(
@@ -1279,7 +1350,7 @@ fn hessenberg_to_qz_blocked<T: ComplexField>(
 	mut par: Par,
 	params: GeneralizedSchurParams,
 	stack: &mut MemStack,
-) {
+) -> bool {
 	let mut A = A;
 	let mut B = B;
 	let mut Q = Q;
@@ -1309,7 +1380,7 @@ fn hessenberg_to_qz_blocked<T: ComplexField>(
 	let itemp1 = (itemp1.saturating_sub(1) / 4) * 4 + 4;
 	let nbr = nsr + itemp1;
 	if n < nmin {
-		hessenberg_to_qz_unblocked(
+		return hessenberg_to_qz_unblocked(
 			ilo,
 			ihi,
 			A.rb_mut(),
@@ -1320,7 +1391,6 @@ fn hessenberg_to_qz_blocked<T: ComplexField>(
 			beta.rb_mut(),
 			eigvals_only,
 		);
-		return;
 	}
 	let nw_max = (n - 3) / 3;
 	for iter in 0..maxit {
@@ -1581,7 +1651,7 @@ fn hessenberg_to_qz_blocked<T: ComplexField>(
 		alpha.rb_mut(),
 		beta.rb_mut(),
 		eigvals_only,
-	);
+	)
 }
 #[cfg(test)]
 mod tests {

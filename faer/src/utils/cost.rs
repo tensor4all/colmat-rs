@@ -8,6 +8,24 @@
 //! two when `threadteam` is there.
 
 use crate::ParShape;
+
+// Without `std` the host class is the build's target features (see `HostClass`), so a build
+// above the x86_64 baseline is only valid on the machine that built it. Refuse it unless the
+// user says so knowingly.
+#[cfg(all(
+	target_arch = "x86_64",
+	not(feature = "std"),
+	not(feature = "assume-target-is-the-build-host"),
+	any(target_feature = "avx2", target_feature = "fma", target_feature = "avx512f")
+))]
+compile_error!(
+	"colmat without the `std` feature decides the ISA at BUILD time (no run time detection), \
+	 and this build enables avx2/fma/avx512f (RUSTFLAGS / -C target-cpu / -C target-feature). \
+	 The resulting binary only runs on CPUs with those features and is not a supported way to \
+	 ship a binary. Either enable the `std` feature (run time detection), build at the baseline \
+	 target, or, if this binary is for the machine it is built for, enable the feature \
+	 `assume-target-is-the-build-host` to silence this error."
+);
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
@@ -39,6 +57,20 @@ pub fn pays_at(
 /// The serial rate table has one row per class. The enum and the detection are kept in sync by
 /// hand with `threadteam::HostClass`; a test compares the two when the parallel route is
 /// compiled.
+///
+/// # Without `std` the class is decided at build time
+///
+/// With `std`, `x86_64` is classified by run time feature detection. Without it there is no
+/// detection: the target features the crate was compiled with decide, so `-C target-cpu=znver5`
+/// reports [`X86_64Avx512`](Self::X86_64Avx512) on any host and enters the wide paths
+/// unconditionally. Such a binary is only valid on the machine it was built for, and shipping it
+/// is not supported (an unsupported CPU gets `SIGILL`, with nothing in the message).
+///
+/// The build therefore refuses `not(feature = "std")` on `x86_64` when `avx2`, `fma` or `avx512f`
+/// is enabled at compile time, unless the feature `assume-target-is-the-build-host` says that the
+/// binary is for the machine it is built for (an embedded board, say). A `std` build is not
+/// refused for `-C target-cpu`: its dispatch is at run time, and the kernels' own code is checked
+/// by the ISA gate (`scripts/check-isa-gate.sh`), not by this guard.
 ///
 /// Rates and dispatch costs of one row must come from the same machine in the same clock state:
 /// switching the boost on moves both by about 1.66 times with a stable ratio (within a few
@@ -553,7 +585,8 @@ pub mod trace {
 	pub static N_TASKS_MODE: core::sync::atomic::AtomicUsize =
 		core::sync::atomic::AtomicUsize::new(0);
 	/// The split of a team's product into a lower triangle, for probes (faer#160): 0 equal-area
-	/// column ranges, one sequential kernel call per participant; 1 the kernel's own tile split.
+	/// column ranges, one flat section per call; 1 the fallback split (the x86 kernel's own tile
+	/// split, or recursive `join_raw` elsewhere).
 	pub static LOWER_SPLIT: core::sync::atomic::AtomicUsize =
 		core::sync::atomic::AtomicUsize::new(0);
 	static ON: AtomicBool = AtomicBool::new(false);
@@ -677,6 +710,43 @@ pub(crate) fn par_can_pay_time_team(
 			team.dispatch_costs()
 				.min_cost(threadteam::DispatchKind::Team),
 		)
+}
+
+/// Fast-path nanosecond check matching [`par_can_pay_time`] without constructing a [`Duration`].
+///
+/// Adds 1 ns of headroom for `Duration::from_secs_f64` rounding so it never rejects a region that
+/// [`par_can_pay_time`] on [`serial_time`] would accept.
+#[inline]
+pub(crate) fn par_can_pay_ns(
+	par: &crate::Par,
+	estimate_ns: f64,
+	sections: u32,
+) -> bool {
+	match par {
+		crate::Par::Seq => false,
+		#[cfg(feature = "threadteam")]
+		crate::Par::Team(team) => {
+			if team.size().get() < 2 {
+				return false;
+			}
+			let min_cost = team
+				.dispatch_costs()
+				.min_cost(threadteam::DispatchKind::Team);
+			if min_cost == Duration::MAX {
+				return false;
+			}
+			if sections == 0 {
+				return true;
+			}
+			let min_ns = min_cost.as_nanos().min(u64::MAX as u128) as f64;
+			estimate_ns + 1.0 >= PAYS * f64::from(sections) * min_ns
+		},
+		#[cfg(not(feature = "threadteam"))]
+		_ => {
+			let _ = (estimate_ns, sections);
+			false
+		},
+	}
 }
 
 /// The widest width in `2..=degree` at which a region of serial time `estimate` that opens
@@ -1033,6 +1103,78 @@ impl ParShape {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_can_pay_ns_matches_par_can_pay_time() {
+		assert!(!super::par_can_pay_ns(&crate::Par::Seq, 1e12, 1));
+		// Exercise an actual 1-participant `Par::Team` (not `with_team(1)` which returns `Seq`).
+		let team = threadteam::Pool::builder()
+			.threads(1)
+			.acquire_timeout(core::time::Duration::from_secs(30))
+			.build()
+			.unwrap()
+			.into_team(1)
+			.expect("an idle pool");
+		let mut exec = team.exec(1);
+		exec.team(|t| {
+			let par = crate::Par::Team(t);
+			assert_eq!(par.degree(), 1);
+			assert!(!super::par_can_pay_ns(&par, 1e12, 1));
+		})
+		.expect("a team token for an idle team");
+		crate::team::with_team(4, |par| {
+			let min_ns = par.shape().min_dispatch_cost().as_nanos() as f64;
+			assert!(super::par_can_pay_ns(&par, 0.0, 0));
+			for sections in [1u32, 2] {
+				let floor = super::PAYS * f64::from(sections) * min_ns;
+				// Well below the floor: both reject.
+				let low = (floor - 10.0).max(0.0);
+				assert!(!super::par_can_pay_ns(&par, low, sections));
+				assert!(!super::par_can_pay_time(
+					&par,
+					super::serial_time(1, low),
+					sections,
+				));
+				// Around and above the floor: `par_can_pay_ns` never falsely rejects when
+				// `par_can_pay_time` accepts.
+				for delta in [-2.0, -0.5, -0.01, 0.0, 0.01, 0.5, 2.0, 100.0] {
+					let ns = (floor + delta).max(0.0);
+					let exact = super::par_can_pay_time(
+						&par,
+						super::serial_time(1, ns),
+						sections,
+					);
+					let fast = super::par_can_pay_ns(&par, ns, sections);
+					if exact {
+						assert!(
+							fast,
+							"sections={sections}, ns={ns}, floor={floor}"
+						);
+					}
+				}
+			}
+		});
+	}
+
+	/// `triangular_solve::narrow_par` relies on `rate::matvec()` bounding `gemm_ns_per_mac` for
+	/// every native scalar and host class (so strided `k == 1` GEMM fallbacks stay bounded).
+	#[test]
+	fn matvec_rate_bounds_gemm_mac_on_every_host_class() {
+		for class in super::HostClass::ALL {
+			let r = super::Rates::for_class(class);
+			assert!(r.matvec.of::<f32>() >= r.gemm_single.real, "{class:?} f32");
+			assert!(r.matvec.of::<f64>() >= r.gemm_mac.real, "{class:?} f64");
+			assert!(
+				r.matvec.of::<crate::c32>() >= r.gemm_single.cplx,
+				"{class:?} c32"
+			);
+			assert!(
+				r.matvec.of::<crate::c64>() >= r.gemm_mac.cplx,
+				"{class:?} c64"
+			);
+		}
+	}
+
 	/// The look-ahead step model (faer#168): never on one participant; on 4 participants no
 	/// overlap when the update is short against the panel and a one-participant panel when it is
 	/// long; a one-participant panel at 16 when the update dominates; a panel group of 4 at 64 when

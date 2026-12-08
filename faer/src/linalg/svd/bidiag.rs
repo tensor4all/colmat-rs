@@ -37,6 +37,14 @@ pub fn bidiag_in_place_scratch<T: ComplexField>(
 		temp_mat_scratch::<T>(ncols, 1),
 		temp_mat_scratch::<T>(ncols, 1),
 	]);
+	// the compact-factor upgrade runs after both phases, so it shares their stack
+	let upgrade = linalg::householder::upgrade_householder_factor_scratch::<T>(
+		linalg::qr::no_pivoting::factor::recommended_block_size::<T>(
+			nrows, ncols,
+		),
+		par.degree(),
+	);
+	let tail = StackReq::any_of(&[tail, upgrade]);
 	if Ord::min(nrows, ncols) > BLOCK_FLOOR {
 		// the correction matrices live through a panel and its trailing update, and are dead
 		// before the tail allocates its own pair, so the two phases share the stack
@@ -145,6 +153,11 @@ pub fn bidiag_in_place<T: ComplexField>(
 	// the compact factors are only built when a caller will read them; the values-only SVD skips
 	// this serial pass
 	if compute_factors {
+		// scratch is sized for the recommended block size; a caller's wider blocks allocate
+		let scratch_ok = Ord::max(bl, br)
+			<= linalg::qr::no_pivoting::factor::recommended_block_size::<T>(
+				m, n,
+			);
 		let mut j = 0;
 		while j < size {
 			let bl = Ord::min(bl, size - j);
@@ -152,12 +165,14 @@ pub fn bidiag_in_place<T: ComplexField>(
 			for k in 0..bl {
 				Hl[(k, k)] = Hl[(0, k)].copy();
 			}
-			upgrade_householder_factor(
+			upgrade_in(
 				Hl.rb_mut(),
 				A.rb().get(j.., j..j + bl),
 				bl,
 				1,
 				par.reborrow(),
+				stack,
+				scratch_ok,
 			);
 			j += bl;
 		}
@@ -172,16 +187,38 @@ pub fn bidiag_in_place<T: ComplexField>(
 				for k in 0..br {
 					Hr[(k, k)] = Hr[(0, k)].copy();
 				}
-				upgrade_householder_factor(
+				upgrade_in(
 					Hr.rb_mut(),
 					A.transpose().get(j.., j..j + br),
 					br,
 					1,
 					par.reborrow(),
+					stack,
+					scratch_ok,
 				);
 				j += br;
 			}
 		}
+	}
+}
+
+/// one block's compact-factor upgrade, with the partials of its threaded reduction on the
+/// caller's stack when the scratch was sized for them
+fn upgrade_in<T: ComplexField>(
+	factor: MatMut<'_, T>,
+	basis: MatRef<'_, T>,
+	block: usize,
+	prev: usize,
+	par: Par,
+	stack: &mut MemStack,
+	scratch_ok: bool,
+) {
+	if scratch_ok {
+		upgrade_householder_factor_with_scratch(
+			factor, basis, block, prev, par, stack,
+		)
+	} else {
+		upgrade_householder_factor(factor, basis, block, prev, par)
 	}
 }
 

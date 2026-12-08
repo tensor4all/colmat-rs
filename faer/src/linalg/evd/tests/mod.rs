@@ -31,6 +31,7 @@ macro_rules! suite {
 			include!("lapack_balance.rs");
 			include!("lapack_tridiagonal_evd.rs");
 			include!("lapack_self_adjoint_evd.rs");
+			include!("lapack_sylvester.rs");
 		}
 	};
 }

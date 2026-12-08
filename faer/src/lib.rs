@@ -1012,7 +1012,7 @@ impl Stride for ContiguousBwd {
 /// memory allocation error
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TryReserveError {
-	///rRequired allocation does not fit within `isize` bytes
+	/// required allocation does not fit within `isize` bytes
 	CapacityOverflow,
 	/// allocator could not provide an allocation with the requested layout
 	AllocError {
@@ -1020,6 +1020,22 @@ pub enum TryReserveError {
 		layout: core::alloc::Layout,
 	},
 }
+impl core::fmt::Display for TryReserveError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::CapacityOverflow => f.write_str(
+				"required allocation does not fit within isize bytes",
+			),
+			Self::AllocError { layout } => write!(
+				f,
+				"allocator could not provide {} bytes with alignment {}",
+				layout.size(),
+				layout.align()
+			),
+		}
+	}
+}
+impl core::error::Error for TryReserveError {}
 /// determines whether the input should be implicitly conjugated or not
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Conj {

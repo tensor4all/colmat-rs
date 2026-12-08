@@ -809,6 +809,7 @@ pub mod triangular_solve;
 pub mod zip;
 #[cfg(test)]
 mod tests {
+	pub(super) mod lapack_band;
 	use super::*;
 	use dyn_stack::MemBuffer;
 

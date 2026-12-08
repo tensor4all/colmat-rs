@@ -1266,6 +1266,7 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 	conj_rhs: Conj,
 	alpha: &T,
 	par: Par,
+	allow_nano: bool,
 ) {
 	let mut dst = dst;
 	let M = dst.nrows();
@@ -1409,8 +1410,9 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 						MatRef<'_, $ty, Dim<'K>, Dim<'N>>,
 					>(&rhs);
 					let alpha = *core::mem::transmute_copy::<&T, &$ty>(&alpha);
-					if (*M).saturating_mul(*N).saturating_mul(*K)
-						<= NANO_GEMM_THRESHOLD
+					if allow_nano
+						&& (*M).saturating_mul(*N).saturating_mul(*K)
+							<= NANO_GEMM_THRESHOLD
 					{
 						nano_gemm::planless::$nanogemm(
 							*M,
@@ -2113,6 +2115,7 @@ pub fn matmul<
 		const { Conj::get::<RhsT>() },
 		&alpha,
 		par,
+		true,
 	);
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
@@ -2203,6 +2206,7 @@ pub fn matmul_with_conj<T: ComplexField, M: Shape, N: Shape, K: Shape>(
 		conj_rhs,
 		&alpha,
 		par,
+		true,
 	);
 }
 #[cfg(test)]

@@ -42,11 +42,15 @@ and safe-minimum handling. Complex-modulus adaptations are identified explicitly
 | nonsymmetric_evd | adapted; residual failures recorded | CHKHS right/left residuals; GET22 | 20 | evd::lapack | Full EVD exposes both sides; Schur-vector helper exposes right only |
 | qz_reorder | bounded adaptation; passing | DGET54; original analytic fixtures | 20 | gevd::reorder::lapack | Real 1×1/2×2 and complex 1×1 moves, independent S/T scales, subnormal diagonal pencils, 2-/4-thread tokens. Full generalized eigenproblem test program omitted. |
 | schur_reorder | implemented; passing | S/DGET34 (all records), S/D/C/ZGET36; *ec.in selected records | 20 | evd::lapack | Real 1×1/2×2; complex 1×1; rejection contract exercised by `dget34`'s rejected records |
+| sylvester | implemented; passing | S/D/C/ZSYL01 (deterministic fixtures replace xLATMR), S/D/C/ZGET35 (all records; z/cec.in), S/DGET32 (all records), colmat tiled extensions | 20 | evd::lapack | No xLATMR sequence; the tiled and thread-team extensions are colmat's own and labelled as such; SSYL01's `C`/`CC` slip is not ported |
 | balance | implemented; passing | CHKBL/CHKBK; *bal.in/*bak.in | source checker | evd::lapack | Combined balance; right-vector back-transform; metadata adaptation |
 | tridiagonal_evd | implemented; passing | CHKST 9–12/22–26 where applicable | 60 | evd::lapack | QR/DC properties; no MRRR/range selection/Sturm certification |
 | self_adjoint_evd | implemented; passing (spectrum accuracy fixed by #76) | CHKST reduction/full interface; SYT21/HET21 | 60 | evd::lapack | Lower-triangle ownership; no packed/banded interfaces |
 | lu | implemented; passing | CHKGE, GET01/02/03 | 30 | lu::lapack | Full-pivoting labeled extension; omit RFS/CON |
+| banded_lu | bounded adaptation | D/ZGBT01, D/ZGBT02, threshold from TESTING/dtest.in | 30 | lu::banded::lapack | Square banded LU, no-transpose solve, deterministic fixtures with asymmetric bandwidth and pivot fill, 2-/4-thread tokens. Full CHKGB/DRVGB inputs, transposed solves, refinement and condition estimates omitted. |
+| tridiagonal_solve | bounded adaptation | D/ZGTT01, D/ZGTT02, threshold from TESTING/dtest.in | 30 | lu::tridiagonal::lapack | General tridiagonal reconstruction and no-transpose solve. Deterministic fixtures with consecutive row swaps and 2-/4-thread tokens. Full CHKGT inputs, refinement and condition estimates omitted. |
 | cholesky | implemented; passing | CHKPO/DRVPO/CHKPS, POT01/02/03 | 30 | cholesky::lapack | LLT/pivoted LLT; omit RFS/CON |
+| banded_cholesky | bounded adaptation | D/ZPBT01, D/ZPBT02, threshold from TESTING/dtest.in | 30 | cholesky::banded::lapack | Lower-band LLT reconstruction and solve, deterministic positive-definite fixtures, and 2-/4-thread tokens. Full CHKPB inputs, upper-band storage, refinement and condition estimates omitted. |
 | indefinite | implemented; passing (#113, fixed by #117) | S/DCHKSY, C/ZCHKHE, SYT01/HET01 | 30 | cholesky::lapack | Separate D; unpivoted LDL extension; no complex-symmetric contract |
 | qr | implemented; passing | CHKQR/CHKQ3, QRT01/02/03 | 30 | qr::lapack | Free column pivoting; no fixed-column JPVT flags or QL/RQ/LQ |
 | lq | implemented; passing | LQT01/02/03, read for the transposed factorization; `?gelqf`/`?orglq` cross-check (opt-in, linked LAPACK) | 30 | lq::lapack | No pivoted LQ; the null block and the positive gauge are checked as properties of the same factors |
@@ -346,6 +350,7 @@ misclassification, and this final run confirms complete counts.
 | schur | 5,808 | 0 | 17.69 | pass |
 | nonsymmetric_evd | 7,200 | 0 | 6.00 | failures retained |
 | schur_reorder | 3,132 | 0 | 0.04 | pass |
+| sylvester | 338,560 | 52,800 | 33.87 | pass |
 | balance | 1,624 | 1,616 | 0.02 | pass |
 | tridiagonal_evd | 3,504 | 0 | 15.32 | failures retained |
 | self_adjoint_evd | 5,256 | 1,752 | 31.23 | failures retained |
@@ -355,6 +360,8 @@ misclassification, and this final run confirms complete counts.
 | qr | 4,656 | 23,280 | 16.25 | pass |
 | triangular | 11,472 | 0 | 6.12 | failures retained |
 | lstsq | 784 | 3,136 | 0.83 | pass |
+
+The `sylvester` row is from a later run of the #325 branch on the same macOS aarch64 host (the rest of the table is the run above, and `lapack-validation-results.json` is that run's snapshot); its principal calls are the four `cases` records (GET32, GET35 and SYL01) and its dependent calls the tiled and thread-team extensions, which are colmat's own.
 
 The failing families of that run, and the status of their findings:
 

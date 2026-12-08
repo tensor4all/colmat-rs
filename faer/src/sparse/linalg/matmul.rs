@@ -58,12 +58,166 @@ pub fn sparse_sparse_matmul_symbolic<I: Index>(
 	}
 }
 /// computes the layout of the workspace required to perform the numeric matrix
-/// multiplication into `dst`.
+/// multiplication into `dst`: an `m x min(degree, max(ncols, 1))` accumulator
+/// matrix (capped to the maximum number of active participants).
 pub fn sparse_sparse_matmul_numeric_scratch<I: Index, T: ComplexField>(
 	dst: SymbolicSparseColMatRef<'_, I>,
 	par: ParShape,
 ) -> StackReq {
-	temp_mat_scratch::<T>(dst.nrows(), par.degree())
+	temp_mat_scratch::<T>(dst.nrows(), par.degree().min(dst.ncols().max(1)))
+}
+
+#[cfg_attr(feature = "par-trace", track_caller)]
+#[inline]
+fn sparse_sparse_matmul_width<T: ComplexField>(
+	par: &Par<'_>,
+	total_flop_count: f64,
+	ncols: usize,
+) -> usize {
+	if ncols == 0 || total_flop_count.is_nan() || total_flop_count <= 0.0 {
+		return 1;
+	}
+	crate::utils::cost::par_width_upto::<T>(
+		par,
+		total_flop_count as usize,
+		crate::utils::cost::rate::sparse_matmul(),
+		1,
+		ncols,
+	)
+}
+
+#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
+fn sparse_sparse_matmul_numeric_with_width<
+	I: Index,
+	T: ComplexField,
+	LhsT: Conjugate<Canonical = T>,
+	RhsT: Conjugate<Canonical = T>,
+>(
+	dst: SparseColMatMut<'_, I, T>,
+	beta: Accum,
+	lhs: SparseColMatRef<'_, I, LhsT>,
+	rhs: SparseColMatRef<'_, I, RhsT>,
+	alpha: T,
+	info: &SparseMatMulInfo,
+	par: Par,
+	nthreads: usize,
+	stack: &mut MemStack,
+) {
+	let m = lhs.nrows();
+	let n = rhs.ncols();
+	let mut dst = dst;
+	if let Accum::Replace = beta {
+		for j in 0..n {
+			dst.rb_mut().val_of_col_mut(j).fill(zero());
+		}
+	}
+	let alpha = &alpha;
+	let (c_symbolic, c_values) = dst.parts_mut();
+	let total_flop_count = info.flops_prefix_sum[n];
+	#[derive(Copy, Clone)]
+	struct SyncWrapper<T>(T);
+	unsafe impl<T> Sync for SyncWrapper<T> {}
+	unsafe impl<T> Send for SyncWrapper<T> {}
+	let c_values = SyncWrapper(&*UnsafeCell::from_mut(c_values));
+	// Size the accumulator to the width actually dispatched (`1` when sequential).
+	// For `!needs_drop::<T>()`, leave the buffer uninitialized and let each active
+	// worker zero its own column on entry (#43); for drop-requiring scalars,
+	// zero once up front via `temp_mat_zeroed` rather than constructing and
+	// replacing `T::nan_impl()` entries.
+	let run = |work: MatRef<'_, T>| {
+		let job = &|tid: usize| {
+			assert!(tid < nthreads);
+			fn partition_fn(
+				total_flop_count: f64,
+				nthreads: usize,
+				tid: usize,
+			) -> impl FnMut(&f64) -> bool {
+				move |&x| x < total_flop_count * (tid as f64 / nthreads as f64)
+			}
+			let col_start = info.flops_prefix_sum.partition_point(partition_fn(
+				total_flop_count,
+				nthreads,
+				tid,
+			));
+			let col_end = col_start
+				+ info.flops_prefix_sum[col_start..].partition_point(
+					partition_fn(total_flop_count, nthreads, tid + 1),
+				);
+			if col_start >= col_end {
+				return;
+			}
+			// SAFETY: `for_each` (or the sequential `job(0)` path) invokes `job`
+			// once per `tid` in `0..nthreads`, so each active worker has exclusive
+			// ownership of column `tid`. For `!needs_drop::<T>()`, the loop below
+			// writes every entry in `0..m` through raw pointers before any indexed
+			// read, avoiding forming `&mut [T]` over uninitialized bytes.
+			let mut work = unsafe {
+				work.col(tid).const_cast().try_as_col_major_mut().unwrap()
+			};
+			if const { !core::mem::needs_drop::<T>() } {
+				let ptr = work.as_ptr_mut();
+				for i in 0..m {
+					unsafe { ptr.add(i).write(zero()) };
+				}
+			}
+			let c_values = unsafe {
+				&*({ c_values }.0 as *const UnsafeCell<[T]>
+					as *const [UnsafeCell<T>])
+			};
+			for j in col_start..col_end {
+				for (k, b_k) in
+					iter::zip(rhs.row_idx_of_col(j), rhs.val_of_col(j))
+				{
+					let b_k = &(Conj::apply(b_k) * alpha);
+					for (i, a_i) in
+						iter::zip(lhs.row_idx_of_col(k), lhs.val_of_col(k))
+					{
+						let a_i = Conj::apply(a_i);
+						work[i] += a_i * b_k;
+					}
+				}
+				let c_values = unsafe {
+					&mut *UnsafeCell::raw_get(
+						(&c_values[c_symbolic.col_range(j)])
+							as *const [UnsafeCell<T>] as *const UnsafeCell<[T]>,
+					)
+				};
+				for (i, c_i) in
+					iter::zip(c_symbolic.row_idx_of_col(j), c_values)
+				{
+					*c_i += &work[i];
+					work[i] = zero();
+				}
+			}
+		};
+		if nthreads < 2 {
+			job(0);
+			return;
+		}
+		#[cfg(feature = "rayon")]
+		crate::utils::thread::with_width(par, nthreads, |par| {
+			use rayon::prelude::*;
+			crate::utils::thread::for_each(
+				par,
+				nthreads,
+				(0..nthreads).into_par_iter(),
+				job,
+			);
+		});
+		#[cfg(not(feature = "rayon"))]
+		{
+			let _ = par;
+			unreachable!("no parallel route in this build");
+		}
+	};
+	if const { core::mem::needs_drop::<T>() } {
+		let (mut work, _) = temp_mat_zeroed::<T, _, _>(m, nthreads, stack);
+		run(work.as_mat_mut().rb());
+	} else {
+		let (mut work, _) =
+			unsafe { temp_mat_uninit::<T, _, _>(m, nthreads, stack) };
+		run(work.as_mat_mut().rb());
+	}
 }
 
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
@@ -94,99 +248,12 @@ pub fn sparse_sparse_matmul_numeric<
 		dst.ncols() == rhs.ncols(),
 		lhs.ncols() == rhs.nrows()
 	));
-	let m = lhs.nrows();
 	let n = rhs.ncols();
-	let mut dst = dst;
-	if let Accum::Replace = beta {
-		for j in 0..n {
-			dst.rb_mut().val_of_col_mut(j).fill(zero());
-		}
-	}
-	let alpha = &alpha;
-	let (c_symbolic, c_values) = dst.parts_mut();
-	let total_flop_count = info.flops_prefix_sum[n];
-	let (mut work, _) = temp_mat_zeroed::<T, _, _>(m, par.degree(), stack);
-	let work = work.as_mat_mut();
-	let work = work.rb();
-	#[derive(Copy, Clone)]
-	struct SyncWrapper<T>(T);
-	unsafe impl<T> Sync for SyncWrapper<T> {}
-	unsafe impl<T> Send for SyncWrapper<T> {}
-	let c_values = SyncWrapper(&*UnsafeCell::from_mut(c_values));
-	// one section over the column ranges, at the widest width that pays; the work is the
-	// symbolic flop count, which is already known. The workspace keeps one column per thread of
-	// `par` either way.
-	let nthreads = crate::utils::cost::par_width::<T>(
-		&par,
-		total_flop_count as usize,
-		crate::utils::cost::rate::sparse_matmul(),
-		1,
+	let nthreads =
+		sparse_sparse_matmul_width::<T>(&par, info.flops_prefix_sum[n], n);
+	sparse_sparse_matmul_numeric_with_width(
+		dst, beta, lhs, rhs, alpha, info, par, nthreads, stack,
 	);
-	let job = &|tid: usize| {
-		assert!(tid < nthreads);
-		fn partition_fn(
-			total_flop_count: f64,
-			nthreads: usize,
-			tid: usize,
-		) -> impl FnMut(&f64) -> bool {
-			move |&x| x < total_flop_count * (tid as f64 / nthreads as f64)
-		}
-		let mut work = unsafe {
-			work.col(tid).const_cast().try_as_col_major_mut().unwrap()
-		};
-		let col_start = info.flops_prefix_sum.partition_point(partition_fn(
-			total_flop_count,
-			nthreads,
-			tid,
-		));
-		let col_end =
-			col_start
-				+ info.flops_prefix_sum[col_start..].partition_point(
-					partition_fn(total_flop_count, nthreads, tid + 1),
-				);
-		let c_values = unsafe {
-			&*({ c_values }.0 as *const UnsafeCell<[T]>
-				as *const [UnsafeCell<T>])
-		};
-		for j in col_start..col_end {
-			for (k, b_k) in iter::zip(rhs.row_idx_of_col(j), rhs.val_of_col(j))
-			{
-				let b_k = &(Conj::apply(b_k) * alpha);
-				for (i, a_i) in
-					iter::zip(lhs.row_idx_of_col(k), lhs.val_of_col(k))
-				{
-					let a_i = Conj::apply(a_i);
-					work[i] += a_i * b_k;
-				}
-			}
-			let c_values = unsafe {
-				&mut *UnsafeCell::raw_get(
-					(&c_values[c_symbolic.col_range(j)])
-						as *const [UnsafeCell<T>] as *const UnsafeCell<[T]>,
-				)
-			};
-			for (i, c_i) in iter::zip(c_symbolic.row_idx_of_col(j), c_values) {
-				*c_i += &work[i];
-				work[i] = zero();
-			}
-		}
-	};
-	if nthreads < 2 {
-		job(0);
-		return;
-	}
-	#[cfg(feature = "rayon")]
-	crate::utils::thread::with_width(par, nthreads, |par| {
-		use rayon::prelude::*;
-		crate::utils::thread::for_each(
-			par,
-			nthreads,
-			(0..nthreads).into_par_iter(),
-			job,
-		);
-	});
-	#[cfg(not(feature = "rayon"))]
-	unreachable!("no parallel route in this build");
 }
 
 /// performs a numeric matrix multiplication of a sparse matrix `lhs` by a
@@ -204,9 +271,8 @@ pub fn sparse_sparse_matmul<
 	lhs: SparseColMatRef<'_, I, LhsT>,
 	rhs: SparseColMatRef<'_, I, RhsT>,
 	alpha: T,
-	mut par: Par,
+	par: Par,
 ) -> Result<SparseColMat<I, T>, FaerError> {
-	let par_shape = par.shape();
 	assert!(lhs.ncols() == rhs.nrows());
 	let (symbolic, info) =
 		sparse_sparse_matmul_symbolic(lhs.symbolic(), rhs.symbolic())?;
@@ -215,20 +281,22 @@ pub fn sparse_sparse_matmul<
 		.ok()
 		.ok_or(FaerError::OutOfMemory)?;
 	val.resize(symbolic.row_idx().len(), zero());
-	sparse_sparse_matmul_numeric(
+	let n = rhs.ncols();
+	let nthreads =
+		sparse_sparse_matmul_width::<T>(&par, info.flops_prefix_sum[n], n);
+	sparse_sparse_matmul_numeric_with_width(
 		SparseColMatMut::new(symbolic.rb(), &mut val),
 		Accum::Add,
 		lhs,
 		rhs,
 		alpha,
 		&info,
-		par.reborrow(),
-		MemStack::new(&mut MemBuffer::try_new(
-			sparse_sparse_matmul_numeric_scratch::<I, T>(
-				symbolic.rb(),
-				par_shape,
-			),
-		)?),
+		par,
+		nthreads,
+		MemStack::new(&mut MemBuffer::try_new(temp_mat_scratch::<T>(
+			symbolic.nrows(),
+			nthreads,
+		))?),
 	);
 	Ok(SparseColMat::new(symbolic, val))
 }
@@ -508,5 +576,372 @@ mod tests {
 		})
 		.unwrap();
 		assert!(c.to_dense() == Scale(2.0) * a.to_dense() * b.to_dense());
+	}
+
+	/// #43: `Par::Seq` and a held team below the parallel floor both use an
+	/// `m x 1` workspace instead of `m x par.degree()`, and a wide team on a
+	/// narrow RHS (`ncols < degree`) caps its workspace to `ncols`.
+	#[test]
+	fn sparse_matmul_workspace_matches_dispatched_width() {
+		let m = 100_000usize;
+		let k = 8usize;
+		let n = 8usize;
+		let a_triplets: alloc::vec::Vec<_> = (0..k)
+			.flat_map(|col| {
+				[
+					Triplet::new(col * 12_347 % m, col, 1.5 + col as f64),
+					Triplet::new((col * 23_561 + 7) % m, col, -0.75),
+				]
+			})
+			.collect();
+		let b_triplets: alloc::vec::Vec<_> = (0..n)
+			.flat_map(|col| {
+				[
+					Triplet::new(col % k, col, 2.0 + col as f64),
+					Triplet::new((col + 3) % k, col, -1.25),
+				]
+			})
+			.collect();
+		let a = SparseColMat::<usize, f64>::try_new_from_triplets(
+			m,
+			k,
+			&a_triplets,
+		)
+		.unwrap();
+		let b = SparseColMat::<usize, f64>::try_new_from_triplets(
+			k,
+			n,
+			&b_triplets,
+		)
+		.unwrap();
+		let (symbolic, info) =
+			sparse_sparse_matmul_symbolic(a.symbolic(), b.symbolic()).unwrap();
+		let seq_req = sparse_sparse_matmul_numeric_scratch::<usize, f64>(
+			symbolic.rb(),
+			ParShape::Seq,
+		);
+		assert!(seq_req == temp_mat_scratch::<f64>(m, 1));
+
+		let mut val_seq = alloc::vec![0.0f64; symbolic.row_idx().len()];
+		let mut buf = MemBuffer::new(seq_req);
+		let poison = |b: &mut MemBuffer| {
+			b.fill(core::mem::MaybeUninit::new(0xFFu8));
+		};
+		poison(&mut buf);
+		sparse_sparse_matmul_numeric(
+			SparseColMatMut::new(symbolic.rb(), &mut val_seq),
+			Accum::Replace,
+			a.rb(),
+			b.rb(),
+			1.5,
+			&info,
+			Par::Seq,
+			MemStack::new(&mut buf),
+		);
+
+		// A team of 8 on a small product below the parallel floor still fits in
+		// the exact `m x 1` stack buffer (`m x 8` would panic here).
+		let mut val_team = alloc::vec![99.0f64; symbolic.row_idx().len()];
+		poison(&mut buf);
+		crate::team::with_team(8, |par| {
+			assert!(
+				sparse_sparse_matmul_width::<f64>(
+					&par,
+					info.flops_prefix_sum[n],
+					n,
+				) == 1
+			);
+			sparse_sparse_matmul_numeric(
+				SparseColMatMut::new(symbolic.rb(), &mut val_team),
+				Accum::Replace,
+				a.rb(),
+				b.rb(),
+				1.5,
+				&info,
+				par,
+				MemStack::new(&mut buf),
+			);
+		});
+		assert!(val_team == val_seq);
+
+		// Narrow RHS (`n = 2`) with enough flops to pay for parallelism caps at
+		// `ncols = 2` workers, so an `m x 2` stack suffices even on a 6-thread team.
+		let m_narrow = 4_000usize;
+		let k_narrow = 1_000usize;
+		let a_wide_triplets: alloc::vec::Vec<_> = (0..k_narrow)
+			.flat_map(|col| {
+				(0..16).map(move |t| {
+					Triplet::new(
+						(col * 37 + t * 251) % m_narrow,
+						col,
+						((col + t) % 13) as f64 - 6.0,
+					)
+				})
+			})
+			.collect();
+		let b_narrow_triplets: alloc::vec::Vec<_> = (0..2usize)
+			.flat_map(|col| {
+				(0..k_narrow).map(move |row| {
+					Triplet::new(row, col, ((row + 3 * col) % 11) as f64 - 5.0)
+				})
+			})
+			.collect();
+		let a_w = SparseColMat::<usize, f64>::try_new_from_triplets(
+			m_narrow,
+			k_narrow,
+			&a_wide_triplets,
+		)
+		.unwrap();
+		let b_n = SparseColMat::<usize, f64>::try_new_from_triplets(
+			k_narrow,
+			2,
+			&b_narrow_triplets,
+		)
+		.unwrap();
+		let (sym_n, info_n) =
+			sparse_sparse_matmul_symbolic(a_w.symbolic(), b_n.symbolic())
+				.unwrap();
+		let mut want_n = alloc::vec![0.0f64; sym_n.row_idx().len()];
+		let mut buf_n = MemBuffer::new(temp_mat_scratch::<f64>(m_narrow, 2));
+		poison(&mut buf_n);
+		sparse_sparse_matmul_numeric(
+			SparseColMatMut::new(sym_n.rb(), &mut want_n),
+			Accum::Replace,
+			a_w.rb(),
+			b_n.rb(),
+			1.0,
+			&info_n,
+			Par::Seq,
+			MemStack::new(&mut buf_n),
+		);
+		let mut got_n = alloc::vec![0.0f64; sym_n.row_idx().len()];
+		poison(&mut buf_n);
+		crate::team::with_team(6, |par| {
+			assert!(
+				sparse_sparse_matmul_numeric_scratch::<usize, f64>(
+					sym_n.rb(),
+					par.shape(),
+				) == temp_mat_scratch::<f64>(m_narrow, 2)
+			);
+			assert!(
+				sparse_sparse_matmul_width::<f64>(
+					&par,
+					info_n.flops_prefix_sum[2],
+					2,
+				) == 2
+			);
+			sparse_sparse_matmul_numeric(
+				SparseColMatMut::new(sym_n.rb(), &mut got_n),
+				Accum::Replace,
+				a_w.rb(),
+				b_n.rb(),
+				1.0,
+				&info_n,
+				par,
+				MemStack::new(&mut buf_n),
+			);
+		});
+		// Compare `Par::Seq` vs team within tolerance (`docs/reproducibility.md`:
+		// do not assert cross-thread bitwise equality; NaN from poisoned scratch
+		// still fails `<=`).
+		assert!(got_n.len() == want_n.len());
+		for (&g, &w) in got_n.iter().zip(&want_n) {
+			assert!((g - w).abs() <= 1e-12 * w.abs().max(1.0));
+		}
+
+		// Skewed parallel workload: col 0 holds almost all flops while cols 1..4
+		// are tiny, so at least one worker hits the `col_start >= col_end` early
+		// return while active workers zero and compute on poisoned memory.
+		let mut b_skew_triplets: alloc::vec::Vec<_> = (0..k_narrow)
+			.map(|row| Triplet::new(row, 0, (row % 7) as f64 - 3.0))
+			.collect();
+		b_skew_triplets.push(Triplet::new(0, 3, 2.5));
+		let b_skew = SparseColMat::<usize, f64>::try_new_from_triplets(
+			k_narrow,
+			4,
+			&b_skew_triplets,
+		)
+		.unwrap();
+		let (sym_s, info_s) =
+			sparse_sparse_matmul_symbolic(a_w.symbolic(), b_skew.symbolic())
+				.unwrap();
+		let mut want_s = alloc::vec![0.0f64; sym_s.row_idx().len()];
+		let mut buf_s = MemBuffer::new(temp_mat_scratch::<f64>(m_narrow, 4));
+		poison(&mut buf_s);
+		sparse_sparse_matmul_numeric(
+			SparseColMatMut::new(sym_s.rb(), &mut want_s),
+			Accum::Replace,
+			a_w.rb(),
+			b_skew.rb(),
+			1.0,
+			&info_s,
+			Par::Seq,
+			MemStack::new(&mut buf_s),
+		);
+		let mut got_s = alloc::vec![0.0f64; sym_s.row_idx().len()];
+		poison(&mut buf_s);
+		crate::team::with_team(4, |par| {
+			assert!(
+				sparse_sparse_matmul_width::<f64>(
+					&par,
+					info_s.flops_prefix_sum[4],
+					4,
+				) >= 2
+			);
+			sparse_sparse_matmul_numeric(
+				SparseColMatMut::new(sym_s.rb(), &mut got_s),
+				Accum::Replace,
+				a_w.rb(),
+				b_skew.rb(),
+				1.0,
+				&info_s,
+				par,
+				MemStack::new(&mut buf_s),
+			);
+		});
+		assert!(got_s.len() == want_s.len());
+		for (&g, &w) in got_s.iter().zip(&want_s) {
+			assert!((g - w).abs() <= 1e-12 * w.abs().max(1.0));
+		}
+
+		// Empty product (`n = 0`) and zero-nnz product (`n > 0`, `flops = 0`)
+		// do not touch uninitialized workspace bytes.
+		let empty_b =
+			SparseColMat::<usize, f64>::try_new_from_triplets(k, 0, &[])
+				.unwrap();
+		let c_empty = crate::team::with_team(4, |par| {
+			sparse_sparse_matmul(a.rb(), empty_b.rb(), 1.0, par)
+		})
+		.unwrap();
+		assert!(c_empty.nrows() == m && c_empty.ncols() == 0);
+
+		let zero_b =
+			SparseColMat::<usize, f64>::try_new_from_triplets(k, 4, &[])
+				.unwrap();
+		let (sym_z, info_z) =
+			sparse_sparse_matmul_symbolic(a.symbolic(), zero_b.symbolic())
+				.unwrap();
+		let mut val_z = alloc::vec![0.0f64; sym_z.row_idx().len()];
+		poison(&mut buf);
+		crate::team::with_team(4, |par| {
+			sparse_sparse_matmul_numeric(
+				SparseColMatMut::new(sym_z.rb(), &mut val_z),
+				Accum::Replace,
+				a.rb(),
+				zero_b.rb(),
+				1.0,
+				&info_z,
+				par,
+				MemStack::new(&mut buf),
+			);
+		});
+		assert!(val_z.is_empty());
+	}
+
+	/// Parallel sparse-sparse product with per-worker zeroing agrees with
+	/// sequential within dtype tolerance across all four native scalar types
+	/// and both accumulation modes on poisoned scratch buffers, and is
+	/// bitwise repeatable at a pinned team width.
+	#[test]
+	fn sparse_matmul_parallel_matches_sequential_all_dtypes() {
+		fn check<T: ComplexField>(
+			tol: f64,
+			from: impl Fn(f64, f64) -> T + Copy,
+		) {
+			let n = 2500usize;
+			let triplets: alloc::vec::Vec<_> = (0..n)
+				.flat_map(|j| {
+					(0..6).map(move |t| {
+						let i = (j * 11 + t * 97) % n;
+						let re = ((i + 3 * j + t) % 19) as f64 / 19.0 - 0.5;
+						let im = ((2 * i + j + 5 * t) % 17) as f64 / 17.0 - 0.5;
+						Triplet::new(i, j, from(re, im))
+					})
+				})
+				.collect();
+			let a = SparseColMat::<usize, T>::try_new_from_triplets(
+				n, n, &triplets,
+			)
+			.unwrap();
+			let (sym, info) =
+				sparse_sparse_matmul_symbolic(a.symbolic(), a.symbolic())
+					.unwrap();
+			let alpha = from(1.25, -0.5);
+			let tol_r = from_f64::<T::Real>(tol);
+			let one_r = one::<T::Real>();
+			for beta in [Accum::Replace, Accum::Add] {
+				let init: alloc::vec::Vec<T> = (0..sym.row_idx().len())
+					.map(|idx| from((idx % 7) as f64 * 0.1, -0.2))
+					.collect();
+				let mut want = init.clone();
+				let mut buf_seq = MemBuffer::new(
+					sparse_sparse_matmul_numeric_scratch::<usize, T>(
+						sym.rb(),
+						ParShape::Seq,
+					),
+				);
+				buf_seq.fill(core::mem::MaybeUninit::new(0xFFu8));
+				sparse_sparse_matmul_numeric(
+					SparseColMatMut::new(sym.rb(), &mut want),
+					beta,
+					a.rb(),
+					a.rb(),
+					alpha.copy(),
+					&info,
+					Par::Seq,
+					MemStack::new(&mut buf_seq),
+				);
+				for width in [3usize, 4] {
+					let mut got = init.clone();
+					let mut got_repeat = init.clone();
+					let mut buf =
+						MemBuffer::new(temp_mat_scratch::<T>(n, width));
+					buf.fill(core::mem::MaybeUninit::new(0xFFu8));
+					crate::team::with_team(width, |mut par| {
+						assert!(
+							sparse_sparse_matmul_width::<T>(
+								&par,
+								info.flops_prefix_sum[n],
+								n,
+							) >= 2
+						);
+						sparse_sparse_matmul_numeric(
+							SparseColMatMut::new(sym.rb(), &mut got),
+							beta,
+							a.rb(),
+							a.rb(),
+							alpha.copy(),
+							&info,
+							par.reborrow(),
+							MemStack::new(&mut buf),
+						);
+						buf.fill(core::mem::MaybeUninit::new(0xFFu8));
+						sparse_sparse_matmul_numeric(
+							SparseColMatMut::new(sym.rb(), &mut got_repeat),
+							beta,
+							a.rb(),
+							a.rb(),
+							alpha.copy(),
+							&info,
+							par,
+							MemStack::new(&mut buf),
+						);
+					});
+					// Repeatability at the same pinned team width is bitwise exact.
+					assert!(got == got_repeat);
+					// Agreement with `Par::Seq` uses dtype tolerance (`docs/reproducibility.md`).
+					assert!(got.len() == want.len());
+					for (g, w) in got.iter().zip(&want) {
+						let diff = (g - w).abs();
+						let bound = &tol_r * w.abs().fmax(one_r.copy());
+						assert!(diff <= bound);
+					}
+				}
+			}
+		}
+		check::<f32>(1e-5, |re, _| re as f32);
+		check::<f64>(1e-12, |re, _| re);
+		check::<c32>(1e-5, |re, im| c32::new(re as f32, im as f32));
+		check::<c64>(1e-12, c64::new);
 	}
 }

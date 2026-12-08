@@ -40,14 +40,41 @@ pub enum GevdError {
 	/// scales)
 	NoConvergence,
 }
+impl core::fmt::Display for GevdError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence => f.write_str(
+				"generalized eigendecomposition did not converge, or the \
+				 input or a requested eigenvector was not finite",
+			),
+		}
+	}
+}
+impl core::error::Error for GevdError {}
 /// eigendecomposition error
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SelfAdjointGevdError {
-	/// reached max iterations
+	/// the self-adjoint eigendecomposition of the reduced problem did not
+	/// converge; non-finite input may be reported this way, but is not
+	/// guaranteed to be detected
 	NoConvergence,
 	/// B matrix not positive definite
 	NonPositiveDefinite,
 }
+impl core::fmt::Display for SelfAdjointGevdError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence => f.write_str(
+				"self-adjoint generalized eigendecomposition did not converge",
+			),
+			Self::NonPositiveDefinite => f.write_str(
+				"self-adjoint generalized eigendecomposition: B is not \
+				 positive definite",
+			),
+		}
+	}
+}
+impl core::error::Error for SelfAdjointGevdError {}
 /// generalized schur decomposition parameters
 #[derive(Clone, Copy, Debug)]
 pub struct GeneralizedSchurParams {
@@ -257,7 +284,7 @@ fn compute_gevd_generic<T: ComplexField>(
 		par: Par,
 		params: GeneralizedSchurParams,
 		stack: &mut MemStack,
-	),
+	) -> bool,
 	qz_to_gevd: fn(
 		A: MatRef<'_, T>,
 		B: MatRef<'_, T>,
@@ -441,7 +468,9 @@ fn compute_gevd_generic<T: ComplexField>(
 		stack,
 		params.hessenberg,
 	);
-	hessenberg_to_qz(
+	// `false`: the QZ iteration gave up and left `alpha = beta = 0` pairs
+	// (tensor4all/colmat-rs#352); report it rather than return `Ok`
+	let converged = hessenberg_to_qz(
 		A.rb_mut(),
 		B.rb_mut(),
 		u_left.rb_mut(),
@@ -458,6 +487,9 @@ fn compute_gevd_generic<T: ComplexField>(
 		params.schur,
 		stack,
 	);
+	if !converged {
+		return Err(GevdError::NoConvergence);
+	}
 	// undo the prescaling of `A` and `B` on `alpha` and `beta`. the pair of an
 	// eigenvalue is `(alpha 2^ea, beta 2^eb)`, `2^ea` and `2^eb` being `A`'s and
 	// `B`'s inverse factors, and any common power of two `2^d` times it is the
@@ -665,7 +697,7 @@ fn shifted_2x2_scale<T: RealField>(bnorm: T, pivot_min: T) -> T {
 // `Div` squares the denominator, which underflows to zero for `|c + i d|`
 // below about `sqrt(min_positive)` and overflows above `sqrt(max_positive)`, so
 // a finite quotient came out as `0/0 = NaN` or `inf` (tensor4all/faer#370).
-fn ladiv<T: RealField>(a: &T, b: &T, c: &T, d: &T) -> (T, T) {
+pub(crate) fn ladiv<T: RealField>(a: &T, b: &T, c: &T, d: &T) -> (T, T) {
 	fn ladiv2<T: RealField>(a: &T, b: &T, c: &T, d: &T, r: &T, t: &T) -> T {
 		if *r != zero() {
 			let br = b * r;
@@ -1899,7 +1931,31 @@ pub fn gevd_real<T: RealField>(
 		par,
 		stack,
 		params.config,
-		qz_real::hessenberg_to_qz,
+		|A: MatMut<'_, T>,
+		 B: MatMut<'_, T>,
+		 Q: Option<MatMut<'_, T>>,
+		 Z: Option<MatMut<'_, T>>,
+		 alphar: ColMut<'_, T>,
+		 alphai: ColMut<'_, T>,
+		 beta: ColMut<'_, T>,
+		 eigenvectors: ComputeEigenvectors,
+		 par: Par,
+		 params: GeneralizedSchurParams,
+		 stack: &mut MemStack| {
+			qz_real::hessenberg_to_qz_converged(
+				A,
+				B,
+				Q,
+				Z,
+				alphar,
+				alphai,
+				beta,
+				eigenvectors,
+				par,
+				params,
+				stack,
+			)
+		},
 		qz_to_gevd_real,
 	)
 }
@@ -1966,7 +2022,7 @@ pub fn gevd_cplx<T: ComplexField>(
 		 par: Par,
 		 params: GeneralizedSchurParams,
 		 stack: &mut MemStack| {
-			qz_cplx::hessenberg_to_qz(
+			qz_cplx::hessenberg_to_qz_converged(
 				A,
 				B,
 				Q,

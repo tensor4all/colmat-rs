@@ -27,6 +27,16 @@ pub enum BalanceError {
 	/// NaN or infinity in the input; the matrix is unchanged.
 	NonFiniteInput,
 }
+impl core::fmt::Display for BalanceError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NonFiniteInput => {
+				f.write_str("balancing input contains NaN or infinity")
+			},
+		}
+	}
+}
+impl core::error::Error for BalanceError {}
 
 /// Which parts of the balancing to run, like the `job` argument of LAPACK's `xGEBAL`.
 ///

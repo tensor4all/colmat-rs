@@ -62,3 +62,33 @@ fn adjacent_call(
 ) -> isize {
 	schur::real_schur::schur_swap_checked(t, q, start, n1, n2, true)
 }
+#[allow(clippy::too_many_arguments)] // LAPACK argument list, kept flat
+fn trsyl_kernel(
+	op_a: SylvesterOp,
+	op_b: SylvesterOp,
+	sign: SylvesterSign,
+	a: MatRef<'_, Scalar>,
+	b: MatRef<'_, Scalar>,
+	c: MatMut<'_, Scalar>,
+	par: Par,
+	stack: &mut MemStack,
+	p: Spec<TrsylParams, Scalar>,
+) -> TrsylReport<Real> {
+	sylvester_from_schur_real(op_a, op_b, sign, a, b, c, par, stack, p)
+}
+/// full DLASY2: `(scale, xnorm, perturbed)`
+#[allow(clippy::too_many_arguments)] // LAPACK argument list, kept flat
+fn lasy2_adapter(
+	ltranl: bool,
+	ltranr: bool,
+	sign: SylvesterSign,
+	n1: usize,
+	n2: usize,
+	tl: MatRef<'_, Scalar>,
+	tr: MatRef<'_, Scalar>,
+	b: MatRef<'_, Scalar>,
+	x: MatMut<'_, Scalar>,
+) -> (Real, Real, bool) {
+	let r = sylvester::lasy2::lasy2(ltranl, ltranr, sign, n1, n2, tl, tr, b, x);
+	(r.scale, r.xnorm, r.perturbed)
+}

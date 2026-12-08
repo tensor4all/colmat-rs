@@ -103,6 +103,101 @@ fn parallel_regions_allocate_nothing() {
 	use colmat::linalg::lu::full_pivoting::factor as flu;
 	for width in [4usize, 8, 70] {
 		colmat::team::with_team(width, |mut par: Par<'_>| {
+			if width == 4 {
+				use colmat::linalg::lu::banded;
+				let (n, nrhs) = (100, 8);
+				let original =
+					Mat::from_fn(
+						4,
+						n,
+						|i, _| if i == 2 { 4.0f64 } else { 1.0 },
+					);
+				let mut band = original.clone();
+				let mut pivots = vec![0; n];
+				let b = sample(n, nrhs, 351);
+				let mut rhs = b.clone();
+				let mut factor_mem =
+					MemBuffer::new(banded::lu_in_place_scratch());
+				let mut solve_mem =
+					MemBuffer::new(banded::solve_in_place_scratch());
+				let (allocations, parallel) = counted(|| {
+					band.copy_from(&original);
+					rhs.copy_from(&b);
+					let lu = banded::lu_in_place(
+						band.as_mut(),
+						1,
+						1,
+						&mut pivots,
+						par.reborrow(),
+						MemStack::new(&mut factor_mem),
+					)
+					.unwrap();
+					lu.solve_in_place(
+						rhs.as_mut(),
+						par.reborrow(),
+						MemStack::new(&mut solve_mem),
+					);
+				});
+				assert_eq!(allocations, 0, "banded LU or solve allocated");
+				assert!(
+					parallel > 0,
+					"banded solve did not dispatch to the held team"
+				);
+
+				use colmat::linalg::lu::tridiagonal;
+				let (mut lower, mut diagonal, mut upper) =
+					(vec![0.0; n - 1], vec![0.0; n], vec![0.0; n - 1]);
+				let mut scratch = MemBuffer::new(
+					tridiagonal::solve_in_place_scratch::<f64>(n, nrhs),
+				);
+				let (allocations, parallel) = counted(|| {
+					lower.fill(2.0);
+					diagonal.fill(0.0);
+					upper.fill(1.0);
+					rhs.copy_from(&b);
+					tridiagonal::solve_in_place(
+						&mut lower,
+						&mut diagonal,
+						&mut upper,
+						rhs.as_mut(),
+						par.reborrow(),
+						MemStack::new(&mut scratch),
+					)
+					.unwrap();
+				});
+				assert_eq!(allocations, 0, "tridiagonal solve allocated");
+				assert!(
+					parallel > 0,
+					"tridiagonal solve did not dispatch to the held team"
+				);
+
+				use colmat::linalg::cholesky::banded as banded_llt;
+				let original = Mat::from_fn(3, n, |i, _| if i == 0 { 6.0 } else { 1.0 });
+				let mut band = original.clone();
+				let mut factor_mem = MemBuffer::new(banded_llt::cholesky_in_place_scratch());
+				let mut solve_mem = MemBuffer::new(banded_llt::solve_in_place_scratch());
+				let (allocations, parallel) = counted(|| {
+					band.copy_from(&original);
+					rhs.copy_from(&b);
+					let llt = banded_llt::cholesky_in_place(
+						band.as_mut(),
+						2,
+						par.reborrow(),
+						MemStack::new(&mut factor_mem),
+					)
+					.unwrap();
+					llt.solve_in_place(
+						rhs.as_mut(),
+						par.reborrow(),
+						MemStack::new(&mut solve_mem),
+					);
+				});
+				assert_eq!(allocations, 0, "banded Cholesky or solve allocated");
+				assert!(
+					parallel > 0,
+					"banded Cholesky solve did not dispatch to the held team"
+				);
+			}
 			// Identity-seeded thin Q on a held team: output and scratch are reused.
 			if width <= 8 {
 				use colmat::linalg::qr::no_pivoting::{factor, unitary};
@@ -495,6 +590,161 @@ fn parallel_regions_allocate_nothing() {
 					}
 					assert_eq!(allocs, 0, "matmul {m}x{n}x{k}, width {width}");
 				}
+			}
+
+			// #43: sparse x sparse numeric product allocates nothing on a held team and
+			// sizes the allocating wrapper's workspace to the dispatched width (`m x 1` below
+			// the parallel floor, not `m x width`).
+			{
+				use colmat::sparse::linalg::matmul::{
+					sparse_sparse_matmul, sparse_sparse_matmul_numeric,
+					sparse_sparse_matmul_numeric_scratch,
+					sparse_sparse_matmul_symbolic,
+				};
+				use colmat::sparse::{SparseColMat, SparseColMatMut, Triplet};
+				let n = 3000usize;
+				let triplets: Vec<_> = (0..n)
+					.flat_map(|j| {
+						(0..4).map(move |t| {
+							let i = (j * 7 + t * 131) % n;
+							Triplet::new(i, j, ((i + 2 * j) as f64).sin())
+						})
+					})
+					.collect();
+				let a = SparseColMat::<usize, f64>::try_new_from_triplets(
+					n, n, &triplets,
+				)
+				.unwrap();
+				let (sym, info) =
+					sparse_sparse_matmul_symbolic(a.symbolic(), a.symbolic())
+						.unwrap();
+				let mut vals = vec![0.0f64; sym.row_idx().len()];
+				let mut mem = MemBuffer::new(
+					sparse_sparse_matmul_numeric_scratch::<usize, f64>(
+						sym.as_ref(),
+						par.shape(),
+					),
+				);
+				let (allocs, parallel) = counted(|| {
+					sparse_sparse_matmul_numeric(
+						SparseColMatMut::new(sym.as_ref(), &mut vals),
+						colmat::Accum::Replace,
+						a.as_ref(),
+						a.as_ref(),
+						1.0,
+						&info,
+						par.reborrow(),
+						MemStack::new(&mut mem),
+					);
+				});
+				assert!(
+					parallel > 0,
+					"sparse_sparse_matmul_numeric, width {width}: no parallel region"
+				);
+				assert_eq!(
+					allocs, 0,
+					"sparse_sparse_matmul_numeric, width {width}"
+				);
+
+				// Small product on a wide team (`m = 100_000`): the allocating wrapper must
+				// request an `m x 1` workspace (`~800 KiB`), not `m x width` (`~3.2-56 MiB`).
+				let m_big = 100_000usize;
+				let a_small = SparseColMat::<usize, f64>::try_new_from_triplets(
+					m_big,
+					2,
+					&[Triplet::new(0, 0, 1.0), Triplet::new(m_big - 1, 1, 2.0)],
+				)
+				.unwrap();
+				let b_small = SparseColMat::<usize, f64>::try_new_from_triplets(
+					2,
+					2,
+					&[Triplet::new(0, 0, 3.0), Triplet::new(1, 1, 4.0)],
+				)
+				.unwrap();
+				let (_, largest, parallel) = counted_bytes(|| {
+					let _ = sparse_sparse_matmul(
+						a_small.as_ref(),
+						b_small.as_ref(),
+						1.0,
+						par.reborrow(),
+					)
+					.unwrap();
+				});
+				assert_eq!(
+					parallel, 0,
+					"tiny sparse_sparse_matmul dispatched in parallel at width {width}"
+				);
+				assert!(
+					largest < 2 * m_big * core::mem::size_of::<f64>(),
+					"tiny sparse_sparse_matmul at width {width} allocated {largest} bytes (expected ~1 column of {m_big} f64)"
+				);
+			}
+
+			// Lower-triangular product cut into equal-area column ranges: allocation-free across
+			// architectures (x86 kernel path for native dtypes on x86_64, generic flat split
+			// elsewhere and for `fx128` on every target).
+			{
+				use colmat::linalg::matmul::triangular::{
+					BlockStructure, matmul as tri_matmul,
+				};
+				let (n, k) = (257usize, 128usize);
+				let a = sample(n, k, 34);
+				let b = sample(k, n, 35);
+				let mut c = sample(n, n, 36);
+				for block in [
+					BlockStructure::TriangularLower,
+					BlockStructure::StrictTriangularLower,
+				] {
+					let (allocs, _, parallel, st) = counted_stats(|| {
+						tri_matmul(
+							c.as_mut(),
+							block,
+							colmat::Accum::Add,
+							a.as_ref(),
+							BlockStructure::Rectangular,
+							b.as_ref(),
+							BlockStructure::Rectangular,
+							-1.0,
+							par.reborrow(),
+						);
+					});
+					assert!(
+						parallel > 0 && st.gemm_lower_by_area > 0,
+						"tri_matmul {block:?}, width {width}: did not dispatch lower_by_area: {st:?}"
+					);
+					assert_eq!(
+						allocs, 0,
+						"tri_matmul {block:?}, width {width}"
+					);
+				}
+				let (fn_, fk) = (192usize, 64usize);
+				let fa = Mat::<colmat::fx128>::from_fn(fn_, fk, |i, j| {
+					colmat::fx128::from_f64(a[(i, j)])
+				});
+				let fb = Mat::<colmat::fx128>::from_fn(fk, fn_, |i, j| {
+					colmat::fx128::from_f64(b[(i, j)])
+				});
+				let mut fc = Mat::<colmat::fx128>::from_fn(fn_, fn_, |i, j| {
+					colmat::fx128::from_f64(c[(i, j)])
+				});
+				let (allocs, _, parallel, st) = counted_stats(|| {
+					tri_matmul(
+						fc.as_mut(),
+						BlockStructure::TriangularLower,
+						colmat::Accum::Add,
+						fa.as_ref(),
+						BlockStructure::Rectangular,
+						fb.as_ref(),
+						BlockStructure::Rectangular,
+						colmat::fx128::from_f64(-1.0),
+						par.reborrow(),
+					);
+				});
+				assert!(
+					parallel > 0 && st.gemm_lower_by_area > 0,
+					"tri_matmul fx128, width {width}: did not dispatch lower_by_area: {st:?}"
+				);
+				assert_eq!(allocs, 0, "tri_matmul fx128, width {width}");
 			}
 
 			// `join_sized`, the LU swap stage's split, with closures that capture

@@ -60,10 +60,25 @@ pub enum LltError {
 impl core::fmt::Display for LltError {
 	#[inline]
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-		core::fmt::Debug::fmt(self, f)
+		match self {
+			Self::Numeric(e) => {
+				write!(f, "sparse LLT factorization failed numerically: {e}")
+			},
+			Self::Generic(e) => {
+				write!(f, "sparse LLT factorization failed: {e}")
+			},
+		}
 	}
 }
-impl core::error::Error for LltError {}
+impl core::error::Error for LltError {
+	#[inline]
+	fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+		match self {
+			Self::Numeric(e) => Some(e),
+			Self::Generic(e) => Some(e),
+		}
+	}
+}
 impl From<linalg::cholesky::llt::factor::LltError> for LltError {
 	fn from(value: linalg::cholesky::llt::factor::LltError) -> Self {
 		Self::Numeric(value)
@@ -89,10 +104,34 @@ pub enum LuError {
 impl core::fmt::Display for LuError {
 	#[inline]
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-		core::fmt::Debug::fmt(self, f)
+		match self {
+			Self::SymbolicSingular { index } => write!(
+				f,
+				"sparse LU symbolic factorization is rank deficient: no pivot \
+				 at index {index}"
+			),
+			Self::NumericSingular { index } => write!(
+				f,
+				"sparse LU numeric factorization has a zero pivot at index \
+				 {index}"
+			),
+			Self::Generic(e) => {
+				write!(f, "sparse LU factorization failed: {e}")
+			},
+		}
 	}
 }
-impl core::error::Error for LuError {}
+impl core::error::Error for LuError {
+	#[inline]
+	fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+		match self {
+			Self::SymbolicSingular { .. } | Self::NumericSingular { .. } => {
+				None
+			},
+			Self::Generic(e) => Some(e),
+		}
+	}
+}
 impl<T: Into<FaerError>> From<T> for LltError {
 	fn from(value: T) -> Self {
 		Self::Generic(value.into())

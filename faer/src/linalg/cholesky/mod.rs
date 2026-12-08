@@ -1,4 +1,5 @@
 //! low level implementation of the various cholesky-like decompositions
+pub mod banded;
 #[path = "./bunch_kaufman/mod.rs"]
 pub mod lblt;
 pub mod ldlt;

@@ -1,11 +1,25 @@
 //! low level implementation of the various $LU$ decompositions
 use crate::internal_prelude::*;
+pub mod banded;
 pub mod full_pivoting;
 pub mod partial_pivoting;
+pub mod tridiagonal;
 
 #[cfg(test)]
 #[path = "tests/mod.rs"]
 mod lapack;
+
+#[inline]
+fn divide_pivot<T: ComplexField>(lhs: &T, rhs: &T) -> T {
+	if T::IS_REAL {
+		return lhs / rhs;
+	}
+	// The scalar complex `Div` squares the denominator. The shared scaled
+	// division also handles representable quotients at the IEEE range limits.
+	let (re, im) =
+		linalg::gevd::ladiv(&lhs.real(), &lhs.imag(), &rhs.real(), &rhs.imag());
+	from_real::<T>(&re) + from_real::<T>(&im) * from_f64::<T>(-1.0).sqrt()
+}
 
 /// The rank-truncation threshold `max(abs_tol, rel_tol * first_pivot)` shared by both $LU$s, or
 /// `None` when no tolerance is set or the threshold is not finite (a non-finite threshold would

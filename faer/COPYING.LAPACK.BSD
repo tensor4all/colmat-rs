@@ -1,4 +1,7 @@
 ported algorithms:
+- general banded LU and solves (src/linalg/lu/banded; LAPACK ?GBTF2, ?GBTRS and GBT01/02)
+- tridiagonal solves (src/linalg/lu/tridiagonal; LAPACK ?GTTRF, ?GTTS2 and GTT01/02)
+- lower-band Cholesky and solves (src/linalg/cholesky/banded; LAPACK ?PBTF2, ?PBTRS and PBT01/02)
 - jacobi/givens rotations
 - llt with full pivoting
 - column pivoting qr (partial)

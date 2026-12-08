@@ -17,6 +17,7 @@ mod balance;
 pub mod hessenberg;
 #[doc(hidden)]
 pub mod schur;
+mod sylvester;
 /// self-adjoint tridiagonalization
 pub mod tridiag;
 pub(crate) mod tridiag_evd;
@@ -30,13 +31,32 @@ pub use balance::{
 use hessenberg::HessenbergParams;
 use linalg::matmul::triangular::BlockStructure;
 pub use schur::SchurParams;
+pub use sylvester::{
+	SylvesterError, SylvesterOp, SylvesterParams, SylvesterSign, TrsylMethod,
+	TrsylParams, TrsylReport, continuous_lyapunov, continuous_lyapunov_scratch,
+	sylvester, sylvester_from_schur_cplx, sylvester_from_schur_real,
+	sylvester_from_schur_scratch, sylvester_scratch,
+};
 use tridiag::TridiagParams;
 /// eigendecomposition error
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EvdError {
-	/// reached max iterations
+	/// the iteration did not converge, or the input or result was nonfinite;
+	/// an entry point may also return it for an input condition listed in its
+	/// `# Errors` section
 	NoConvergence,
 }
+impl core::fmt::Display for EvdError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence => f.write_str(
+				"eigendecomposition did not converge, or the input or result \
+				 was not finite",
+			),
+		}
+	}
+}
+impl core::error::Error for EvdError {}
 /// schur to eigendecomposition conversion parameters
 #[derive(Clone, Copy, Debug)]
 pub struct EvdFromSchurParams {
@@ -283,12 +303,7 @@ pub fn tridiagonal_self_adjoint_evd<T: ComplexField>(
 	let mut u = match u {
 		Some(u) => u,
 		None => {
-			tridiag_evd::qr_algorithm(
-				real_diag.rb_mut(),
-				real_offdiag.rb_mut(),
-				None,
-				None,
-			)?;
+			tridiag_evd::sterf(real_diag.rb_mut(), real_offdiag.rb_mut())?;
 			for i in 0..n {
 				s[i] = real_diag[i].to_cplx();
 			}
@@ -502,12 +517,7 @@ pub fn self_adjoint_evd<T: ComplexField>(
 	let mut caller_u = match u {
 		Some(u) => u,
 		None => {
-			tridiag_evd::qr_algorithm(
-				diag.rb_mut(),
-				offdiag.rb_mut(),
-				None,
-				None,
-			)?;
+			tridiag_evd::sterf(diag.rb_mut(), offdiag.rb_mut())?;
 			for i in 0..n {
 				s[i] = (&diag[i] * unscale).to_cplx();
 			}
@@ -621,6 +631,126 @@ pub fn self_adjoint_evd<T: ComplexField>(
 	for i in 0..n {
 		s[i] = (&diag[i] * unscale).to_cplx();
 	}
+	Ok(())
+}
+/// computes the workspace required by [`self_adjoint_evd_in_place`].
+pub fn self_adjoint_evd_in_place_scratch<T: ComplexField>(
+	dim: usize,
+	side: Side,
+	par: ParShape,
+	params: Spec<SelfAdjointEvdParams, T>,
+) -> StackReq {
+	let mut req = self_adjoint_evd_scratch::<T>(
+		dim,
+		ComputeEigenvectors::Yes,
+		par,
+		params,
+	)
+	.and(temp_mat_scratch::<T>(dim, dim));
+	if matches!(side, Side::Upper) {
+		req = req.and(temp_mat_scratch::<T>(dim, dim));
+	}
+	req
+}
+/// computes a self-adjoint matrix's eigendecomposition and writes the
+/// eigenvectors back into the input matrix.
+///
+/// Only the triangle selected by `side` is read.  On success `a` is overwritten
+/// with the full eigenvector matrix (the other triangle is overwritten as well),
+/// and `s` contains the eigenvalues.  The eigenvectors have the same ordering
+/// and normalization as [`self_adjoint_evd`].
+///
+/// # Errors
+///
+/// Returns [`EvdError::NoConvergence`] if the iteration does not converge or if
+/// the selected triangle contains a non-finite value.  In that case `a` is left
+/// unchanged.
+///
+/// # Panics
+///
+/// Panics if `a` is not square, if `s` does not have length `a.nrows()`, or if
+/// the workspace is smaller than [`self_adjoint_evd_in_place_scratch`].
+#[track_caller]
+pub fn self_adjoint_evd_in_place<T: ComplexField>(
+	mut a: MatMut<'_, T>,
+	side: Side,
+	s: DiagMut<'_, T>,
+	par: Par,
+	stack: &mut MemStack,
+	params: Spec<SelfAdjointEvdParams, T>,
+) -> Result<(), EvdError> {
+	let n = a.nrows();
+	assert!(all(a.nrows() == a.ncols(), s.dim() == n));
+	if n == 0 {
+		return Ok(());
+	}
+	// The failure contract is "a is unchanged".  Check the selected triangle
+	// before any work so a non-finite input cannot leak into a.
+	match side {
+		Side::Lower => {
+			for j in 0..n {
+				for i in j..n {
+					if !a[(i, j)].is_finite() {
+						return Err(EvdError::NoConvergence);
+					}
+				}
+			}
+		},
+		Side::Upper => {
+			for j in 0..n {
+				for i in 0..=j {
+					if !a[(i, j)].is_finite() {
+						return Err(EvdError::NoConvergence);
+					}
+				}
+			}
+		},
+	}
+	// `self_adjoint_evd` starts the vector solver with `u.fill(zero())`, which
+	// forms references to the elements.  Initialize the output scratch before
+	// handing it to the solver; the O(n^2) zeroing is against an O(n^3) solve.
+	let (mut u, stack) = temp_mat_zeroed::<T, _, _>(n, n, stack);
+	let mut u = u.as_mat_mut();
+	match side {
+		Side::Lower => {
+			self_adjoint_evd(a.rb(), s, Some(u.rb_mut()), par, stack, params)?;
+		},
+		Side::Upper => {
+			if core::mem::needs_drop::<T>() {
+				// `temp_mat_uninit` initializes a drop-owning scalar with NaNs
+				// and returns a drop-aware owner, so indexing is safe here and
+				// every element is dropped at the end of the branch.
+				let (mut h_owner, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
+				let mut h = h_owner.as_mat_mut();
+				for j in 0..n {
+					for i in j..n {
+						h[(i, j)] = a[(j, i)].conj();
+					}
+				}
+				self_adjoint_evd(h.rb(), s, Some(u.rb_mut()), par, stack, params)?;
+			} else {
+				// A scalar without drop glue can use the raw write-only view;
+				// indexing one would form a `&mut T` before initialization.
+				let (h_slice, stack) = stack.make_uninit::<T>(n * n);
+				let h_ptr = h_slice.as_mut_ptr() as *mut T;
+				for j in 0..n {
+					for i in j..n {
+						// SAFETY: every written slot is in the n x n stack slice.
+						unsafe {
+							h_ptr.add(i + j * n).write(a[(j, i)].conj());
+						}
+					}
+				}
+				// SAFETY: the lower triangle was initialized above; the upper
+				// triangle is never read by `self_adjoint_evd`.
+				let h = unsafe {
+					MatRef::from_raw_parts(h_ptr as *const T, n, n, 1, n as isize)
+				};
+				self_adjoint_evd(h, s, Some(u.rb_mut()), par, stack, params)?;
+			}
+		},
+	}
+	a.copy_from(u.rb());
 	Ok(())
 }
 /// computes the layout of the workspace required to compute a self-adjoint
@@ -1768,6 +1898,17 @@ pub struct SchurReorderError {
 	/// Current first row of the moving block, after the last successful swap.
 	pub position: usize,
 }
+impl core::fmt::Display for SchurReorderError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		let Self { position } = self;
+		write!(
+			f,
+			"Schur block swap rejected as ill-conditioned; moving block \
+			 starts at row {position}"
+		)
+	}
+}
+impl core::error::Error for SchurReorderError {}
 /// Workspace for [`reorder_schur_real`] and [`reorder_schur_cplx`]: a copy of
 /// the rows and columns of `t` and the columns of `q` that one adjacent swap
 /// updates, so that a rejected swap can be undone.

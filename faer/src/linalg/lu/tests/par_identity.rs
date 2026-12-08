@@ -1,7 +1,9 @@
-// Bit identity of the parallel partial-pivoting LU recursion against its sequential path
-// (tensor4all/faer#123). The residual family in `lapack_lu.rs` measures against the
-// factorization's own permutation, so it cannot see a changed pivot sequence or a column range
-// updated twice; this compares the permutation and every factor bit.
+// The parallel partial-pivoting LU recursion against its sequential path (tensor4all/faer#123),
+// under the reproducibility contract of tensor4all/colmat-rs#150: bitwise identical results at a
+// fixed thread count, not across thread counts. The residual family in `lapack_lu.rs` measures
+// against the factorization's own permutation, so it cannot see a changed pivot sequence or a column
+// range updated twice; this compares the permutation with `Par::Seq`, every factor bit with a repeat
+// at the same team width, and the factor with `Par::Seq` within [`SEQ_RATIO_BOUND`].
 
 /// Exact bits of one entry, real or complex, as `(re, im)`.
 trait LookaheadBits {
@@ -40,30 +42,13 @@ fn lookahead_fixture(n: usize) -> Mat<Scalar> {
 	})
 }
 
-/// Factors `a` in place and returns the factor's entry bits and the permutation.
-fn lookahead_factor(
-	a: Mat<Scalar>,
-	par: Par,
-	never: bool,
-) -> (alloc::vec::Vec<(u64, u64)>, alloc::vec::Vec<usize>) {
-	use crate::utils::cost::ParThreshold;
-	lookahead_factor_with(
-		a,
-		par,
-		if never {
-			ParThreshold::Never
-		} else {
-			ParThreshold::Derived
-		},
-	)
-}
-
-/// [`lookahead_factor`] with an explicit floor for the parallel regions.
+/// Factors `a` in place with `par_threshold` as the floor of the parallel regions and returns the
+/// packed `L \ U` factor and the permutation.
 fn lookahead_factor_with(
 	a: Mat<Scalar>,
 	par: Par,
 	par_threshold: crate::utils::cost::ParThreshold,
-) -> (alloc::vec::Vec<(u64, u64)>, alloc::vec::Vec<usize>) {
+) -> (Mat<Scalar>, alloc::vec::Vec<usize>) {
 	let (m, n) = a.shape();
 	let params = Spec::new(pp::factor::PartialPivLuParams {
 		par_threshold,
@@ -87,68 +72,117 @@ fn lookahead_factor_with(
 		MemStack::new(&mut mem),
 		params,
 	);
-	let bits = (0..m)
-		.flat_map(|i| (0..n).map(move |j| (i, j)))
+	(a, p)
+}
+
+/// Exact bits of every entry of `a`, row by row.
+fn factor_bits(a: MatRef<'_, Scalar>) -> alloc::vec::Vec<(u64, u64)> {
+	(0..a.nrows())
+		.flat_map(|i| (0..a.ncols()).map(move |j| (i, j)))
 		.map(|(i, j)| a[(i, j)].lookahead_bits())
+		.collect()
+}
+
+/// Bound on how far a team factor may be from the `Par::Seq` one: the LAPACK test ratio of this
+/// suite, `difference_ratio(team, seq, eps) = ||team - seq||_1 / (||seq||_1 * max(m, n) * eps)` on
+/// the packed `L \ U` factor, below LAPACK's usual threshold of 30 (as [`LOOKAHEAD_RATIO_BOUND`]).
+/// Measured on aarch64 (Apple M3, tensor4all/colmat-rs#326): at most 0.2 over every cell below.
+const SEQ_RATIO_BOUND: f64 = 30.0;
+
+/// The team path at each width in `widths` against `Par::Seq` at each shape in `shapes`, with
+/// `par_threshold` as the floor of the parallel regions:
+///
+/// - the permutation equals the sequential one;
+/// - a second call on the same team, at the same width, returns the same permutation and the same
+///   factor bit for bit (the fixed-thread-count promise of tensor4all/colmat-rs#150);
+/// - the factor is within [`SEQ_RATIO_BOUND`] of the sequential one.
+///
+/// Bit identity with `Par::Seq` is **not** asserted: #150 withdrew identity across thread counts,
+/// and the team path splits a level's swap and solve into column chunks, whose products can take a
+/// different kernel from the whole (below `NANO_GEMM_THRESHOLD` in `linalg::matmul`). On aarch64
+/// that rounds differently in `f32`/`f64` (#326); on x86_64 the bits happened to agree.
+fn assert_team_path_contract(
+	shapes: &[usize],
+	widths: &[usize],
+	par_threshold: crate::utils::cost::ParThreshold,
+) {
+	use crate::utils::cost::ParThreshold;
+	// The sequential references are computed once; the team of each width is built once and reused
+	// for every shape (#313: constructing one per (shape, width) pair was ~104 team spawns).
+	let refs: alloc::vec::Vec<_> = shapes
+		.iter()
+		.map(|&n| {
+			lookahead_factor_with(
+				lookahead_fixture(n),
+				Par::Seq,
+				ParThreshold::Never,
+			)
+		})
 		.collect();
-	(bits, p)
+	for &width in widths {
+		crate::team::with_team(width, |mut par| {
+			for (&n, (seq, p_seq)) in shapes.iter().zip(&refs) {
+				let (first, p) = lookahead_factor_with(
+					lookahead_fixture(n),
+					par.reborrow(),
+					par_threshold,
+				);
+				core::assert_eq!(&p, p_seq, "n={n} width={width}: permutation");
+				let (again, p_again) = lookahead_factor_with(
+					lookahead_fixture(n),
+					par.reborrow(),
+					par_threshold,
+				);
+				core::assert_eq!(
+					p_again, p,
+					"n={n} width={width}: permutation on a repeat"
+				);
+				core::assert_eq!(
+					factor_bits(again.as_ref()),
+					factor_bits(first.as_ref()),
+					"n={n} width={width}: L/U bits on a repeat at the same width"
+				);
+				let ratio =
+					difference_ratio(first.as_ref(), seq.as_ref(), Real::EPSILON);
+				core::assert!(
+					(ratio as f64) < SEQ_RATIO_BOUND,
+					"n={n} width={width}: L/U differ from Par::Seq by ratio {ratio} >= {SEQ_RATIO_BOUND}"
+				);
+			}
+		});
+	}
 }
 
 /// The parallel paths of the recursion -- the per-chunk swap and solve, the trailing product and
-/// the swap stage -- must not change a single bit of the factorization: partial-pivoting LU is
-/// unique for its permutation, so any difference is a different computation, not a different
-/// rounding. This is what the residual family above cannot check (its reference is built from the
-/// factorization's own permutation).
+/// the swap stage -- must not change the pivot sequence, must reproduce their own bits at a fixed
+/// width, and may differ from `Par::Seq` only by rounding ([`assert_team_path_contract`]).
 #[test]
 fn parallel_path_is_bit_identical_to_sequential() {
 	let shapes = [
 		9usize, 10, 11, 12, 13, 15, 16, 17, 23, 24, 25, 31, 32, 33, 35, 40, 41,
 		47, 48, 49, 64, 72, 100, 129, 256, 1024,
 	];
-	for &n in &shapes {
-		let a = lookahead_fixture(n);
-		let (bits_ref, p_ref) = lookahead_factor(a.clone(), Par::Seq, true);
-		for width in [1usize, 2, 4, 8] {
-			crate::team::with_team(width, |par| {
-				let (bits, p) = lookahead_factor(a.clone(), par, false);
-				core::assert_eq!(p, p_ref, "n={n} width={width}: permutation");
-				core::assert_eq!(
-					bits,
-					bits_ref,
-					"n={n} width={width}: L/U bits"
-				);
-			});
-		}
-	}
+	assert_team_path_contract(
+		&shapes,
+		&[1, 2, 4, 8],
+		crate::utils::cost::ParThreshold::Derived,
+	);
 }
 
 /// Every region on the whole team (`ParThreshold::Fixed(0)`), at widths whose column chunks would
-/// be a single column (tensor4all/colmat-rs#191): the complex products round a one-column product
-/// differently from the same column inside a wider one, so a region split into one-column chunks
-/// changed bits at 8 participants with an 8-wide `c64` leaf, and at 16 with the 16-wide `f32`/`c32`
-/// leaf. The shapes keep the test small; the floor makes their narrow levels split anyway.
+/// be a single column (tensor4all/colmat-rs#191): a one-column solve and product take the
+/// matrix-vector route, so a region split into one-column chunks changed the factor at 8
+/// participants with an 8-wide `c64` leaf, and at 16 with the 16-wide `f32`/`c32` leaf. The shapes
+/// keep the test small; the floor makes their narrow levels split anyway. Checked as
+/// [`assert_team_path_contract`]: under tensor4all/colmat-rs#150 the chunking is no longer held to
+/// the bits of `Par::Seq`, only to the permutation, its own bits at a fixed width and the ratio.
 #[test]
 fn parallel_path_is_bit_identical_with_one_column_per_member() {
-	use crate::utils::cost::ParThreshold;
-	for &n in &[17usize, 33, 64, 100] {
-		let a = lookahead_fixture(n);
-		let (bits_ref, p_ref) = lookahead_factor(a.clone(), Par::Seq, true);
-		for width in [3usize, 8, 16] {
-			crate::team::with_team(width, |par| {
-				let (bits, p) = lookahead_factor_with(
-					a.clone(),
-					par,
-					ParThreshold::Fixed(0),
-				);
-				core::assert_eq!(p, p_ref, "n={n} width={width}: permutation");
-				core::assert_eq!(
-					bits,
-					bits_ref,
-					"n={n} width={width}: L/U bits"
-				);
-			});
-		}
-	}
+	assert_team_path_contract(
+		&[17, 33, 64, 100],
+		&[3, 8, 16],
+		crate::utils::cost::ParThreshold::Fixed(0),
+	);
 }
 
 /// One factorization with the look-ahead switched on or off ([`pp::factor::LookaheadProbe`]),
@@ -161,7 +195,23 @@ fn lookahead_run(
 	recursion_threshold: Option<usize>,
 	lookahead: bool,
 ) -> (Mat<Scalar>, alloc::vec::Vec<usize>, usize, usize) {
+	let (a, p, t, ran, _) =
+		lookahead_run_group(a, par, recursion_threshold, lookahead, 0);
+	(a, p, t, ran)
+}
+
+/// [`lookahead_run`] with the panel group width of every look-ahead forced to `group` (0: the step
+/// model), and the number of leaves a panel group factored together as a fifth result.
+fn lookahead_run_group(
+	a: MatMut<'_, Scalar>,
+	par: Par,
+	recursion_threshold: Option<usize>,
+	lookahead: bool,
+	group: usize,
+) -> (Mat<Scalar>, alloc::vec::Vec<usize>, usize, usize, usize) {
 	use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+	let leaf: &'static AtomicUsize =
+		alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicUsize::new(0)));
 	let (m, n) = a.shape();
 	// one counter per call; leaked so that the `Copy` params can carry it (a few bytes per call)
 	let ran: &'static AtomicUsize =
@@ -176,6 +226,8 @@ fn lookahead_run(
 	config.lookahead_probe = pp::factor::LookaheadProbe {
 		off: !lookahead,
 		ran: Some(ran),
+		group,
+		leaf: Some(leaf),
 	};
 	let params = Spec::new(config);
 	let req = pp::factor::lu_in_place_scratch::<usize, Scalar>(
@@ -195,7 +247,13 @@ fn lookahead_run(
 		MemStack::new(&mut mem),
 		params,
 	);
-	(a.rb().to_owned(), p, info.transposition_count, ran.load(Relaxed))
+	(
+		a.rb().to_owned(),
+		p,
+		info.transposition_count,
+		ran.load(Relaxed),
+		leaf.load(Relaxed),
+	)
 }
 
 /// Bound on how far the look-ahead-on factor may be from the look-ahead-off one: the LAPACK test
@@ -250,11 +308,13 @@ fn assert_lookahead_agrees(
 ///
 /// This test does not compare against `Par::Seq` either. On aarch64 the `f32`/`f64` 200 x 200
 /// column-major factor at width 3 -- where the look-ahead did not run (per-call count 0) --
-/// differed from the sequential one in some runs and matched it in others: the team product's
-/// summation order there depends on scheduling. That is pre-existing (#239 does not touch that
-/// branch); the narrower team-vs-sequential checks above
-/// ([`parallel_path_is_bit_identical_to_sequential`],
-/// [`parallel_path_is_bit_identical_with_one_column_per_member`]) are main's and unchanged.
+/// differs from the sequential one. An earlier note here said it differed "in some runs" and
+/// blamed scheduling; that did not reproduce (tensor4all/colmat-rs#326: one digest per width over
+/// 40 repeats in each of 4 processes at widths 3, 4 and 8). The difference from `Par::Seq` is the
+/// column-chunked team path, which is not held to the sequential bits (#150); the team-vs-sequential
+/// checks above ([`parallel_path_is_bit_identical_to_sequential`],
+/// [`parallel_path_is_bit_identical_with_one_column_per_member`]) assert the permutation, the bits
+/// on a repeat at a fixed width and [`SEQ_RATIO_BOUND`], not bit identity with `Par::Seq`.
 #[test]
 fn lookahead_does_not_change_the_factorization() {
 	for &(m, n) in &[
@@ -343,5 +403,60 @@ fn lookahead_with_raised_threshold_does_not_change_the_factorization() {
 				"{tag}: the look-ahead did not run in this call"
 			);
 		});
+	}
+}
+
+/// The panel group of the look-ahead (tensor4all/colmat-rs#330): the next panel is factored by `a`
+/// members that each own a block of its rows, with the pivot search of a column a max-location
+/// reduction across the group and one barrier per column. The pivot is the first row of the
+/// column's largest modulus whatever the blocks, and the scaling and the rank-one update are the
+/// serial leaf's per-element operations, so this is held to more than the ratio: the permutation
+/// and **every bit of the factor** equal those of the same call with the panel on the leader alone
+/// (`group = 1`), at every width and shape. Real types run the group's leaf (the count must be
+/// positive there); the complex ones take the serial leaf and must still agree.
+#[test]
+fn panel_group_is_bit_identical_to_the_leader_alone() {
+	// tall shapes so that every member owns `TEAM_LEAF_MIN_ROWS` rows of a leaf
+	for &(m, n) in &[(1024usize, 600usize), (700, 700), (2048, 520), (1100, 1100)] {
+		let a = lookahead_fixture(Ord::max(m, n)).get(..m, ..n).to_owned();
+		for width in [8usize, 16] {
+			crate::team::with_team(width, |mut par| {
+				let alone = lookahead_run_group(
+					a.clone().as_mut(),
+					par.reborrow(),
+					None,
+					true,
+					1,
+				);
+				core::assert!(alone.3 > 0, "{m}x{n} w={width}: no look-ahead");
+				core::assert_eq!(alone.4, 0);
+				for group in [2usize, 4, 7] {
+					let g = lookahead_run_group(
+						a.clone().as_mut(),
+						par.reborrow(),
+						None,
+						true,
+						group,
+					);
+					let tag = alloc::format!(
+						"{m}x{n} width={width} group={group}"
+					);
+					core::assert!(g.3 > 0, "{tag}: no look-ahead");
+					if Scalar::IS_REAL {
+						core::assert!(
+							g.4 > 0,
+							"{tag}: the group's leaf did not run"
+						);
+					}
+					core::assert_eq!(g.1, alone.1, "{tag}: permutation");
+					core::assert_eq!(g.2, alone.2, "{tag}: transpositions");
+					core::assert_eq!(
+						factor_bits(g.0.as_ref()),
+						factor_bits(alone.0.as_ref()),
+						"{tag}: factor bits"
+					);
+				}
+			});
+		}
 	}
 }

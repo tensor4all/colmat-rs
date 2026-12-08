@@ -5,13 +5,75 @@ upstream `faer`.
 
 ## Pending EVD experiment
 
+- **EXPERIMENT (draft)**: values-only `self_adjoint_evd` / `tridiagonal_self_adjoint_evd` use a DSTERF-style Pal-Walker-Kahan iteration (`tridiag_evd::sterf`) in place of `qr_algorithm` with no vectors ([#287](https://github.com/tensor4all/colmat-rs/issues/287)). Eigenvalues change in the last bits (bounded by `4 n eps ||T||` in a test); vector paths unchanged apart from the shared `normalize_range` threshold now being DSTERF's `sqrt(SAFMAX)/3` (#312). f64 1T Zen 5: 0.69-0.79 of main, 0.94-1.13 of OpenBLAS `dsyevr('N')`. [Attribution, numbers, decision](docs/worklogs/2026-11-28-sa-evd-values-sterf-287.md).
+
 - **EXPERIMENT**: independent divide-and-conquer EVD weight and eigenvector
   column repairs run on the caller-owned team ([#84](https://github.com/tensor4all/colmat-rs/issues/84)).
   Tridiagonal reduction is unchanged. Local f64 512/8T paired reference scan:
   whole-call ratio 0.7502; host-only estimates, campaign and 64-core validation
   still pending. [Isolation, evidence and limits](docs/worklogs/2026-11-14-eigh-parallel-repair.md).
 
+- **EXPERIMENT**: native `f64`/`f32` tridiagonal divide-and-conquer EVD replaces
+  the scalar bisection/secant secular solver with a SIMD 2-pole rational solver
+  (`tridiag_evd::secular`) and vectorizes `repair::weights` and `repair::vectors`
+  with `pulp::Simd` ([#165](https://github.com/tensor4all/colmat-rs/issues/165)).
+  Non-native `RealField` types keep the scalar paths, bitwise reproducibility
+  across thread counts and zero-allocation team execution are preserved, and
+  `AUTO_RECURSION_THRESHOLD` stays `128` on `1T` pending Zen 5 calibration.
+  Apple M2 `--release` back-to-back scan: Stage 2 2.1x-2.9x faster on `f64`
+  (`n = 64..512`, `1T thr=16` and `4T`), 2.4x-3.2x faster on `f32`, full `eigh`
+  1.20x-1.81x faster. [Design, evidence and limits](docs/worklogs/2026-12-03-eigh-secular-repair-simd-165.md).
+
 ## Pending public API extension
+
+- EXPERIMENT: general banded LU with partial pivoting and reusable solves,
+  `linalg::lu::banded` ([#351](https://github.com/tensor4all/colmat-rs/issues/351), PR 1).
+  LAPACK packed storage for a square band, a typed singular-pivot error, and
+  independent right-hand sides on the caller's team. Covers f32/f64/c32/c64.
+  Evidence is the `banded_lu` LAPACK validation family and public contract
+  tests. [Design and verification](docs/worklogs/2026-12-02-banded-lu-351.md).
+
+- EXPERIMENT: general tridiagonal solves with partial pivoting between adjacent rows,
+  `linalg::lu::tridiagonal` ([#351](https://github.com/tensor4all/colmat-rs/issues/351), PR 2).
+  Uses three diagonals, caller scratch for pivot flags and second-superdiagonal
+  fill, a typed singular-pivot error, and parallel RHS columns. Covers
+  f32/f64/c32/c64. Evidence is the `tridiagonal_solve` LAPACK validation family
+  and public contract tests.
+  [Design and verification](docs/worklogs/2026-12-03-tridiagonal-solve-351.md).
+
+- EXPERIMENT: lower-band Cholesky and reusable solves,
+  `linalg::cholesky::banded` ([#351](https://github.com/tensor4all/colmat-rs/issues/351), PR 3).
+  Uses LAPACK lower-band storage for symmetric and Hermitian positive-definite
+  matrices, typed `LltError`, and parallel RHS columns. Covers f32/f64/c32/c64.
+  Evidence is the `banded_cholesky` LAPACK validation family and public contract
+  tests. [Design and verification](docs/worklogs/2026-12-03-banded-cholesky-351.md).
+
+- EXPERIMENT: `Display` and `core::error::Error` for every public error type that lacked them
+  ([#348](https://github.com/tensor4all/colmat-rs/issues/348)): `linalg::{svd, evd, gevd, polar}`
+  (including `linalg::evd::{SylvesterError, BalanceError}`), `TryReserveError`,
+  `matrix_free::{conjugate_gradient, bicgstab, lsmr}` and `utils::approx`. Unconditional
+  (`core::fmt`, `core::error`), no `source()`, messages taken from the variant docs; the doc of
+  `EvdError::NoConvergence` is corrected to match what the functions return.
+  `linalg::lu::partial_pivoting::factor::LdltError` is left out on maintainer request. Upstream
+  faer at Codeberg `0ecd846` has the same gap; nothing was filed upstream (deferred-feedback
+  rule). Evidence: `faer/tests/error_traits.rs`; no performance claim.
+
+- EXPERIMENT: error-type follow-ups to #348 ([#373](https://github.com/tensor4all/colmat-rs/issues/373),
+  [#374](https://github.com/tensor4all/colmat-rs/issues/374)). `conjugate_gradient` returns
+  `CgError::NonPositiveDefinitePreconditioner` when the Cholesky check of `rᴴ z` fails; the
+  six types that already had `Display`/`Error` print the failure instead of `Debug` and
+  forward `source()` for `CreationError::Generic`, sparse `LltError::{Numeric, Generic}` and
+  `LuError::Generic`. The BiCGSTAB docs no longer promise that restarting from `out` helps.
+  Upstream faer at Codeberg `0ecd846` has the same `Debug`-printing impls, so those hunks are a
+  rebase cost; nothing was filed upstream (deferred-feedback rule).
+  Evidence: `faer/tests/error_traits.rs`, the CG regression test; no performance claim.
+
+- EXPERIMENT: in-place self-adjoint EVD, `self_adjoint_evd_in_place` and
+  `self_adjoint_evd_in_place_scratch` ([#344](https://github.com/tensor4all/colmat-rs/issues/344)).
+  It reads the selected `Side`, computes into an internal workspace, and copies
+  the eigenvectors back only on success; a failure leaves `a` unchanged. The
+  facade use case is LAPACK `?syevd(jobz='V')`, which must overwrite `A`.
+  [Design and verification](docs/worklogs/2026-12-03-in-place-self-adjoint-evd.md).
 
 - EXPERIMENT: packed QL and RQ factorizations, `linalg::ql::no_pivoting` and
   `linalg::rq::no_pivoting` (`_in_place` kernel, the QR/LQ scratch query for the
@@ -39,6 +101,21 @@ upstream `faer`.
   fits ([#233](https://github.com/tensor4all/colmat-rs/issues/233)); the public
   `svd` contract is unchanged.
   [Design and verification scope](docs/worklogs/2026-11-17-polar.md).
+
+- EXPERIMENT: Sylvester and continuous Lyapunov solvers,
+  `linalg::evd::{sylvester, continuous_lyapunov}` (Bartels-Stewart; real input
+  uses the real Schur form; exact `*_scratch`, `Par::Seq`/`Par::Team`, no
+  allocation per call) on the kernels `sylvester_from_schur_{real,cplx}`, ports
+  of LAPACK 3.12.0 `?TRSYL` and `?TRSYL3` (f32/f64/c32/c64)
+  ([#325](https://github.com/tensor4all/colmat-rs/issues/325),
+  [#327](https://github.com/tensor4all/colmat-rs/pull/327)). Evidence: the
+  `sylvester` LAPACK validation family (S/D/C/ZSYL01, S/D/C/ZGET35, S/DGET32 and
+  colmat's tiled and thread-team extensions), the unit and public-contract tests.
+  `Auto` runs `?TRSYL3` for every size (`blocked_threshold = 0`, LAPACK's own
+  behaviour) until a benchmark campaign measures the crossover; no performance
+  claim. The private `lasy2`/`lasy2_12_21` and `solve_sylvester_single_block` stay
+  untouched.
+  [Decisions and verification scope](docs/worklogs/2026-11-30-sylvester-trsyl-325.md).
 
 - EXPERIMENT: `bidiagonal_dqds` and its scratch query expose the existing real
   dqds operation with immutable off-diagonal input and error rollback
@@ -128,6 +205,10 @@ gate has changed and two kinds of adoption are now in the ledger.
 
 | Experiment | What | Status | Issues | Notes |
 | --- | --- | --- | --- | --- |
+| Packed lower syrk for the `f64` LLT trailing update | `llt_trailing_update` routes `C -= L L^H` to `t4a-private-gemm-x86` 0.1.30 `syrk_lower_block` (packed 8x6 AVX2 tile) for native `f64` when the kernel admits the CPU (Intel Haswell, Skylake/Coffee Lake client) and the block has at least 128 rows, row stride 1 and depth at most 192; a team call hands equal-area row blocks of the same kernel to its participants (at most `lower_area_parts(n, n, 8)`), so the update itself does not depend on the team width. Every other host and type keeps the generic product. | EXPERIMENT | colmat-rs#257 | faer-benchmark acceptance on the i9-9900K (local unpinned macOS profile, boost on; `verify` passed, faer control reproduced), base main `dcd94124` against `0f7d9f11`: `f64` F-order factor 0.76x / 0.82x / 0.89x at n = 512 1T / 4T / 8T, 0.58x-0.71x at n = 1024/1536 4T/8T; unrouted cells (`f64` n <= 128, `f32`, `c64`, `c32`) 0.97-1.04x against an A/A spread of 0.94-1.06x; `gemm`/`lu` 512 controls unchanged. The first version (`4da86a99`) was 5-13 % slower on unrouted small cells (call-site codegen), fixed in `0f7d9f11`. Earlier probes at `cab19e45`: 1T 0.56x / 0.49x at n = 1024 / 2048; Zen 5 (not admitted) 0.98-1.03x. Not measured: a pinned or Linux admitted host, 1T at n >= 1024 in the campaign, upstream. [Decisions and limits](docs/worklogs/2026-12-04-llt-packed-syrk-257.md). |
+| Small-`n` serial narrowing in `triangular_solve` | `narrow_par` downgrades `Par::Team` to `Par::Seq` once per recursive node (`n > 4`, native `f32`/`f64`/`c32`/`c64`) via fast nanosecond bound `cost::par_can_pay_ns` when no descendant `matvec`/`gemm_team`/column-split can pay for one section; the `k > 64 && n <= 128` branch drops redundant `par_width` and `join_pays` queries when `jobs < 2` and runs the sequential halving directly. | EXPERIMENT | colmat-rs#315 | Local diagnostic on loaded Apple M2 (interleaved A/B `Seq` vs `Team(4/8)`, `--profile ci`, upstream `faer` not measured): small-`n` `k = 1` `Par::Team` overhead dropped from `+109..+1045 ns` (`~15.8 ns` per recursive `matmul` call) to `-47..+74 ns` on `n = 32..128` (`+73.6 ns` at `f64 n=64 C` as loaded-host noise; all other `n = 32..128` rows `-47..+16 ns`, `Seq/Team = 0.99-1.01x`), and `n = 256` TRSM `gemm_below_floor` fell `56 -> 0` with parallel dispatch preserved. Zen 5 (`evo2-zen5-16c`) campaign run pending. [Breakdown and tests](docs/worklogs/2026-12-03-triangular-solve-small-n-315.md). |
+| Sparse matmul workspace width matches dispatched width (#43) | `sparse_sparse_matmul_numeric` and `sparse_sparse_matmul` compute the dispatched width `nthreads = par_width_upto(&par, flops, rate::sparse_matmul(), 1, ncols)` once before allocating the accumulator, take `m x nthreads` from `MemStack` (`temp_mat_uninit` with per-active-worker raw-pointer column zeroing for `!needs_drop::<T>()`, `temp_mat_zeroed` for `needs_drop::<T>()`) instead of sequentially zeroing `m x par.degree()` on thread 0. `sparse_sparse_matmul_numeric_scratch` caps at `par.degree().min(dst.ncols().max(1))`, and `sparse_sparse_matmul` sizes its `MemBuffer` to `temp_mat_scratch::<T>(m, nthreads)`. | EXPERIMENT | colmat-rs#43 | Allocation and zeroing fix, no arithmetic change, no timing claim. `sparse_matmul_workspace_matches_dispatched_width` (poisoned `MemBuffer`, `m = 100_000` below floor fits in `m x 1` stack on an 8T team, narrow `n = 2` caps at `2` on a 6T team, skewed idle-worker split, empty `n = 0` and zero-nnz `n = 4`), `sparse_matmul_parallel_matches_sequential_all_dtypes` (`f32`/`f64`/`c32`/`c64`, `Add`/`Replace`, 3T/4T, poisoned buffers, dtype tolerance vs `Par::Seq` and bitwise repeatability at pinned width), and `no_step_alloc` (`0` allocs on `numeric`, `< 2 * m * 8` B largest alloc on wrapper at widths 4/8/70) pass locally on Apple M2; upstream not measured. [Decisions and verification](docs/worklogs/2026-12-03-sparse-matmul-workspace-43.md). |
+| Generic equal-area split for lower-triangular products on a held team | Extends `partition::lower_area_split` / `lower_area_parts` (`align = 8`) from `x86_64` to the generic `Par::Team` path in `mat_x_mat_into_lower_impl_unchecked` (`aarch64`, non-AVX2 `x86_64`, and non-native scalars such as `fx128`): one flat `team::run` section (`runs = 1`, `splits = 0`) where each participant computes its diagonal lower triangle and strict-lower rectangle sequentially, priced with `gemm_ns_per_mac::<T>()` and bounded via `par_width_team(&team, estimate, 1, lower_area_parts(m, m, 8))`. Decides `allow_nano` once per outer triangular product (matching `gemm_tiled`) and fixes the `stack_mat_16x16!` row-major layout typo (`cs == 1` -> `cs == -1`) so `aarch64` NEON LLT stays bit-identical to `Par::Seq` across col-major and row-major `f64`/`c64`. | EXPERIMENT | none yet | Local Apple M2 (loaded host, load 11-14) interleaved `LOWER_SPLIT = 1` vs `0` probes only; quiet-host `colmat-benchmark` acceptance campaign pending, upstream not measured. `lower_product_by_area_matches_sequential` covers `f32`/`f64`/`c32`/`c64`/`fx128`, all four triangular structures, negative strides, `k = 0`, clamped widths, widths 3/4/6, and repeatability; `no_step_alloc`, `llt_team_matches_sequential_bits`, and `llt_and_partial_piv_lu_factor_both_orders_bit_for_bit` pass on `aarch64`. [Decisions and limits](docs/worklogs/2026-12-03-generic-lower-area-split.md). |
 | Rank truncation in the column-pivoted QR | `ColPivQrParams` gains `max_rank`, `abs_tol`, `rel_tol` (all `None` by default) and `ColPivQrInfo` gains `rank`, mirroring the dense LUs: a diagonal entry is accepted while `|R[k,k]| > max(abs_tol, rel_tol * |R[0,0]|)`, relative to the **first** entry, and `max_rank = r` stops after the `r`-th step, whose trailing update is the saving. A non-finite input switches the tolerances off. `ColPivQrInfo` had no hidden non-exhaustive field, so it now carries `#[non_exhaustive]`; `PartialPivLuInfo` gets it in the same change, which makes the next field addition additive on both. | EXPERIMENT | tensor4all/faer#303 | Correctness/API only, no campaign measurement. `faer/tests/qr_rank_truncation.rs`: inactive options change no bit, exact rank for f32/f64/c32/c64 square/tall/wide, `max_rank` against the untruncated run entry by entry, the first-entry rule, NaN/Inf, and a `max_rank = 0` control. [Decisions and limits](docs/worklogs/2026-11-07-small-issues-batch.md). |
 | Balancing job selection | `BalanceJob` (`None`/`Permute`/`Scale`/`Both`, LAPACK `xGEBAL` `N`/`P`/`S`/`B`) and `balance_in_place_with` run only the steps the job names; `balance_in_place` stays the `Both` wrapper it always was. `None` and `Scale` return the whole matrix as the active range, `Permute` and `Both` the isolated range. | EXPERIMENT | tensor4all/faer#304 | Correctness/API only. `faer/tests/public_balance.rs::jobs_select_the_permutation_and_the_scaling` checks each job's effect on a triangular matrix and that `Both` is the wrapper bit for bit; the four inherited public-balance tests pass unchanged. The EVD driver's optional balancing step from the same issue (an `EvdParams` field) is **not** included. |
 | BiCGSTAB breakdown error | `BicgError::Breakdown { abs_residual, rel_residual, iter_count }` separates a numerical breakdown (no direction left in the rank test on `r̃ᵀ v`, a half step that is not finite, a new residual that is not finite) from `NoConvergence`, which now means `max_iters` was reached. Both carry the last finite iterate's residual, so a caller restarts from `out`. `BicgError` becomes `#[non_exhaustive]`, as the upstream request (Codeberg #334) suggests. | EXPERIMENT | tensor4all/faer#135 | Correctness/API only. The six `matrix_free::bicgstab::tests` that destructure the error now assert the variant that applies (four `Breakdown`, two `NoConvergence`); all nine pass. |
@@ -283,6 +364,7 @@ gate has changed and two kinds of adoption are now in the ledger.
 | x86 f64 GEMM microkernel benchmark (#253, E0) | No library change. `faer/examples/gemm_microkernel.rs` times one kernel of the linked `t4a-private-gemm-x86` f64 tables (`F64_SIMD512x4`, the x8-only `F64_SIMD512x8` entries, `F64_SIMD256`) through the public `call_microkernel` on pre-packed A/B: every generated tile at four residencies (`l1`, `l2`, `cstream`, `ccold`), the production tiles masked (`mr - 1` rows) and with B unpacked at `ldb` 4000/4096. It reports the median and IQR of FLOP/cycle (perf counter, or wall time x add-chain clock), a measured FMA ceiling, and a correctness smoke per case. `scripts/gemm-microkernel-bench.sh` records the host pins, saves the binary with a build record keyed by its sha256 for paired re-runs, chooses the measured CPU in one place, and discards a run whose SMT sibling was busy; a multiplexed or zero-count cycle-counter sample is rejected, not extrapolated. | EXPERIMENT | tensor4all/colmat-rs#253 | Instrument for E1–E4, no candidate measured. evo (Ryzen AI 9 HX 470, mobile Zen5, 2.0 GHz cap) measures an FMA ceiling of 16.0 FLOP/cycle for `zmm` and `ymm` alike (a 256-bit datapath, 50% of the nominal AVX-512 peak). At `l2` the production tiles reach 99.6% (48x4), 99.6% (24x8) and 98.8% (12x4) of that ceiling; with a cold C, 96.6%, 96.7% and 88.7%. So the kernel-level headroom on this host is about 3% for AVX-512 and about 11% for the AVX2 tile. Two runs of the same binary differ by 0.39% on average over the rows neither flags `unstable` (max 5.1%; clock dips inside cases on this mobile part). AVX-512 kernel-quality conclusions need a 512-bit Zen5 (Ryzen 9000 or EPYC Turin). Record: [worklog](docs/worklogs/2026-11-23-gemm-microkernel-bench-253.md). |
 | Index soundness: `One`-shaped permutations, `Array::as_mut`, `Array` range indexing (colmat-rs#256) | `Shape::cast_idx_slice`, `PermRef::as_shape` and `Perm::into_shape` reinterpreted `[Idx<N, I>]` as `[I]` (or a `Box` of one as the other) also when a shape is `One`, whose index is the zero-sized `Zero`: an out-of-bounds read, a leak one way and a free of a dangling `Box` the other. The cast is now taken only when both sides are stored as `I` (`idx_has_index_layout`); with `One` the dimension is one, so the borrowed forms return a static zero (`zero_idx_slice`) and `into_shape` frees and allocates each box with its own layout. `Array::as_mut` returned a caller-chosen lifetime; it now borrows `&mut self` (signature change: `as_mut<'a>(&mut self) -> &'a mut [T]` becomes `as_mut(&mut self) -> &mut [T]`). `Array`'s range `Index`/`IndexMut` assert `start <= end` in both profiles before slicing (the release arm used `get_unchecked`). `IdxIncOne`/`MaybeIdxOne` are `#[repr(transparent)]`, which `cast_idx_inc_slice` assumes. All four sites are upstream faer (`04ef63628`, still in `0ecd846d`); feedback deferred. | KEEP | tensor4all/colmat-rs#256 | Correctness only, no timing claim. `perm::tests` (`test_new_checked_one`, `test_new_checked_one_rejects_two_entries`, `test_cast_idx_slice`, `test_into_shape_one`, `test_into_shape_index_layout`, `test_as_shape_one`) and `utils::bound::tests` (`test_array_as_mut`, `test_array_range`, `test_array_range_reversed`, `test_array_range_mut_reversed`) pass under Miri after the change (`--release` and debug) and are in the weekly Miri lane; the six that reach the defects (`test_new_checked_one`, `test_cast_idx_slice`, `test_into_shape_one`, `test_as_shape_one`, `test_array_range_reversed`, `test_array_range_mut_reversed`) report UB under Miri `--release` on the unfixed tree, the other four are controls. The aliasing form is a `compile_fail` doctest on `Array::as_mut`. [Worklog](docs/worklogs/2026-11-24-index-soundness.md). |
 | `lahqr` bulge-sweep updates without per-element bounds checks (#285) | The three reflector applications of the double-shift sweep in `real_schur.rs::lahqr` (rows, columns, `Z`) go through `apply_reflector{2,3}_to_cols`, a zipped traversal with the same operation order as the indexed loops. Only `lahqr` changes: the same indexed updates remain in `multishift_qr_sweep` and `complex_schur.rs`. No API change; `Par::Seq`. | EXPERIMENT | tensor4all/colmat-rs#285 | Results are bit-identical: FNV hash of `T`, `Z`, `wr`, `wi` over 28 cases (n = 5, 16, 33, 64, 75, 97, 128, four seeds each) equal before and after. Small gain only: `hessenberg_schur_real` values-only, one pinned core, median of 3 x 301 calls, n = 64: 942.5 -> 896.3 us (instructions -9%); colmat-only evidence is six runs: before 944.6 / 942.5 / 944.8 us, after 899.2 / 896.3 / 895.4 us. The OpenBLAS reference is noisier than the gain (589-590 us in five runs, 683 us in one), so no gap ratio is claimed beyond: about 1.5x before and after (1.60 before; 1.52 after on the quiet runs). OpenBLAS runs `dlahqr` below n = 75 as well (its `dhseqr` sends only n > 75 to `dlaqr0`), so the gap is the efficiency of the single-sweep kernel, not the multishift/AED threshold. n = 128 is flat (3678 -> 3668 us here; an independent run on the same host saw +0.5%, i.e. noise-level). Not an acceptance-grid run (no faer-benchmark cells). Test: `evd::schur::real_schur::tests::lahqr_sweep_updates_and_values_only_mode`. Record: [worklog](docs/worklogs/2026-11-27-lahqr-sweep-285.md), evidence tarball beside it. |
+| `Mat::zeros` from `alloc_zeroed` (#342) | `Mat::zeros` for the native scalars (#307's `IS_NATIVE_*` branch) allocates with `alloc_zeroed` instead of `alloc` + `write_bytes`, so a large zero matrix starts on fresh pages and only the pages a caller writes become resident (a triangle-only consumer keeps up to half the buffer off RSS: a third at n = 4096 with 4 KiB pages, nearer half for longer columns, nothing with THP `always`). std's `System::alloc_zeroed` uses `calloc` only for an alignment up to `MIN_ALIGN` (16) and writes every byte above it, so a zeroed buffer of at least 128 KiB (glibc's default mmap threshold) is allocated `align - align_of::<usize>()` bytes larger at `align_of::<usize>()`, the pointer is aligned up to the usual 64 bytes inside it, and `RawMat` stores the offset to the allocation's start for `Drop`; a smaller zeroed buffer uses `alloc_zeroed` at the full alignment (heap memory, where `calloc` writes the zeros anyway). Other allocations are unchanged (offset 0). Values unchanged. | EXPERIMENT | tensor4all/colmat-rs#342 | Memory, not time; no campaign measurement. `faer/tests/zeros_dealloc_layout.rs`: a checking global allocator asserts every large buffer is freed with the exact pointer and layout it was allocated with (fails if `Drop` skips `alloc_offset`). `faer/tests/zeros_lazy_pages.rs` (Linux, THP disabled for the process): `zeros(4096, 4096)` and a 128 MiB tall `zeros` add under 4 MiB of `VmRSS` before any write (131080 KiB on main f79457c5), the written half's pages after writing a lower-trapezoidal half, the whole buffer after writing all; columns span 16 base pages, so it holds for 4-64 KiB pages; skipped under `MALLOC_PERTURB_` or without `PR_SET_THP_DISABLE`. With THP `always` a lower-triangle write makes the whole buffer resident again. `test_zeros_storage` covers both sides of the 128 KiB threshold, alignment, padding, drop, `into_shape`, `truncate`/regrow and `reserve`; Miri-clean on x86_64, not in the aarch64 Miri list. [Decisions and limits](docs/worklogs/2026-12-01-zeros-alloc-zeroed-342.md). |
 
 ## Ground rules
 

@@ -19,9 +19,33 @@ class Runner(unittest.TestCase):
     def test_qz_reorder_selection(self):
         self.assertEqual(v.classify("linalg::gevd::reorder::lapack::f64::lapack_qz_reorder_range"), "qz_reorder")
 
+    def test_banded_lu_selection(self):
+        for suffix in ('cases', 'parallel'):
+            name = 'linalg::lu::banded::lapack::c64::lapack_banded_lu_' + suffix
+            self.assertEqual(v.classify(name), 'banded_lu')
+            self.assertEqual(v.expected_records({'svd': [], 'banded_lu': [name]}), 1)
+
+    def test_tridiagonal_solve_selection(self):
+        for suffix in ('cases', 'parallel'):
+            name = 'linalg::lu::tridiagonal::lapack::c64::lapack_tridiagonal_solve_' + suffix
+            self.assertEqual(v.classify(name), 'tridiagonal_solve')
+            self.assertEqual(v.expected_records({'svd': [], 'tridiagonal_solve': [name]}), 1)
+
+    def test_banded_cholesky_selection(self):
+        for suffix in ('cases', 'parallel'):
+            name = 'linalg::cholesky::banded::lapack::c64::lapack_banded_cholesky_' + suffix
+            self.assertEqual(v.classify(name), 'banded_cholesky')
+            self.assertEqual(v.expected_records({'svd': [], 'banded_cholesky': [name]}), 1)
+
     def test_classification_and_empty_selection(self):
         self.assertEqual(v.classify('linalg::evd::lapack::f64::lapack_schur_cases'), 'schur')
         self.assertEqual(v.classify('linalg::evd::lapack::f64::lapack_schur_reorder_cases'), 'schur_reorder')
+        # the Sylvester family (#325): case, tiled-extension and parallel records, and the checkers
+        # test, which like the other families' checkers is a member of the family
+        self.assertEqual(v.classify('linalg::evd::lapack::f64::lapack_sylvester_cases'), 'sylvester')
+        self.assertEqual(v.classify('linalg::evd::lapack::c32::lapack_sylvester_tiled_cases'), 'sylvester')
+        self.assertEqual(v.classify('linalg::evd::lapack::f32::lapack_sylvester_parallel'), 'sylvester')
+        self.assertEqual(v.classify('linalg::evd::lapack::c64::lapack_sylvester_checkers'), 'sylvester')
         self.assertEqual(v.classify('linalg::qr::lapack::c64::lapack_qr_reflector_checkers'), 'qr')
         # the transposed QR family keeps its own name and does not fall into `qr`
         self.assertEqual(v.classify('linalg::lq::lapack::f64::lapack_lq_cases'), 'lq')
@@ -34,6 +58,9 @@ class Runner(unittest.TestCase):
             'linalg::lu::lapack::c64::parallel_path_is_bit_identical_to_sequential'))
         self.assertIsNone(v.classify(
             'linalg::lu::lapack::c32::parallel_path_is_bit_identical_with_one_column_per_member'))
+        # the #331 group-leaf bit-identity test: same module, not a case record
+        self.assertIsNone(v.classify(
+            'linalg::lu::lapack::c32::panel_group_is_bit_identical_to_the_leader_alone'))
         # the #239 look-ahead on/off tests sit in the same module but are not case records
         self.assertIsNone(v.classify(
             'linalg::lu::lapack::c32::lookahead_does_not_change_the_factorization'))

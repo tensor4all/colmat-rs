@@ -16,6 +16,17 @@ pub struct SchurReorderError {
 	/// Current first row of the moving block.
 	pub position: usize,
 }
+impl core::fmt::Display for SchurReorderError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		let Self { position } = self;
+		write!(
+			f,
+			"generalized Schur block move rejected; moving block starts at \
+			 row {position}"
+		)
+	}
+}
+impl core::error::Error for SchurReorderError {}
 
 fn real_swap_scratch<T: ComplexField>(n1: usize, n2: usize) -> StackReq {
 	let m = n1 + n2;

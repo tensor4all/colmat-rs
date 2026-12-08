@@ -7,6 +7,9 @@ The Rust package is `colmat`, imported as `faer`. These are mathematical mapping
 | `DGETRF(M, N, A, LDA, IPIV, INFO)` | `a.partial_piv_lu(par)`, or `linalg::lu::partial_pivoting::factor::lu_in_place` for packed factors and caller scratch |
 | `DGETRS('N', N, NRHS, A, LDA, IPIV, B, LDB, INFO)` | Import `linalg::solvers::Solve`; use `lu.solve(&b, par)` or the low level `solve::solve_in_place` with factors and a `PermRef` |
 | `DGETRS('T', ...)` | `lu.solve_transpose(&b, par)`; the low level module also provides `solve_transpose_in_place` |
+| `DGBTRF(N, N, KL, KU, AB, LDAB, IPIV, INFO)`, `DGBTRS('N', ...)` | `linalg::lu::banded::lu_in_place`, then `BandedLuRef::solve_in_place` for one or more RHS blocks. Preserve the `KL` fill rows in `AB`. The pivot buffer holds zero-based row swaps. |
+| `DGTSV(N, NRHS, DL, D, DU, B, LDB, INFO)` | `linalg::lu::tridiagonal::solve_in_place` takes the three diagonals, mutable RHS and caller scratch. It overwrites the diagonals and returns a zero-based singular pivot, leaving the RHS unchanged on that error. |
+| `DPBTRF('L', N, KD, AB, LDAB, INFO)`, `DPBTRS('L', ...)` | `linalg::cholesky::banded::cholesky_in_place` takes the lower band with the diagonal in row zero. Use `BandedLltRef::solve_in_place` for repeated RHS blocks. |
 | `DSYEVD('V', 'L', ...)` | `a.self_adjoint_eigen(Side::Lower, par)?`; `U()` holds eigenvectors and `S().column_vector()` holds ascending eigenvalues |
 | `DSYEVD('N', 'U', ...)` | `a.self_adjoint_eigenvalues(Side::Upper, par)?` |
 | `DSYGV(1, 'V', 'L', N, A, LDA, B, LDB, W, WORK, LWORK, INFO)` | `a.self_adjoint_generalized_eigen(&b, par)?` for self-adjoint `a` and positive definite self-adjoint `b`; `U()` holds the $B$-orthonormal eigenvectors and `values()` the ascending eigenvalues |

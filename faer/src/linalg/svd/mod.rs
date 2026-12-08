@@ -30,9 +30,21 @@ pub enum ComputeSvdVectors {
 /// svd error
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SvdError {
-	/// the iteration failed to converge or the input or result was nonfinite
+	/// the iteration failed to converge or the input or result was nonfinite;
+	/// an entry point may also return it for an input condition listed in its
+	/// `# Errors` section
 	NoConvergence,
 }
+impl core::fmt::Display for SvdError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::NoConvergence => f.write_str(
+				"SVD did not converge, or the input or result was not finite",
+			),
+		}
+	}
+}
+impl core::error::Error for SvdError {}
 /// svd tuning parameters
 #[derive(Debug, Copy, Clone)]
 pub struct SvdParams {

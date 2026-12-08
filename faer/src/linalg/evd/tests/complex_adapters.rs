@@ -67,3 +67,32 @@ fn adjacent_call(
 ) -> isize {
 	schur::complex_schur::schur_swap(t, q, start)
 }
+#[allow(clippy::too_many_arguments)] // LAPACK argument list, kept flat
+fn trsyl_kernel(
+	op_a: SylvesterOp,
+	op_b: SylvesterOp,
+	sign: SylvesterSign,
+	a: MatRef<'_, Scalar>,
+	b: MatRef<'_, Scalar>,
+	c: MatMut<'_, Scalar>,
+	par: Par,
+	stack: &mut MemStack,
+	p: Spec<TrsylParams, Scalar>,
+) -> TrsylReport<Real> {
+	sylvester_from_schur_cplx(op_a, op_b, sign, a, b, c, par, stack, p)
+}
+/// full DLASY2 is real only
+#[allow(clippy::too_many_arguments)] // same shape as the real adapter
+fn lasy2_adapter(
+	_ltranl: bool,
+	_ltranr: bool,
+	_sign: SylvesterSign,
+	_n1: usize,
+	_n2: usize,
+	_tl: MatRef<'_, Scalar>,
+	_tr: MatRef<'_, Scalar>,
+	_b: MatRef<'_, Scalar>,
+	_x: MatMut<'_, Scalar>,
+) -> (Real, Real, bool) {
+	unreachable!("DLASY2 is a real routine")
+}

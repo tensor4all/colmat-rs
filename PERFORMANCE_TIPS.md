@@ -105,6 +105,23 @@ caller granted. Rayon itself is a private pool in this fork (`threadteam` builds
 (`.for_each`, `rayon::join`) instead of handing it to `utils::thread` is what leaves the token's
 members for the calling thread's registry.
 
+## A small values-only SVD does not pay for a team
+
+The width has a lower end too, and it can sit higher than a shape-only threshold assumes. An explicitly
+requested `Par::Team` can be **slower** than `Par::Seq` for a small values-only SVD, because the call
+pays its dispatch and there is little work to pay it back with. Colmat.jl's reproducer in
+[tensor4all/colmat-rs#364](https://github.com/tensor4all/colmat-rs/issues/364), run on a shared Zen 5
+workstation with team creation outside the timer, reports medians of 25 warmed
+`Mat::singular_values` calls: f64 n = 96 0.213 ms (`Seq`) / 0.231 (`Team(4)`) / 0.239 (`Team(8)`);
+c64 n = 64 0.130 / 0.138 / 0.141 ms. A second, independently built crate reproduced the direction.
+Treat that as a data point, not a guarantee: the host was shared, the magnitudes move with the build
+and the run, and no width is promised here. Size the width from your own measurement of your own
+input; the general team-width policy is
+[tensor4all/colmat-rs#280](https://github.com/tensor4all/colmat-rs/issues/280), and the larger f64
+sizes are covered by [tensor4all/colmat-rs#259](https://github.com/tensor4all/colmat-rs/issues/259)
+and [tensor4all/colmat-rs#83](https://github.com/tensor4all/colmat-rs/issues/83). The same note is in
+the rustdoc of `Mat::singular_values`; no dispatch, threshold or kernel changed for it.
+
 ## A team member must start its job with a clean upper vector state
 
 The `t4a-private-gemm-x86` kernels are assembly that return without `vzeroupper`. Compiled code

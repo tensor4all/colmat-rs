@@ -1,0 +1,15 @@
+# Ryzen 9 9955HX (Zen 5, not admitted by the kernel: the route is never taken); f64 cholesky_in_place, default LltParams; base = main 3d826ff4, branch = base + this change; taskset -c 0-7
+# per variant 3 processes interleaved (base, branch per thread count), each the min/median over 31 (n<=1024) / 11 (2048) / 201 (n<=256) calls; columns are the median of the 3 process medians
+threads	n	base_ms	branch_ms	branch/base	residual_base	residual_branch
+1	64	0.0033	0.0033	1.000	2.84e-14	2.84e-14
+1	128	0.0156	0.0153	0.981	7.11e-14	7.11e-14
+1	256	0.0926	0.0923	0.997	1.42e-13	1.42e-13
+1	512	0.5214	0.5122	0.982	4.55e-13	4.55e-13
+1	1024	3.3089	3.3087	1.000	6.82e-13	6.82e-13
+1	2048	26.0192	25.7441	0.989	1.82e-12	1.82e-12
+4	64	0.0034	0.0035	1.029	2.84e-14	2.84e-14
+4	128	0.0137	0.0139	1.015	7.11e-14	7.11e-14
+4	256	0.0493	0.0499	1.012	1.42e-13	1.42e-13
+4	512	0.2185	0.2199	1.006	4.55e-13	4.55e-13
+4	1024	1.0124	1.0167	1.004	6.82e-13	6.82e-13
+4	2048	7.3564	7.2260	0.982	1.82e-12	1.82e-12

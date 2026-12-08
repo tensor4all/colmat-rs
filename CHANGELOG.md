@@ -2,7 +2,29 @@
 
 Numbers are tensor4all/colmat-rs issues or PRs.
 
+## Build
+
+- `threadteam` 0.6.0 -> 0.6.1 (`faer`, `faer-ffi`, `Cargo.lock`). A patch release, API compatible. It
+  changes the resident-transfer row of `TransferRate::for_class` from 41 to 43 ns/KiB (the width
+  chosen can change on host classes other than `aarch64-apple`), holds the leader's pin for the life
+  of the team token, and no longer writes a reserved member's spin budget on a mint where the value
+  did not change. Numbers taken on 0.6.0 are not those of 0.6.1 (tensor4all/colmat-benchmark#143).
+
+- Without `std`, an `x86_64` build with `avx2`, `fma` or `avx512f` enabled at compile time is
+  refused (`compile_error!`) unless the feature `assume-target-is-the-build-host` is on: the
+  host class is the build's target features there, so such a binary is only valid on the machine
+  that built it (#320). CI gains `nostd-isa-refusal` and `isa-gate` (no AVX-512 instruction in
+  the AVX2-tier kernels at the baseline target). No change to any kernel.
+
 ## Performance
+
+- The `f64` LLT (`cholesky_in_place`) trailing update runs on `t4a-private-gemm-x86`'s packed lower
+  syrk (`syrk_lower_block`) on the Intel cores that crate admits (Haswell, Skylake/Coffee Lake client),
+  for blocks of at least 128 rows, on `Par::Seq` and on a team (#257). i9-9900K: 1T n = 1024 from
+  15.4 to 8.6 ms, n = 2048 from 140 to 69 ms. Other hosts and types are unchanged. On an admitted
+  CPU the factor's last bits change against 0.34; the update itself gives the same bits on every team
+  width (the kernel's row blocks keep each entry's depth sum).
+  [Decisions and limits](docs/worklogs/2026-12-04-llt-packed-syrk-257.md).
 
 - Small QR factorizations take a level-2 path: below `128 x 128` elements (a quarter of that for a
   complex type on a team; at most 32 columns per row) a column-major `qr_in_place` applies one
@@ -96,6 +118,12 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Added
 
+- In-place self-adjoint EVD, `self_adjoint_evd_in_place` and
+  `self_adjoint_evd_in_place_scratch` (#344). The new entry point reads only the
+  requested `Side`, writes the full eigenvector matrix back into `a`, and leaves
+  `a` unchanged on `EvdError::NoConvergence` (including non-finite input).
+  Tests cover f64 and c64, both sides, and the failure path.
+
 - Polar decomposition, `linalg::polar` (#60): `left_polar` (`A = W P`, `m >= n`) and
   `right_polar` (`A = P W^H`, `m <= n`) with the conventions of MatrixAlgebraKit.jl, exact
   scratch queries and `Par`, for f32, f64, c32 and c64. `PolarParams::method` selects the thin
@@ -106,6 +134,25 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   for f32, f64, c32 and c64. They are the QR and LQ kernels run on the view with reversed rows and
   columns. `L` and `R` sit where LAPACK's `?geqlf` and `?gerqf` put them; `Q` is kept in faer's
   block-reflector form, not LAPACK's `tau`, so the packed output is not an input for `?ormql`/`?unmrq`.
+
+- `Display` and `core::error::Error` for the public error types that lacked them (#348): `SvdError`,
+  `EvdError`, `SelfAdjointGevdError`, `GevdError`, `PolarError`, `SylvesterError`, `BalanceError`,
+  both `SchurReorderError`s (evd and gevd), `SchurEigenvalueError`, `TryReserveError`, `CgError`,
+  `BicgError`, `LsmrError` and the comparison errors of `utils::approx`. The impls are
+  unconditional (also under `no_std`), so these errors can sit in a `source()` chain,
+  `Box<dyn Error>` or `anyhow`. The doc of `EvdError::NoConvergence` now also names the
+  nonfinite input and result it was already returned for; the doc of
+  `SelfAdjointGevdError::NoConvergence` now says it reports a failure of the reduced
+  eigendecomposition. `linalg::lu::partial_pivoting::factor::LdltError` is left out.
+
+- Error-type follow-ups to #348. `conjugate_gradient` reports a failed preconditioner check as
+  `CgError::NonPositiveDefinitePreconditioner`; the operator check still reports
+  `NonPositiveDefiniteOperator` (#373). The six error types that already had `Display` and
+  `core::error::Error` now print the failure instead of their `Debug` output
+  (`linalg::cholesky::{llt, ldlt}::factor::{LltError, LdltError}`, sparse `FaerError`,
+  `CreationError`, and sparse `linalg::{LltError, LuError}`), and the wrapping variants forward
+  the inner error from `source()` (#374). The BiCGSTAB docs no longer say a caller can restart
+  from `out`.
 
 # colmat 0.34.0 (tensor4all fork; with colmat-traits 0.25.0)
 

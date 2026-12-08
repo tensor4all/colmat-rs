@@ -584,6 +584,27 @@ impl<
 	/// returns the singular values of `self`
 	///
 	/// singular values are nonnegative and sorted in nonincreasing order
+	///
+	/// # Choosing the width
+	/// An explicitly requested [`Par::Team`] can be slower than [`Par::Seq`] for a small
+	/// values-only SVD: the call pays for its dispatch, and there is little work to pay it back
+	/// with. [tensor4all/colmat-rs#364](https://github.com/tensor4all/colmat-rs/issues/364)
+	/// reports, on a shared Zen 5 workstation with team creation outside the timer, medians of 25
+	/// warmed calls in ms:
+	///
+	/// | input | `Par::Seq` | `Team(4)` | `Team(8)` |
+	/// | --- | --- | --- | --- |
+	/// | f64 `96 x 96` | 0.213 | 0.231 | 0.239 |
+	/// | c64 `64 x 64` | 0.130 | 0.138 | 0.141 |
+	///
+	/// This is a data point, not a guarantee: the magnitude moves with the host, the build and the
+	/// run, and the issue's independently built crate reproduced the direction at a larger
+	/// magnitude. Size the width from your own measurement of your own input rather than from the
+	/// shape alone. The team-width policy is
+	/// [tensor4all/colmat-rs#280](https://github.com/tensor4all/colmat-rs/issues/280); the larger f64
+	/// sizes are covered by
+	/// [tensor4all/colmat-rs#259](https://github.com/tensor4all/colmat-rs/issues/259) and
+	/// [tensor4all/colmat-rs#83](https://github.com/tensor4all/colmat-rs/issues/83).
 	pub fn singular_values(
 		&self,
 		par: Par<'_>,

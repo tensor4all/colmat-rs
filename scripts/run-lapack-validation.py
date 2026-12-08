@@ -11,16 +11,16 @@ import time
 KNOWN_FILE = 'lapack-known-failures.json'
 FAMILIES = (
     'common', 'svd', 'hessenberg', 'schur', 'nonsymmetric_evd',
-    'schur_reorder', 'qz_reorder', 'balance', 'tridiagonal_evd', 'self_adjoint_evd',
-    'lu', 'cholesky', 'indefinite', 'qr', 'lq', 'triangular', 'lstsq',
+    'schur_reorder', 'sylvester', 'qz_reorder', 'balance', 'tridiagonal_evd', 'self_adjoint_evd',
+    'lu', 'banded_lu', 'tridiagonal_solve', 'cholesky', 'banded_cholesky', 'indefinite', 'qr', 'lq', 'triangular', 'lstsq',
     'svd_large',
 )
 # Local measurements are documented in docs/lapack-validation.md. Hosted
 # timings remain unmeasured; these bounds leave several times the local runtime.
 LIMITS = dict(common=30, svd=120, hessenberg=60, schur=90,
-              nonsymmetric_evd=60, schur_reorder=30, qz_reorder=30, balance=30,
-              tridiagonal_evd=90, self_adjoint_evd=120, lu=180,
-              cholesky=60, indefinite=120, qr=90, lq=600, triangular=60,
+              nonsymmetric_evd=60, schur_reorder=30, sylvester=170, qz_reorder=30, balance=30,
+              tridiagonal_evd=90, self_adjoint_evd=120, lu=180, banded_lu=30, tridiagonal_solve=30,
+              cholesky=60, banded_cholesky=30, indefinite=120, qr=90, lq=600, triangular=60,
               lstsq=60, svd_large=300)
 # Upstream's large SVD matrix tests: too slow for every test run (about a minute each
 # locally), so they are ignored there and run here, in a family of their own.
@@ -41,13 +41,18 @@ def classify(name):
     # Non-LAPACK correctness tests in the dtype-parameterized `lu` test module.
     # They are ordinary library tests, not LAPACK case suites, and run in the
     # normal test jobs; the nightly selects the LAPACK families only. The
-    # bit-identity contract is x86_64-only: off x86_64 the parallel product is
-    # the `gemm` crate, and the parallel/sequential bits differ (seen at n=129,
-    # width=4 on macOS arm64). The lead-in covers the later
+    # aarch64 lane runs the `parallel_path_is_bit_identical*` tests in a step of
+    # their own (#326): they assert the permutation and a ratio bound against
+    # `Par::Seq` and bit identity on a repeat at a fixed width (#150), which
+    # hold on every platform. The lead-in covers the later
     # `parallel_path_is_bit_identical_with_one_column_per_member` and both
-    # look-ahead tests (#239); neither is a numerical case record.
+    # look-ahead tests (#239); neither is a numerical case record. The
+    # `panel_group_is_bit_identical` test (#331) is the same kind of team-path
+    # check for the group leaf and is excluded for the same reason; its arm64
+    # failure is tracked separately in #338.
     if leaf.startswith((
         'parallel_path_is_bit_identical',
+        'panel_group_is_bit_identical',
         'lookahead_does_not_change_the_factorization',
         'lookahead_with_raised_threshold_does_not_change_the_factorization',
     )):
