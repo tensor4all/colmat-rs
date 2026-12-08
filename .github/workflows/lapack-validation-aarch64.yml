@@ -6,7 +6,9 @@ name: Daily aarch64 LAPACK numerical validation
 # `gemm` fallback (#58, to be replaced by #56), the three strict-triangle matmul tests that the
 # first validation run recorded as failing on macOS arm64 (docs/lapack-bug-inventory.md), and the
 # LU team-path tests (#326), whose claims -- the permutation and a ratio bound against `Par::Seq`,
-# bit identity on a repeat at a fixed width (#150) -- hold on every platform.
+# bit identity on a repeat at a fixed width (#150) -- hold on every platform, and the look-ahead's
+# panel group (#330), which claims more than the team path: the factor's bits equal the same call
+# with the panel on the leader alone (#338).
 
 on:
   schedule:
@@ -58,11 +60,11 @@ jobs:
       - name: Strict-triangle matmul tests (recorded failing on macOS arm64 in the first run)
         if: always()
         run: cargo test --locked -p colmat --lib strict_triangle
-      - name: LU team path against Par::Seq (#326)
+      - name: LU team path against Par::Seq (#326) and the look-ahead panel group (#338)
         if: always()
         # Not LAPACK families, so `run-lapack-validation.py` leaves them out; run them here. Two at a
         # time: `.config/nextest.toml` keeps these tests one at a time for memory (#313).
-        run: cargo test --locked -p colmat --lib -- parallel_path_is_bit_identical threaded_lu_matches_the_sequential_one --test-threads=2
+        run: cargo test --locked -p colmat --lib -- parallel_path_is_bit_identical threaded_lu_matches_the_sequential_one panel_group_is_bit_identical --test-threads=2
       - name: gemm fallback allocation (#58, known until #56)
         if: always()
         run: |
