@@ -105,10 +105,14 @@ pub struct GeneralizedSchurParams {
 	/// [`Self::relative_cost_estimate_of_shift_chase_to_matmul`] when `Some`
 	pub shift_chase_cost: Option<usize>,
 	/// Optional runtime override for the number of shifts; takes precedence
-	/// over [`Self::recommended_shift_count`] when `Some`
+	/// over [`Self::recommended_shift_count`] when `Some`. The Schur consumer
+	/// clamps it to its own range; the QZ consumer uses it as given, so pass at
+	/// least `1`.
 	pub shift_count: Option<usize>,
 	/// Optional runtime override for the deflation window size; takes
-	/// precedence over [`Self::recommended_deflation_window`] when `Some`
+	/// precedence over [`Self::recommended_deflation_window`] when `Some`. The
+	/// Schur consumer raises it to at least `2`; the QZ consumer uses it as
+	/// given, so pass at least `1`.
 	pub deflation_window: Option<usize>,
 	/// Threshold to switch between blocked and unblocked code
 	pub blocking_threshold: usize,
@@ -197,8 +201,8 @@ impl<T: ComplexField> Auto<T> for GeneralizedSchurParams {
 			recommended_shift_count: schur.recommended_shift_count,
 			recommended_deflation_window: schur.recommended_deflation_window,
 			shift_chase_cost: None,
-			shift_count: schur.shift_count,
-			deflation_window: schur.deflation_window,
+			shift_count: None,
+			deflation_window: None,
 			blocking_threshold: schur.blocking_threshold,
 			nibble_threshold: schur.nibble_threshold,
 			non_exhaustive: NonExhaustive(()),
