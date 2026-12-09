@@ -30,7 +30,10 @@ pub use balance::{
 };
 use hessenberg::HessenbergParams;
 use linalg::matmul::triangular::BlockStructure;
-pub use schur::SchurParams;
+pub use schur::{
+	SchurParams, default_recommended_deflation_window,
+	default_recommended_shift_count,
+};
 pub use sylvester::{
 	SylvesterError, SylvesterOp, SylvesterParams, SylvesterSign, TrsylMethod,
 	TrsylParams, TrsylReport, continuous_lyapunov, continuous_lyapunov_scratch,

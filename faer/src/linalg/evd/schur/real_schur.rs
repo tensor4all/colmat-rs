@@ -2478,10 +2478,10 @@ pub fn multishift_qr<T: RealField>(
 	let dat2 = &from_f64::<T>(-0.4375);
 	let nmin = Ord::max(15, params.blocking_threshold);
 	let nibble = params.nibble_threshold;
-	let nsr = (params.recommended_shift_count)(n, nh);
+	let nsr = params.effective_shift_count(n, nh);
 	let nsr = Ord::min(Ord::min(nsr, n.saturating_sub(3) / 6), ihi - ilo - 1);
 	let nsr = Ord::max(nsr / 2 * 2, 2);
-	let nwr = (params.recommended_deflation_window)(n, nh);
+	let nwr = params.effective_deflation_window(n, nh);
 	let nwr = Ord::max(nwr, 2);
 	let nwr = Ord::min(Ord::min(nwr, n.saturating_sub(1) / 3), ihi - ilo);
 	if n < nmin {

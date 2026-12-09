@@ -58,9 +58,9 @@ class Runner(unittest.TestCase):
             'linalg::lu::lapack::c64::parallel_path_is_bit_identical_to_sequential'))
         self.assertIsNone(v.classify(
             'linalg::lu::lapack::c32::parallel_path_is_bit_identical_with_one_column_per_member'))
-        # the #331 group-leaf bit-identity test: same module, not a case record
+        # the #331/#338 group-leaf test: same module, not a case record
         self.assertIsNone(v.classify(
-            'linalg::lu::lapack::c32::panel_group_is_bit_identical_to_the_leader_alone'))
+            'linalg::lu::lapack::c32::panel_group_agrees_with_the_leader_alone'))
         # the #239 look-ahead on/off tests sit in the same module but are not case records
         self.assertIsNone(v.classify(
             'linalg::lu::lapack::c32::lookahead_does_not_change_the_factorization'))

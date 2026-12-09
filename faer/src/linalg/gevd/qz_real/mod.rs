@@ -1446,8 +1446,8 @@ fn hessenberg_to_qz_blocked_scratch<T: RealField>(
 	let nw = nw + nw % 2;
 	// AED also takes a whole active block narrower than `nmin` (#117).
 	let nw = Ord::max(nw, nmin - 1);
-	let nsr = (params.recommended_shift_count)(n, n);
-	let rcost = (params.relative_cost_estimate_of_shift_chase_to_matmul)(n, n);
+	let nsr = params.effective_shift_count(n, n);
+	let rcost = params.effective_shift_chase_cost(n, n);
 	let itemp1 = (nsr as f64
 		/ (1.0 + 2.0 * (nsr as f64) / (rcost as f64 / 100.0 * n as f64)).sqrt())
 		as usize;
@@ -1638,9 +1638,9 @@ fn hessenberg_to_qz_blocked<T: RealField>(
 	let nh = ihi - ilo + 1;
 	let nmin = Ord::max(15, params.blocking_threshold);
 	let nibble = params.nibble_threshold;
-	let nwr = (params.recommended_deflation_window)(n, nh);
-	let nsr = (params.recommended_shift_count)(n, nh);
-	let rcost = (params.relative_cost_estimate_of_shift_chase_to_matmul)(n, nh);
+	let nwr = params.effective_deflation_window(n, nh);
+	let nsr = params.effective_shift_count(n, nh);
+	let rcost = params.effective_shift_chase_cost(n, nh);
 	let itemp1 = (nsr as f64
 		/ (1.0 + 2.0 * (nsr as f64) / (rcost as f64 / 100.0 * n as f64)).sqrt())
 		as usize;
