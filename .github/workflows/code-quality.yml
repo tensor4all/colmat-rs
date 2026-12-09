@@ -7,6 +7,13 @@ on:
 
 name: Assess Code Quality
 
+permissions:
+  contents: read
+
+concurrency:
+  group: code-quality-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   code-quality:
     name: code-quality
@@ -22,6 +29,10 @@ jobs:
           # Same version as rust-toolchain.toml, which is what cargo runs here anyway.
           toolchain: 1.96.0
           components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Formatting check
         run: cargo fmt --all -- --check
