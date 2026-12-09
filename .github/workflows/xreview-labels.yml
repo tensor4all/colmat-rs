@@ -1,12 +1,8 @@
 # Keep the xreview labels and the "verdict at head" check on every PR of this repository, whoever reviews: the shared
 # workflow in tensor4all/.github does it. A push makes the check red again until the new head is approved.
 name: xreview labels
-#
-# pull_request_target, not pull_request: on a PR from a fork GitHub gives `pull_request` runs a read-only token whatever
-# `permissions:` says, so the check-run POST failed with 403 checks=write. pull_request_target runs from the base branch with
-# the declared permissions; it is safe because nothing from the PR is checked out or executed (the script only reads the API).
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   pull_request_review:
     types: [submitted, dismissed]
