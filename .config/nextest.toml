@@ -1,11 +1,21 @@
 # The multi-GiB LU team tests (#313): `parallel_path_is_bit_identical*` is multi-GiB per test (one
-# c64 test alone measured ~3.3 GB RSS; the cause is not established), and nextest ran four such tests
-# at once on a 16 GB runner, which the OOM killer ended with SIGKILL -- uninstrumented, on the PR's
-# own `testing` job. Plain `cargo test --lib` is not capped by this: pass `-- --test-threads=2`. Run them one at a
-# time; everything else keeps nextest's default parallelism.
+# c64 test alone measured ~3.3 GB RSS), and nextest ran four such tests at once on a 16 GB runner,
+# which the OOM killer ended with SIGKILL -- uninstrumented, on the PR's own `testing` job. Plain
+# `cargo test --lib` is not capped by this: pass `-- --test-threads=2`. Run them one at a time;
+# everything else keeps nextest's default parallelism.
+#
+# Where the memory goes (#338): not the LU scratch (a few KiB) but `gemm`'s per-thread packing
+# buffer. On x86_64 every thread that runs a `gemm` call keeps `t4a-private-gemm-x86`'s thread-local
+# `MEM`, sized `2 x L3` bytes of the host and never freed. The team tests hold teams of 8 and 16
+# members, whose threads stay cached between calls, so one test keeps about 24 such buffers: 24 x
+# 72 MiB, ~2 GB RSS, on a 36 MiB-L3 i9-13900HX, and more on a host that reports a larger L3. The
+# look-ahead tests and the panel-group test hold the same teams, so they belong here too: three of
+# them outside the group running beside one inside it took the `testing-stable-ubuntu-latest`
+# runner down ("The runner has received a shutdown signal") in runs 48167376331, 47968764928 and
+# 47956230830.
 [test-groups]
 heavy-lu = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'test(parallel_path_is_bit_identical) | test(lookahead_does_not_change_the_factorization) | test(llt_team_matches_sequential_bits)'
+filter = 'test(parallel_path_is_bit_identical) | test(does_not_change_the_factorization) | test(panel_group_agrees_with_the_leader_alone) | test(llt_team_matches_sequential_bits)'
 test-group = 'heavy-lu'
