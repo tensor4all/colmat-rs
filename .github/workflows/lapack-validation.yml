@@ -13,7 +13,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Skip scheduled runs when `main` already passed this workflow at the current SHA (#306).
+  # Manual dispatches and retries after a failure still run.
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          skip=false
+          if [ "$EVENT" = schedule ]; then
+            passed=$(gh api "repos/$REPO/actions/workflows/lapack-validation.yml/runs?head_sha=$SHA&status=completed" --jq '[.workflow_runs[] | select(.conclusion == "success")] | length' || echo 0)
+            if [ "${passed:-0}" -gt 0 ]; then
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   validation:
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 55
     outputs:
@@ -31,6 +60,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check validation selection and reporting logic offline
         run: |
           python3 scripts/test-lapack-validation.py

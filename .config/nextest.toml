@@ -1,11 +1,30 @@
-# The multi-GiB LU team tests (#313): `parallel_path_is_bit_identical*` is multi-GiB per test (one
-# c64 test alone measured ~3.3 GB RSS; the cause is not established), and nextest ran four such tests
-# at once on a 16 GB runner, which the OOM killer ended with SIGKILL -- uninstrumented, on the PR's
-# own `testing` job. Plain `cargo test --lib` is not capped by this: pass `-- --test-threads=2`. Run them one at a
-# time; everything else keeps nextest's default parallelism.
+# Heavy thread-team and multi-GiB tests (#313, #289):
+# - `parallel_path_is_bit_identical*` is multi-GiB per test (~3.3 GB RSS for c64 alone).
+# - `panel_group_is_bit_identical_to_the_leader_alone` spawns up to 16-thread teams on 2048x520 /
+#   1100x1100 matrices across four scalar types.
+# - `llt_team_matches_sequential_bits`, `u12_team_matches_sequential_and_is_reproducible_per_width`,
+#   and `divide_and_conquer_on_a_team_is_reproducible` were in flight together when the runner
+#   SIGKILLed `testing-stable-ubuntu-latest` on 2026-12-06 (run 47588110703, job 145887844161).
+# Plain `cargo test --lib` is not capped by this: pass `-- --test-threads=2`. Run these heavy
+# tests one at a time; everything else keeps profile parallelism.
 [test-groups]
 heavy-lu = { max-threads = 1 }
 
+[profile.default]
+# Slow-test warning only: no `terminate-after` here on purpose. `cargo llvm-cov nextest` in
+# `coverage.yml` runs under this profile (it passes no `--profile`) and a single test takes up to
+# ~5 min once instrumented, so a per-test termination in the default profile would kill the nightly
+# coverage gate. The termination backstop lives in `[profile.ci]` below, the profile CI runs.
+slow-timeout = { period = "60s" }
+
+# `test(...)` is a substring match, so each entry must match the test's real name.
 [[profile.default.overrides]]
-filter = 'test(parallel_path_is_bit_identical) | test(lookahead_does_not_change_the_factorization) | test(llt_team_matches_sequential_bits)'
+filter = 'test(parallel_path_is_bit_identical) | test(lookahead_does_not_change_the_factorization) | test(lookahead_with_raised_threshold_does_not_change_the_factorization) | test(panel_group_is_bit_identical_to_the_leader_alone) | test(llt_team_matches_sequential_bits) | test(u12_team_matches_sequential_and_is_reproducible_per_width) | test(divide_and_conquer_on_a_team_is_reproducible) | test(test_lookahead_matches_sequential) | test(schur_eigenvectors_on_a_team_allocate_nothing) | test(schur_eigenvectors_with_q_on_a_team_allocate_nothing) | test(svd_on_a_team_allocates_nothing)'
 test-group = 'heavy-lu'
+
+# Uninstrumented CI profile (`run-tests.yml`, #289): cap concurrency to 2 on 4-vCPU hosted runners
+# so internal thread teams do not oversubscribe the host or starve the runner agent, and terminate
+# any single test that hangs past 10 min (600 s, ~8x the ~71 s slowest passing test).
+[profile.ci]
+test-threads = 2
+slow-timeout = { period = "60s", terminate-after = 10 }

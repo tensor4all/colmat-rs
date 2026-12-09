@@ -1,16 +1,17 @@
-name: Daily aarch64 LAPACK numerical validation
+name: Weekly aarch64 LAPACK numerical validation
 
 # The nightly validation (lapack-validation.yml) runs on x86_64 only, where the matrix product is
 # `private-gemm-x86`. On aarch64 it is the `gemm` crate, so this lane runs the same families there
-# once a day, plus the checks that are specific to that path: the per-call allocation of the
-# `gemm` fallback (#58, to be replaced by #56), the three strict-triangle matmul tests that the
-# first validation run recorded as failing on macOS arm64 (docs/lapack-bug-inventory.md), and the
-# LU team-path tests (#326), whose claims -- the permutation and a ratio bound against `Par::Seq`,
-# bit identity on a repeat at a fixed width (#150) -- hold on every platform.
+# once a week (#306; aligns with docs/lapack-bug-inventory.md), plus the checks that are specific
+# to that path: the per-call allocation of the `gemm` fallback (#58, to be replaced by #56), the
+# three strict-triangle matmul tests that the first validation run recorded as failing on macOS
+# arm64 (docs/lapack-bug-inventory.md), and the LU team-path tests (#326), whose claims -- the
+# permutation and a ratio bound against `Par::Seq`, bit identity on a repeat at a fixed width
+# (#150) -- hold on every platform.
 
 on:
   schedule:
-    - cron: '41 4 * * *' # daily, 04:41 UTC / 13:41 JST
+    - cron: '41 4 * * 0' # weekly (Sunday), 04:41 UTC / 13:41 JST
   workflow_dispatch:
   pull_request:
     paths:
@@ -20,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: daily-lapack-validation-aarch64-${{ github.ref }}
+  group: weekly-lapack-validation-aarch64-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -43,6 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check validation selection and reporting logic offline
         run: |
           python3 scripts/test-lapack-validation.py
@@ -110,7 +112,7 @@ jobs:
         with:
           pattern: lapack-validation-aarch64-*
           path: target/lapack-validation-artifacts
-      - name: Update the daily aarch64 validation issue
+      - name: Update the weekly aarch64 validation issue
         uses: actions/github-script@v9
         env:
           VALIDATION_RESULT: ${{ needs.validation.result }}
@@ -122,7 +124,7 @@ jobs:
             await report({
               github, context, server: process.env.GITHUB_SERVER_URL,
               result: process.env.VALIDATION_RESULT,
-              title: 'Daily aarch64 LAPACK numerical validation is failing',
+              title: 'Weekly aarch64 LAPACK numerical validation is failing',
               artifactLogs: process.env.ARTIFACT_LOGS || '',
               artifactLogsDir: process.env.ARTIFACT_LOGS_DIR || '',
             });
