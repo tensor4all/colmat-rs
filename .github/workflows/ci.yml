@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -13,43 +17,94 @@ concurrency:
 # no debug info, which is what keeps `faer_ffi` from compiling for over an hour and from
 # growing to tens of GiB. Refs tensor4all-agent-rules, rules/common/repository.md, "Build Profiles".
 jobs:
+  # Skip duplicate push-to-main runs when the pushed tree SHA equals the head tree SHA of a single
+  # merged PR that already passed this workflow (same pattern as tensor4all/strided-rs#525, refs
+  # #306). Keep running when `Cargo.lock` or `rust-toolchain.toml` changed so `main`'s cache
+  # refreshes. On `pull_request`, `workflow_dispatch`, or any lookup error, `skip` stays false.
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          skip=false
+          if [ "$EVENT" = push ]; then
+            head=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null)] | if length == 1 then .[0].head.sha else empty end' || true)
+            if [ -n "$head" ]; then
+              tree_main=$(gh api "repos/$REPO/commits/$SHA" --jq .commit.tree.sha || true)
+              tree_head=$(gh api "repos/$REPO/commits/$head" --jq .commit.tree.sha || true)
+              cache_files=$(gh api "repos/$REPO/commits/$SHA" --jq '[.files[]?.filename] | any(. == "Cargo.lock" or . == "rust-toolchain.toml")' || echo true)
+              passed=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=completed" --jq '[.workflow_runs[] | select(.conclusion == "success")] | length' || echo 0)
+              if [ -n "$tree_main" ] && [ "$tree_main" = "$tree_head" ] && [ "$cache_files" = false ] && [ "${passed:-0}" -gt 0 ]; then
+                skip=true
+              fi
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   # #320: without `std` the x86_64 ISA is decided at build time. The build refuses an
   # above-baseline target unless `assume-target-is-the-build-host` is on; this job asserts that the
   # refusal fires (and names the opt-in), and that the opt-in silences it.
   nostd-isa-refusal:
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check-nostd-isa-refusal.sh
 
   # #320: the AVX2-tier kernels (chosen by symbol, see scripts/isa_gate.py) must contain no
   # zmm / EVEX at the baseline target. Not a whole-binary grep: the AVX-512 tier is meant to exist.
   isa-gate:
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check-isa-gate.sh
       # The gate must be able to fail: the same probe built with AVX-512 enabled crate-wide (the
       # #26 defect) has to be rejected BECAUSE it finds AVX-512 in AVX2-tier symbols, not for any
       # other reason. `--target` keeps the flags off build scripts (the runner has no AVX-512).
       - name: gate rejects a widened build
         run: |
-          RUSTFLAGS="-C target-cpu=znver5" CARGO_PROFILE_CI_STRIP=none CARGO_TARGET_DIR=target/widened \
+          RUSTFLAGS="-C target-cpu=znver5" CARGO_PROFILE_CI_STRIP=none CARGO_TARGET_DIR="$RUNNER_TEMP/widened" \
             cargo build --profile ci -p colmat --example isa_gate_probe --target x86_64-unknown-linux-gnu
           rc=0
-          scripts/check-isa-gate.sh target/widened/x86_64-unknown-linux-gnu/ci/examples/isa_gate_probe > widened.log 2>&1 || rc=$?
+          scripts/check-isa-gate.sh "$RUNNER_TEMP/widened/x86_64-unknown-linux-gnu/ci/examples/isa_gate_probe" > widened.log 2>&1 || rc=$?
           cat widened.log
           [ "$rc" -ne 0 ] || { echo "gate passed on a widened build: it cannot fail"; exit 1; }
           grep -Eq "^FAIL: [1-9][0-9]* AVX2-tier symbols contain AVX-512 instructions" widened.log \
             || { echo "gate failed, but not on AVX-512 instructions: the detector is not proven"; exit 1; }
 
   build:
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build the crates, test the traits and migration guides, and check package layout.
       # The inherited upstream workflows (`run-tests.yml`, `code-quality.yml`)
       # also run on these events with the heavier upstream suite.
@@ -115,8 +170,21 @@ jobs:
   # renames or drops this job must swap the required check to the new job name **in the same step**:
   # GitHub keeps waiting for a check that no longer reports, so every later PR stays permanently
   # unmergeable.
+  #
+  # For the same reason this job must not be skipped by `gate`: on the push where the heavy lanes are
+  # skipped no run would be created and the required context would stop publishing. The job therefore
+  # runs on every event (`!cancelled()` also runs it when `gate` itself failed) and the skip only
+  # turns its single step into a no-op that reports success under the unchanged check name.
   coverage:
+    needs: gate
+    if: ${{ !cancelled() }}
     name: coverage
     runs-on: ubuntu-latest
     steps:
-      - run: echo "coverage floor runs nightly in coverage.yml (#313); nothing is measured on push/PR"
+      - name: skipped by design
+        if: ${{ needs.gate.outputs.skip == 'true' }}
+        run: |
+          echo "skipped by design: the pushed tree SHA equals the merged PR head's tree SHA and that head already passed this workflow (#306); this job measures nothing either way"
+      - name: nothing measured on push/PR
+        if: ${{ needs.gate.outputs.skip != 'true' }}
+        run: echo "coverage floor runs nightly in coverage.yml (#313); nothing is measured on push/PR"
