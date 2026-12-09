@@ -47,12 +47,12 @@ def classify(name):
     # hold on every platform. The lead-in covers the later
     # `parallel_path_is_bit_identical_with_one_column_per_member` and both
     # look-ahead tests (#239); neither is a numerical case record. The
-    # `panel_group_is_bit_identical` test (#331) is the same kind of team-path
-    # check for the group leaf and is excluded for the same reason; its arm64
-    # failure is tracked separately in #338.
+    # `panel_group_agrees_with_the_leader_alone` test (#331, #338) is the same
+    # kind of team-path check for the group leaf and is excluded for the same
+    # reason; the aarch64 lane runs it in the same step.
     if leaf.startswith((
         'parallel_path_is_bit_identical',
-        'panel_group_is_bit_identical',
+        'panel_group_agrees_with_the_leader_alone',
         'lookahead_does_not_change_the_factorization',
         'lookahead_with_raised_threshold_does_not_change_the_factorization',
     )):
