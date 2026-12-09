@@ -1007,6 +1007,16 @@ pub struct GeneralizedEigen<T> {
 	S_b: Diag<Complex<T>>,
 }
 impl<T: ComplexField> Llt<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(dim: usize, par: ParShape) -> StackReq {
+		linalg::cholesky::llt::factor::cholesky_in_place_scratch::<T>(
+			dim,
+			par,
+			default(),
+		)
+	}
+
 	/// returns the $L L^\top$ decomposition of $A$
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
@@ -1015,26 +1025,36 @@ impl<T: ComplexField> Llt<T> {
 		par: Par<'_>,
 	) -> Result<Self, LltError> {
 		assert!(all(A.nrows() == A.ncols()));
+		let mut mem = MemBuffer::new(Self::new_scratch(A.nrows(), par.shape()));
+		Self::new_with_scratch(A, side, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the $L L^\top$ decomposition of $A$, using `stack` for temporary
+	/// workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		side: Side,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, LltError> {
+		assert!(all(A.nrows() == A.ncols()));
 		let n = A.nrows();
+		assert!(stack.can_hold(Self::new_scratch(n, par.shape())));
 		let mut L = Mat::zeros(n, n);
 		match side {
 			Side::Lower => L.copy_from_triangular_lower(A),
 			Side::Upper => L.copy_from_triangular_lower(A.adjoint()),
 		}
-		Self::new_imp(L, par)
+		Self::new_imp(L, par, stack)
 	}
 
 	#[track_caller]
-	fn new_imp(mut L: Mat<T>, par: Par<'_>) -> Result<Self, LltError> {
-		let n = L.nrows();
-		let mut mem = MemBuffer::new(
-			linalg::cholesky::llt::factor::cholesky_in_place_scratch::<T>(
-				n,
-				par.shape(),
-				default(),
-			),
-		);
-		let stack = MemStack::new(&mut mem);
+	fn new_imp(
+		mut L: Mat<T>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, LltError> {
 		linalg::cholesky::llt::factor::cholesky_in_place(
 			L.as_mut(),
 			Default::default(),
@@ -1055,6 +1075,16 @@ impl<T: ComplexField> Llt<T> {
 	}
 }
 impl<T: ComplexField> Ldlt<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(dim: usize, par: ParShape) -> StackReq {
+		linalg::cholesky::ldlt::factor::cholesky_in_place_scratch::<T>(
+			dim,
+			par,
+			default(),
+		)
+	}
+
 	/// returns the $L D L^\top$ decomposition of $A$
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
@@ -1063,27 +1093,38 @@ impl<T: ComplexField> Ldlt<T> {
 		par: Par<'_>,
 	) -> Result<Self, LdltError> {
 		assert!(all(A.nrows() == A.ncols()));
+		let mut mem = MemBuffer::new(Self::new_scratch(A.nrows(), par.shape()));
+		Self::new_with_scratch(A, side, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the $L D L^\top$ decomposition of $A$, using `stack` for
+	/// temporary workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		side: Side,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, LdltError> {
+		assert!(all(A.nrows() == A.ncols()));
 		let n = A.nrows();
+		assert!(stack.can_hold(Self::new_scratch(n, par.shape())));
 		let mut L = Mat::zeros(n, n);
 		match side {
 			Side::Lower => L.copy_from_triangular_lower(A),
 			Side::Upper => L.copy_from_triangular_lower(A.adjoint()),
 		}
-		Self::new_imp(L, par)
+		Self::new_imp(L, par, stack)
 	}
 
 	#[track_caller]
-	fn new_imp(mut L: Mat<T>, par: Par<'_>) -> Result<Self, LdltError> {
+	fn new_imp(
+		mut L: Mat<T>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, LdltError> {
 		let n = L.nrows();
 		let mut D = Diag::zeros(n);
-		let mut mem = MemBuffer::new(
-			linalg::cholesky::ldlt::factor::cholesky_in_place_scratch::<T>(
-				n,
-				par.shape(),
-				default(),
-			),
-		);
-		let stack = MemStack::new(&mut mem);
 		linalg::cholesky::ldlt::factor::cholesky_in_place(
 			L.as_mut(),
 			Default::default(),
@@ -1111,6 +1152,16 @@ impl<T: ComplexField> Ldlt<T> {
 	}
 }
 impl<T: ComplexField> Lblt<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(dim: usize, par: ParShape) -> StackReq {
+		linalg::cholesky::lblt::factor::cholesky_in_place_scratch::<usize, T>(
+			dim,
+			par,
+			default(),
+		)
+	}
+
 	/// returns the $LBL^\top$ decomposition of $A$
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
@@ -1119,30 +1170,37 @@ impl<T: ComplexField> Lblt<T> {
 		par: Par<'_>,
 	) -> Self {
 		assert!(all(A.nrows() == A.ncols()));
+		let mut mem = MemBuffer::new(Self::new_scratch(A.nrows(), par.shape()));
+		Self::new_with_scratch(A, side, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the $LBL^\top$ decomposition of $A$, using `stack` for temporary
+	/// workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		side: Side,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
+		assert!(all(A.nrows() == A.ncols()));
 		let n = A.nrows();
+		assert!(stack.can_hold(Self::new_scratch(n, par.shape())));
 		let mut L = Mat::zeros(n, n);
 		match side {
 			Side::Lower => L.copy_from_triangular_lower(A),
 			Side::Upper => L.copy_from_triangular_lower(A.adjoint()),
 		}
-		Self::new_imp(L, par)
+		Self::new_imp(L, par, stack)
 	}
 
 	#[track_caller]
-	fn new_imp(mut L: Mat<T>, par: Par<'_>) -> Self {
+	fn new_imp(mut L: Mat<T>, par: Par<'_>, stack: &mut MemStack) -> Self {
 		let n = L.nrows();
 		let mut diag = Diag::zeros(n);
 		let mut subdiag = Diag::zeros(n);
 		let mut perm_fwd = vec![0usize; n];
 		let mut perm_bwd = vec![0usize; n];
-		let mut mem = MemBuffer::new(
-			linalg::cholesky::lblt::factor::cholesky_in_place_scratch::<usize, T>(
-				n,
-				par.shape(),
-				default(),
-			),
-		);
-		let stack = MemStack::new(&mut mem);
 		linalg::cholesky::lblt::factor::cholesky_in_place(
 			L.as_mut(),
 			subdiag.as_mut(),
@@ -1235,10 +1293,33 @@ impl<T> PartialPivLu<T> {
 	}
 }
 impl<T: ComplexField> PartialPivLu<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`] and [`Self::factor_into_with_scratch`]
+	pub fn new_scratch(nrows: usize, ncols: usize, par: ParShape) -> StackReq {
+		linalg::lu::partial_pivoting::factor::lu_in_place_scratch::<usize, T>(
+			nrows,
+			ncols,
+			par,
+			default(),
+		)
+	}
+
+	/// returns the layout of the workspace required by
+	/// [`Self::factor_into_with_scratch`]
+	#[inline]
+	pub fn factor_into_scratch(
+		nrows: usize,
+		ncols: usize,
+		par: ParShape,
+	) -> StackReq {
+		Self::new_scratch(nrows, ncols, par)
+	}
+
 	/// returns the $LU$ decomposition of $A$ with partial pivoting
 	///
-	/// The convenience wrapper: it owns a fresh factor buffer. [`Self::factor_into`] is the same
-	/// factorization into a buffer that already exists.
+	/// The convenience wrapper: it owns a fresh factor buffer.
+	/// [`Self::factor_into`] is the same factorization into a buffer that
+	/// already exists.
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
 		A: MatRef<'_, C>,
@@ -1249,48 +1330,86 @@ impl<T: ComplexField> PartialPivLu<T> {
 		factors
 	}
 
-	/// returns the $LU$ decomposition of $A$ with partial pivoting, reusing this factorization's
-	/// factor buffer and permutation arrays
+	/// returns the $LU$ decomposition of $A$ with partial pivoting, using
+	/// `stack` for temporary workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
+		let mut factors = Self::empty();
+		factors.factor_into_with_scratch(A, par, stack);
+		factors
+	}
+
+	/// returns the $LU$ decomposition of $A$ with partial pivoting, reusing
+	/// this factorization's factor buffer and permutation arrays
 	///
 	/// # Reuse
-	/// The factor buffer is kept, at the same address, when this factorization already holds enough
-	/// elements for an `A` of this shape:
+	/// The factor buffer is kept, at the same address, when this factorization
+	/// already holds enough elements for an `A` of this shape:
 	///
 	/// ```text
 	/// len = col_stride(m) * n + col_stride(size) * size,  size = min(m, n)
 	/// ```
 	///
-	/// where `col_stride` is the column stride an owned matrix with that many rows has (rounded up
-	/// to the element alignment). A matrix that needs more reallocates the buffer once; one that
-	/// needs no more keeps the pages the last call touched, and not paying their first touch again
-	/// is the point (`docs/worklogs/2026-11-18-lu-factor-buffer.md`). The two permutation arrays
-	/// are `Vec`s and keep their storage while `A` has no more rows than the largest row count
-	/// factored so far, so a fixed shape allocates nothing for them either.
+	/// where `col_stride` is the column stride an owned matrix with that many
+	/// rows has (rounded up to the element alignment). A matrix that needs more
+	/// reallocates the buffer once; one that needs no more keeps the pages the
+	/// last call touched, and not paying their first touch again is the point
+	/// (`docs/worklogs/2026-11-18-lu-factor-buffer.md`). The two permutation
+	/// arrays are `Vec`s and keep their storage while `A` has no more rows than
+	/// the largest row count factored so far, so a fixed shape allocates
+	/// nothing for them either.
 	///
-	/// The result is bit for bit [`Self::new`]'s for the same `A` and the same `par`: the copy, the
-	/// factorization and the split write every element `L`, `U` and `P` can reach, padding rows
-	/// included, on every call, so nothing of the previous factorization survives. A different `A`
-	/// of the previous shape, factored into the same buffer, is the same as factoring it into a
-	/// fresh one.
+	/// The result is bit for bit [`Self::new`]'s for the same `A` and the same
+	/// `par`: the copy, the factorization and the split write every element
+	/// `L`, `U` and `P` can reach, padding rows included, on every call, so
+	/// nothing of the previous factorization survives. A different `A` of the
+	/// previous shape, factored into the same buffer, is the same as factoring
+	/// it into a fresh one.
 	///
-	/// The transposition scratch (`min(m, n) * size_of::<usize>()` bytes) is still allocated per
-	/// call, as it is in [`Self::new`] and in the other owning decompositions here; a caller that
-	/// must allocate nothing at all uses
-	/// [`lu_in_place`](crate::linalg::lu::partial_pivoting::factor::lu_in_place) with its own
-	/// scratch.
+	/// The transposition scratch (`min(m, n) * size_of::<usize>()` bytes) is
+	/// still allocated per call; a caller that must reuse that workspace too
+	/// can call [`Self::factor_into_with_scratch`] (or
+	/// [`lu_in_place`](crate::linalg::lu::partial_pivoting::factor::lu_in_place)).
 	///
-	/// A conjugated `A` (`C` not canonical) is materialised first, as in [`Self::new`], so that call
-	/// allocates that copy.
+	/// A conjugated `A` (`C` not canonical) is materialised first, as in
+	/// [`Self::new`], so that call allocates that copy.
 	///
 	/// # Panics
-	/// If the factorization panics, `self` is left as [`Self::empty`]: no view into half-written
-	/// factors or a half-written permutation is produced, and the buffer is kept for a retry.
+	/// If the factorization panics, `self` is left as [`Self::empty`]: no view
+	/// into half-written factors or a half-written permutation is produced, and
+	/// the buffer is kept for a retry.
 	#[track_caller]
 	pub fn factor_into<C: Conjugate<Canonical = T>>(
 		&mut self,
 		A: MatRef<'_, C>,
 		par: Par<'_>,
 	) -> &mut Self {
+		let mut mem = MemBuffer::new(Self::factor_into_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		));
+		self.factor_into_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// like [`Self::factor_into`], but uses caller-provided `stack` for
+	/// temporary workspace
+	#[track_caller]
+	pub fn factor_into_with_scratch<C: Conjugate<Canonical = T>>(
+		&mut self,
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> &mut Self {
+		assert!(stack.can_hold(Self::factor_into_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		)));
 		// the copy and the split run on `par` (#191): at 1024 on 8 threads they were longer than
 		// the factorization while they ran on the caller
 		let owned;
@@ -1300,7 +1419,7 @@ impl<T: ComplexField> PartialPivLu<T> {
 			owned = A.to_owned();
 			owned.as_ref()
 		};
-		Self::factor_imp(self, A, par);
+		Self::factor_imp(self, A, par, stack);
 		self
 	}
 
@@ -1348,8 +1467,12 @@ impl<T: ComplexField> PartialPivLu<T> {
 	}
 
 	/// the copy, the factorization and the split of [`Self::factor_into`], into `this`'s buffer
-	fn factor_imp(this: &mut Self, A: MatRef<'_, T>, mut par: Par<'_>) {
-		let par_shape = par.shape();
+	fn factor_imp(
+		this: &mut Self,
+		A: MatRef<'_, T>,
+		mut par: Par<'_>,
+		stack: &mut MemStack,
+	) {
 		let (m, n) = A.shape();
 		let size = Ord::min(m, n);
 		let len = Self::factor_len(m, n);
@@ -1384,12 +1507,7 @@ impl<T: ComplexField> PartialPivLu<T> {
 				&mut this.perm_fwd,
 				&mut this.perm_bwd,
 				par.reborrow(),
-				MemStack::new(&mut MemBuffer::new(
-					linalg::lu::partial_pivoting::factor::lu_in_place_scratch::<
-						usize,
-						T,
-					>(m, n, par_shape, default()),
-				)),
+				stack,
 				default(),
 			);
 			linalg::split_lu_in_place(
@@ -1466,19 +1584,54 @@ impl<T: ComplexField> PartialPivLu<T> {
 	}
 }
 impl<T: ComplexField> FullPivLu<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(nrows: usize, ncols: usize, par: ParShape) -> StackReq {
+		linalg::lu::full_pivoting::factor::lu_in_place_scratch::<usize, T>(
+			nrows,
+			ncols,
+			par,
+			default(),
+		)
+	}
+
 	/// returns the $LU$ decomposition of $A$ with full pivoting
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
 		A: MatRef<'_, C>,
 		par: Par<'_>,
 	) -> Self {
+		let mut mem = MemBuffer::new(Self::new_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		));
+		Self::new_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the $LU$ decomposition of $A$ with full pivoting, using `stack`
+	/// for temporary workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
+		assert!(stack.can_hold(Self::new_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		)));
 		let LU = A.to_owned();
-		Self::new_imp(LU, par)
+		Self::new_imp(LU, par, stack)
 	}
 
 	#[track_caller]
-	fn new_imp(mut LU: Mat<T>, mut par: Par<'_>) -> Self {
-		let par_shape = par.shape();
+	fn new_imp(
+		mut LU: Mat<T>,
+		mut par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
 		let (m, n) = LU.shape();
 		let mut row_perm_fwd = vec![0usize; m];
 		let mut row_perm_bwd = vec![0usize; m];
@@ -1491,12 +1644,7 @@ impl<T: ComplexField> FullPivLu<T> {
 			&mut col_perm_fwd,
 			&mut col_perm_bwd,
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(
-				linalg::lu::full_pivoting::factor::lu_in_place_scratch::<
-					usize,
-					T,
-				>(m, n, par_shape, default()),
-			)),
+			stack,
 			default(),
 		);
 		let (L, U) = split_LU(LU);
@@ -1539,21 +1687,10 @@ impl<T: ComplexField> FullPivLu<T> {
 	}
 }
 impl<T: ComplexField> Qr<T> {
-	/// returns the $QR$ decomposition of $A$
-	#[track_caller]
-	pub fn new<C: Conjugate<Canonical = T>>(
-		A: MatRef<'_, C>,
-		par: Par<'_>,
-	) -> Self {
-		let QR = A.to_owned();
-		Self::new_imp(QR, par)
-	}
-
-	#[track_caller]
-	fn new_imp(mut QR: Mat<T>, mut par: Par<'_>) -> Self {
-		let par_shape = par.shape();
-		let (m, n) = QR.shape();
-		let size = Ord::min(m, n);
+	fn qr_policy(
+		m: usize,
+		n: usize,
+	) -> (usize, Spec<linalg::qr::no_pivoting::factor::QrParams, T>) {
 		let recommended =
 			linalg::qr::no_pivoting::factor::recommended_block_size::<T>(m, n);
 		// Small tall QR scan, 2048x256 f64 at 8T (factor/Q ms):
@@ -1565,20 +1702,68 @@ impl<T: ComplexField> Qr<T> {
 		let small_tall =
 			n <= 256 && m >= n.saturating_mul(2) && recommended > 16;
 		let block_size = if small_tall { 16 } else { recommended };
-		let mut Q_coeff = Mat::zeros(block_size, size);
 		let params = Spec::new(linalg::qr::no_pivoting::factor::QrParams {
 			recursion_leaf_size: if small_tall { 8 } else { 1 },
 			..<linalg::qr::no_pivoting::factor::QrParams as Auto<T>>::auto()
 		});
+		(block_size, params)
+	}
+
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(nrows: usize, ncols: usize, par: ParShape) -> StackReq {
+		let (block_size, params) = Self::qr_policy(nrows, ncols);
+		linalg::qr::no_pivoting::factor::qr_in_place_scratch::<T>(
+			nrows, ncols, block_size, par, params,
+		)
+	}
+
+	/// returns the $QR$ decomposition of $A$
+	#[track_caller]
+	pub fn new<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+	) -> Self {
+		let mut mem = MemBuffer::new(Self::new_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		));
+		Self::new_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the $QR$ decomposition of $A$, using `stack` for temporary
+	/// workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
+		assert!(stack.can_hold(Self::new_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		)));
+		let QR = A.to_owned();
+		Self::new_imp(QR, par, stack)
+	}
+
+	#[track_caller]
+	fn new_imp(
+		mut QR: Mat<T>,
+		mut par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
+		let (m, n) = QR.shape();
+		let size = Ord::min(m, n);
+		let (block_size, params) = Self::qr_policy(m, n);
+		let mut Q_coeff = Mat::zeros(block_size, size);
 		linalg::qr::no_pivoting::factor::qr_in_place(
 			QR.as_mut(),
 			Q_coeff.as_mut(),
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(
-				linalg::qr::no_pivoting::factor::qr_in_place_scratch::<T>(
-					m, n, block_size, par_shape, params,
-				),
-			)),
+			stack,
 			params,
 		);
 		let (Q_basis, R) = split_LU(QR);
@@ -1649,19 +1834,59 @@ impl<T: ComplexField> Qr<T> {
 	}
 }
 impl<T: ComplexField> ColPivQr<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(nrows: usize, ncols: usize, par: ParShape) -> StackReq {
+		let block_size =
+			linalg::qr::no_pivoting::factor::recommended_block_size::<T>(
+				nrows, ncols,
+			);
+		linalg::qr::col_pivoting::factor::qr_in_place_scratch::<usize, T>(
+			nrows,
+			ncols,
+			block_size,
+			par,
+			default(),
+		)
+	}
+
 	/// returns the $QR$ decomposition of $A$ with column pivoting
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
 		A: MatRef<'_, C>,
 		par: Par<'_>,
 	) -> Self {
+		let mut mem = MemBuffer::new(Self::new_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		));
+		Self::new_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the $QR$ decomposition of $A$ with column pivoting, using
+	/// `stack` for temporary workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
+		assert!(stack.can_hold(Self::new_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		)));
 		let QR = A.to_owned();
-		Self::new_imp(QR, par)
+		Self::new_imp(QR, par, stack)
 	}
 
 	#[track_caller]
-	fn new_imp(mut QR: Mat<T>, mut par: Par<'_>) -> Self {
-		let par_shape = par.shape();
+	fn new_imp(
+		mut QR: Mat<T>,
+		mut par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Self {
 		let (m, n) = QR.shape();
 		let size = Ord::min(m, n);
 		let mut col_perm_fwd = vec![0usize; n];
@@ -1675,15 +1900,7 @@ impl<T: ComplexField> ColPivQr<T> {
 			&mut col_perm_fwd,
 			&mut col_perm_bwd,
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(
-				linalg::qr::col_pivoting::factor::qr_in_place_scratch::<usize, T>(
-					m,
-					n,
-					block_size,
-					par_shape,
-					default(),
-				),
-			)),
+			stack,
 			default(),
 		);
 		let (Q_basis, R) = split_LU(QR);
@@ -1765,13 +1982,58 @@ impl<T: ComplexField> ColPivQr<T> {
 	}
 }
 impl<T: ComplexField> Svd<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(nrows: usize, ncols: usize, par: ParShape) -> StackReq {
+		linalg::svd::svd_scratch::<T>(
+			nrows,
+			ncols,
+			ComputeSvdVectors::Full,
+			ComputeSvdVectors::Full,
+			par,
+			default(),
+		)
+	}
+
+	/// returns the layout of the workspace required by
+	/// [`Self::new_thin_with_scratch`]
+	pub fn new_thin_scratch(
+		nrows: usize,
+		ncols: usize,
+		par: ParShape,
+	) -> StackReq {
+		linalg::svd::svd_scratch::<T>(
+			nrows,
+			ncols,
+			ComputeSvdVectors::Thin,
+			ComputeSvdVectors::Thin,
+			par,
+			default(),
+		)
+	}
+
 	/// returns the svd of $A$
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
 		A: MatRef<'_, C>,
 		par: Par<'_>,
 	) -> Result<Self, SvdError> {
-		Self::new_imp(A.canonical(), Conj::get::<C>(), false, par)
+		let mut mem = MemBuffer::new(Self::new_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		));
+		Self::new_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the svd of $A$, using `stack` for temporary workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, SvdError> {
+		Self::new_imp(A.canonical(), Conj::get::<C>(), false, par, stack)
 	}
 
 	/// returns the thin svd of $A$
@@ -1780,7 +2042,22 @@ impl<T: ComplexField> Svd<T> {
 		A: MatRef<'_, C>,
 		par: Par<'_>,
 	) -> Result<Self, SvdError> {
-		Self::new_imp(A.canonical(), Conj::get::<C>(), true, par)
+		let mut mem = MemBuffer::new(Self::new_thin_scratch(
+			A.nrows(),
+			A.ncols(),
+			par.shape(),
+		));
+		Self::new_thin_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the thin svd of $A$, using `stack` for temporary workspace
+	#[track_caller]
+	pub fn new_thin_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, SvdError> {
+		Self::new_imp(A.canonical(), Conj::get::<C>(), true, par, stack)
 	}
 
 	#[track_caller]
@@ -1789,32 +2066,27 @@ impl<T: ComplexField> Svd<T> {
 		conj: Conj,
 		thin: bool,
 		mut par: Par<'_>,
+		stack: &mut MemStack,
 	) -> Result<Self, SvdError> {
 		let par_shape = par.shape();
 		let (m, n) = A.shape();
+		let req = if thin {
+			Self::new_thin_scratch(m, n, par_shape)
+		} else {
+			Self::new_scratch(m, n, par_shape)
+		};
+		assert!(stack.can_hold(req));
 		let size = Ord::min(m, n);
 		let mut U = Mat::zeros(m, if thin { size } else { m });
 		let mut V = Mat::zeros(n, if thin { size } else { n });
 		let mut S = Diag::zeros(size);
-		let compute = if thin {
-			ComputeSvdVectors::Thin
-		} else {
-			ComputeSvdVectors::Full
-		};
 		linalg::svd::svd(
 			A,
 			S.as_mut(),
 			Some(U.as_mut()),
 			Some(V.as_mut()),
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(linalg::svd::svd_scratch::<T>(
-				m,
-				n,
-				compute,
-				compute,
-				par_shape,
-				default(),
-			))),
+			stack,
 			default(),
 		)?;
 		if conj == Conj::Yes {
@@ -1872,6 +2144,17 @@ impl<T: ComplexField> Svd<T> {
 	}
 }
 impl<T: ComplexField> SelfAdjointEigen<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(dim: usize, par: ParShape) -> StackReq {
+		linalg::evd::self_adjoint_evd_scratch::<T>(
+			dim,
+			linalg::evd::ComputeEigenvectors::Yes,
+			par,
+			default(),
+		)
+	}
+
 	/// returns the eigendecomposition of $A$, assuming it is self-adjoint
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = T>>(
@@ -1880,12 +2163,29 @@ impl<T: ComplexField> SelfAdjointEigen<T> {
 		par: Par<'_>,
 	) -> Result<Self, EvdError> {
 		assert!(A.nrows() == A.ncols());
+		let mut mem = MemBuffer::new(Self::new_scratch(A.nrows(), par.shape()));
+		Self::new_with_scratch(A, side, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the eigendecomposition of $A$, assuming it is self-adjoint,
+	/// using `stack` for temporary workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = T>>(
+		A: MatRef<'_, C>,
+		side: Side,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, EvdError> {
+		assert!(A.nrows() == A.ncols());
 		match side {
-			Side::Lower => Self::new_imp(A.canonical(), Conj::get::<C>(), par),
+			Side::Lower => {
+				Self::new_imp(A.canonical(), Conj::get::<C>(), par, stack)
+			},
 			Side::Upper => Self::new_imp(
 				A.adjoint().canonical(),
 				Conj::get::<C::Conj>(),
 				par,
+				stack,
 			),
 		}
 	}
@@ -1895,9 +2195,11 @@ impl<T: ComplexField> SelfAdjointEigen<T> {
 		A: MatRef<'_, T>,
 		conj: Conj,
 		mut par: Par<'_>,
+		stack: &mut MemStack,
 	) -> Result<Self, EvdError> {
 		let par_shape = par.shape();
 		let n = A.nrows();
+		assert!(stack.can_hold(Self::new_scratch(n, par_shape)));
 		let mut U = Mat::zeros(n, n);
 		let mut S = Diag::zeros(n);
 		linalg::evd::self_adjoint_evd(
@@ -1905,14 +2207,7 @@ impl<T: ComplexField> SelfAdjointEigen<T> {
 			S.as_mut(),
 			Some(U.as_mut()),
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(
-				linalg::evd::self_adjoint_evd_scratch::<T>(
-					n,
-					linalg::evd::ComputeEigenvectors::Yes,
-					par_shape,
-					default(),
-				),
-			)),
+			stack,
 			default(),
 		)?;
 		if conj == Conj::Yes {
@@ -1990,6 +2285,35 @@ fn real_to_cplx<T: RealField>(
 	}
 }
 impl<T: RealField> Eigen<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(dim: usize, par: ParShape) -> StackReq {
+		linalg::evd::evd_scratch::<Complex<T>>(
+			dim,
+			linalg::evd::ComputeEigenvectors::No,
+			linalg::evd::ComputeEigenvectors::Yes,
+			par,
+			default(),
+		)
+	}
+
+	/// returns the layout of the workspace required by
+	/// [`Self::new_from_real_with_scratch`]
+	pub fn new_from_real_scratch(dim: usize, par: ParShape) -> StackReq {
+		StackReq::all_of(&[
+			linalg::temp_mat_scratch::<T>(dim, dim),
+			linalg::temp_mat_scratch::<T>(dim, 1),
+			linalg::temp_mat_scratch::<T>(dim, 1),
+			linalg::evd::evd_scratch::<T>(
+				dim,
+				linalg::evd::ComputeEigenvectors::No,
+				linalg::evd::ComputeEigenvectors::Yes,
+				par,
+				default(),
+			),
+		])
+	}
+
 	/// returns the eigendecomposition of $A$
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = Complex<T>>>(
@@ -1997,35 +2321,62 @@ impl<T: RealField> Eigen<T> {
 		par: Par<'_>,
 	) -> Result<Self, EvdError> {
 		assert!(A.nrows() == A.ncols());
-		Self::new_imp(A.canonical(), Conj::get::<C>(), par)
+		let mut mem = MemBuffer::new(Self::new_scratch(A.nrows(), par.shape()));
+		Self::new_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the eigendecomposition of $A$, using `stack` for temporary
+	/// workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = Complex<T>>>(
+		A: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, EvdError> {
+		assert!(A.nrows() == A.ncols());
+		Self::new_imp(A.canonical(), Conj::get::<C>(), par, stack)
 	}
 
 	/// returns the eigendecomposition of $A$
 	#[track_caller]
 	pub fn new_from_real(
 		A: MatRef<'_, T>,
+		par: Par<'_>,
+	) -> Result<Self, EvdError> {
+		assert!(A.nrows() == A.ncols());
+		let mut mem = MemBuffer::new(Self::new_from_real_scratch(
+			A.nrows(),
+			par.shape(),
+		));
+		Self::new_from_real_with_scratch(A, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the eigendecomposition of $A$, using `stack` for temporary
+	/// workspace
+	#[track_caller]
+	pub fn new_from_real_with_scratch(
+		A: MatRef<'_, T>,
 		mut par: Par<'_>,
+		stack: &mut MemStack,
 	) -> Result<Self, EvdError> {
 		assert!(A.nrows() == A.ncols());
 		let par_shape = par.shape();
 		let n = A.nrows();
-		let mut U_real = Mat::zeros(n, n);
-		let mut S_re = Diag::zeros(n);
-		let mut S_im = Diag::zeros(n);
+		assert!(stack.can_hold(Self::new_from_real_scratch(n, par_shape)));
+		let (mut U_real, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut S_re, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
+		let (mut S_im, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
+		let mut U_real = U_real.as_mat_mut();
+		let mut S_re = S_re.as_mat_mut().col_mut(0).as_diagonal_mut();
+		let mut S_im = S_im.as_mat_mut().col_mut(0).as_diagonal_mut();
 		linalg::evd::evd_real(
 			A,
-			S_re.as_mut(),
-			S_im.as_mut(),
+			S_re.rb_mut(),
+			S_im.rb_mut(),
 			None,
-			Some(U_real.as_mut()),
+			Some(U_real.rb_mut()),
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(linalg::evd::evd_scratch::<T>(
-				n,
-				linalg::evd::ComputeEigenvectors::No,
-				linalg::evd::ComputeEigenvectors::Yes,
-				par_shape,
-				default(),
-			))),
+			stack,
 			default(),
 		)?;
 		let mut U = Mat::zeros(n, n);
@@ -2033,20 +2384,23 @@ impl<T: RealField> Eigen<T> {
 		real_to_cplx(
 			U.as_mut(),
 			S.as_mut(),
-			U_real.as_ref(),
-			S_re.as_ref(),
-			S_im.as_ref(),
+			U_real.rb(),
+			S_re.rb(),
+			S_im.rb(),
 		);
 		Ok(Self { U, S })
 	}
 
+	#[track_caller]
 	fn new_imp(
 		A: MatRef<'_, Complex<T>>,
 		conj: Conj,
 		mut par: Par<'_>,
+		stack: &mut MemStack,
 	) -> Result<Self, EvdError> {
 		let par_shape = par.shape();
 		let n = A.nrows();
+		assert!(stack.can_hold(Self::new_scratch(n, par_shape)));
 		let mut U = Mat::zeros(n, n);
 		let mut S = Diag::zeros(n);
 		linalg::evd::evd_cplx(
@@ -2055,15 +2409,7 @@ impl<T: RealField> Eigen<T> {
 			None,
 			Some(U.as_mut()),
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(linalg::evd::evd_scratch::<
-				Complex<T>,
-			>(
-				n,
-				linalg::evd::ComputeEigenvectors::No,
-				linalg::evd::ComputeEigenvectors::Yes,
-				par_shape,
-				default(),
-			))),
+			stack,
 			default(),
 		)?;
 		if conj == Conj::Yes {
@@ -2084,6 +2430,42 @@ impl<T: RealField> Eigen<T> {
 	}
 }
 impl<T: RealField> GeneralizedEigen<T> {
+	/// returns the layout of the workspace required by
+	/// [`Self::new_with_scratch`]
+	pub fn new_scratch(dim: usize, par: ParShape) -> StackReq {
+		StackReq::all_of(&[
+			linalg::temp_mat_scratch::<Complex<T>>(dim, dim),
+			linalg::temp_mat_scratch::<Complex<T>>(dim, dim),
+			linalg::gevd::gevd_scratch::<Complex<T>>(
+				dim,
+				linalg::evd::ComputeEigenvectors::No,
+				linalg::evd::ComputeEigenvectors::Yes,
+				par,
+				default(),
+			),
+		])
+	}
+
+	/// returns the layout of the workspace required by
+	/// [`Self::new_from_real_with_scratch`]
+	pub fn new_from_real_scratch(dim: usize, par: ParShape) -> StackReq {
+		StackReq::all_of(&[
+			linalg::temp_mat_scratch::<T>(dim, dim),
+			linalg::temp_mat_scratch::<T>(dim, dim),
+			linalg::temp_mat_scratch::<T>(dim, dim),
+			linalg::temp_mat_scratch::<T>(dim, 1),
+			linalg::temp_mat_scratch::<T>(dim, 1),
+			linalg::temp_mat_scratch::<T>(dim, 1),
+			linalg::gevd::gevd_scratch::<T>(
+				dim,
+				linalg::evd::ComputeEigenvectors::No,
+				linalg::evd::ComputeEigenvectors::Yes,
+				par,
+				default(),
+			),
+		])
+	}
+
 	/// returns the generalized eigendecomposition of $(A, B)$
 	#[track_caller]
 	pub fn new<C: Conjugate<Canonical = Complex<T>>>(
@@ -2098,7 +2480,27 @@ impl<T: RealField> GeneralizedEigen<T> {
 			B.nrows() == n,
 			B.ncols() == n
 		));
-		Self::new_imp(A.canonical(), B.canonical(), Conj::get::<C>(), par)
+		let mut mem = MemBuffer::new(Self::new_scratch(n, par.shape()));
+		Self::new_with_scratch(A, B, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the generalized eigendecomposition of $(A, B)$, using `stack`
+	/// for temporary workspace
+	#[track_caller]
+	pub fn new_with_scratch<C: Conjugate<Canonical = Complex<T>>>(
+		A: MatRef<'_, C>,
+		B: MatRef<'_, C>,
+		par: Par<'_>,
+		stack: &mut MemStack,
+	) -> Result<Self, GevdError> {
+		let n = A.nrows();
+		assert!(all(
+			A.nrows() == n,
+			A.ncols() == n,
+			B.nrows() == n,
+			B.ncols() == n
+		));
+		Self::new_imp(A.canonical(), B.canonical(), Conj::get::<C>(), par, stack)
 	}
 
 	/// returns the generalized eigendecomposition of $(A, B)$
@@ -2106,7 +2508,28 @@ impl<T: RealField> GeneralizedEigen<T> {
 	pub fn new_from_real(
 		A: MatRef<'_, T>,
 		B: MatRef<'_, T>,
+		par: Par<'_>,
+	) -> Result<Self, GevdError> {
+		let n = A.nrows();
+		assert!(all(
+			A.nrows() == n,
+			A.ncols() == n,
+			B.nrows() == n,
+			B.ncols() == n
+		));
+		let mut mem =
+			MemBuffer::new(Self::new_from_real_scratch(n, par.shape()));
+		Self::new_from_real_with_scratch(A, B, par, MemStack::new(&mut mem))
+	}
+
+	/// returns the generalized eigendecomposition of $(A, B)$, using `stack`
+	/// for temporary workspace
+	#[track_caller]
+	pub fn new_from_real_with_scratch(
+		A: MatRef<'_, T>,
+		B: MatRef<'_, T>,
 		mut par: Par<'_>,
+		stack: &mut MemStack,
 	) -> Result<Self, GevdError> {
 		let n = A.nrows();
 		assert!(all(
@@ -2116,75 +2539,81 @@ impl<T: RealField> GeneralizedEigen<T> {
 			B.ncols() == n
 		));
 		let par_shape = par.shape();
-		let mut U_real = Mat::zeros(n, n);
-		let mut S_re = Diag::zeros(n);
-		let mut S_im = Diag::zeros(n);
-		let mut S_b = Diag::zeros(n);
-		let A = &mut A.cloned();
-		let B = &mut B.cloned();
+		assert!(stack.can_hold(Self::new_from_real_scratch(n, par_shape)));
+		let (mut A_work, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut B_work, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut U_real, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut S_re, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
+		let (mut S_im, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
+		let (mut S_b_real, stack) =
+			linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
+		let mut A_work = A_work.as_mat_mut();
+		let mut B_work = B_work.as_mat_mut();
+		let mut U_real = U_real.as_mat_mut();
+		let mut S_re = S_re.as_mat_mut().col_mut(0).as_diagonal_mut();
+		let mut S_im = S_im.as_mat_mut().col_mut(0).as_diagonal_mut();
+		let mut S_b_real = S_b_real.as_mat_mut().col_mut(0).as_diagonal_mut();
+		A_work.copy_from(A);
+		B_work.copy_from(B);
 		linalg::gevd::gevd_real(
-			A.as_mut(),
-			B.as_mut(),
-			S_re.as_mut(),
-			S_im.as_mut(),
-			S_b.as_mut(),
+			A_work.rb_mut(),
+			B_work.rb_mut(),
+			S_re.rb_mut(),
+			S_im.rb_mut(),
+			S_b_real.rb_mut(),
 			None,
-			Some(U_real.as_mut()),
+			Some(U_real.rb_mut()),
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(
-				linalg::gevd::gevd_scratch::<T>(
-					n,
-					linalg::evd::ComputeEigenvectors::No,
-					linalg::evd::ComputeEigenvectors::Yes,
-					par_shape,
-					default(),
-				),
-			)),
+			stack,
 			default(),
 		)?;
 		let mut U = Mat::zeros(n, n);
 		let mut S_a = Diag::zeros(n);
-		let S_b = zip!(&S_b).map(|unzip!(x)| Complex::new(x.clone(), zero()));
+		let mut S_b = Diag::zeros(n);
+		for i in 0..n {
+			S_b[i] = Complex::new(S_b_real[i].clone(), zero());
+		}
 		real_to_cplx(
 			U.as_mut(),
 			S_a.as_mut(),
-			U_real.as_ref(),
-			S_re.as_ref(),
-			S_im.as_ref(),
+			U_real.rb(),
+			S_re.rb(),
+			S_im.rb(),
 		);
 		Ok(Self { U, S_a, S_b })
 	}
 
+	#[track_caller]
 	fn new_imp(
 		A: MatRef<'_, Complex<T>>,
 		B: MatRef<'_, Complex<T>>,
 		conj: Conj,
 		mut par: Par<'_>,
+		stack: &mut MemStack,
 	) -> Result<Self, GevdError> {
 		let par_shape = par.shape();
 		let n = A.nrows();
+		assert!(stack.can_hold(Self::new_scratch(n, par_shape)));
+		let (mut A_work, stack) =
+			linalg::temp_mat_zeroed::<Complex<T>, _, _>(n, n, stack);
+		let (mut B_work, stack) =
+			linalg::temp_mat_zeroed::<Complex<T>, _, _>(n, n, stack);
+		let mut A_work = A_work.as_mat_mut();
+		let mut B_work = B_work.as_mat_mut();
+		A_work.copy_from(A);
+		B_work.copy_from(B);
 		let mut U = Mat::zeros(n, n);
 		let mut S_a = Diag::zeros(n);
 		let mut S_b = Diag::zeros(n);
-		let A = &mut A.cloned();
-		let B = &mut B.cloned();
 		linalg::gevd::gevd_cplx(
-			A.as_mut(),
-			B.as_mut(),
+			A_work.rb_mut(),
+			B_work.rb_mut(),
 			S_a.as_mut(),
 			S_b.as_mut(),
 			None,
 			Some(U.as_mut()),
 			par.reborrow(),
-			MemStack::new(&mut MemBuffer::new(linalg::gevd::gevd_scratch::<
-				Complex<T>,
-			>(
-				n,
-				linalg::evd::ComputeEigenvectors::No,
-				linalg::evd::ComputeEigenvectors::Yes,
-				par_shape,
-				default(),
-			))),
+			stack,
 			default(),
 		)?;
 		if conj == Conj::Yes {
