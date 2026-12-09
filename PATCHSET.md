@@ -26,6 +26,17 @@ upstream `faer`.
 
 ## Pending public API extension
 
+- EXPERIMENT: caller-provided scratch for owning dense constructors in
+  `linalg::solvers` ([#121](https://github.com/tensor4all/colmat-rs/issues/121)).
+  Adds additive `new_scratch` / `new_with_scratch` (plus `new_thin_scratch` /
+  `new_thin_with_scratch` on `Svd`, `factor_into_scratch` /
+  `factor_into_with_scratch` on `PartialPivLu`, and `new_from_real_scratch` /
+  `new_from_real_with_scratch` on `Eigen` and `GeneralizedEigen`). Canonical
+  `new` constructors stay unchanged and delegate to the scratch-accepting path
+  so both share one implementation; capacity is checked before owning output
+  allocation. Scope is allocation-only (no timing/scaling claim). Evidence:
+  `faer/tests/owning_constructor_scratch.rs`.
+
 - EXPERIMENT: general banded LU with partial pivoting and reusable solves,
   `linalg::lu::banded` ([#351](https://github.com/tensor4all/colmat-rs/issues/351), PR 1).
   LAPACK packed storage for a square band, a typed singular-pivot error, and
