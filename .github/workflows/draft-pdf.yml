@@ -2,6 +2,10 @@ on:
   push:
     branches:
       - main
+    paths:
+      - paper.md
+      - paper.bib
+      - .github/workflows/draft-pdf.yml
 
 jobs:
   paper:
