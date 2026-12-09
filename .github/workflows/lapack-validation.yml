@@ -86,7 +86,7 @@ jobs:
     needs: validation
     # Only a run on `main` decides the state of `main`: a `workflow_dispatch` on a topic branch still
     # runs the lane and still fails its job, it just does not write to the daily issue (#384).
-    if: ${{ always() && startsWith(github.ref, 'refs/heads/main') && (needs.validation.result == 'failure' || needs.validation.result == 'cancelled') }}
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.validation.result == 'failure' || needs.validation.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:

@@ -135,6 +135,29 @@ test('an empty family summary names the failing non-family checks from the artif
   assert.match(body, /target\/lapack-validation\/\{qz-recursive,strict-triangle,lu-team-path\}\.log/);
 });
 
+// A per-family log carries `test ... FAILED` lines as well; those names are the family scan's
+// (from `summary.json`), and listing them again as non-family checks would mislabel them (#384).
+test('a family log is not scanned for non-family names', async t => {
+  const name = 'linalg::lu::f64::family_only_case';
+  const dir = artifact({
+    'lapack-validation-aarch64-ubuntu-24.04-arm-7-1/lu.log': log(name),
+    'lapack-validation-aarch64-ubuntu-24.04-arm-7-1/qz-recursive.log': log('linalg::qz::real::non_family_case'),
+    'lapack-validation-aarch64-ubuntu-24.04-arm-7-1/summary.json': JSON.stringify({
+      unexpected: [{test: name, family: 'lu'}], stale: [],
+    }),
+  });
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const {calls, args} = fixture({missing: true});
+  await report({...args, artifactLogsDir: dir});
+  const body = calls.at(-1)[1].body;
+  assert.match(body, /New failures \(not listed in scripts\/lapack-known-failures\.json\):/);
+  assert.match(body, new RegExp(`lu: ${name}`));
+  assert.match(body, /Failing non-family checks \(read from the artifact logs\):/);
+  assert.match(body, /linalg::qz::real::non_family_case/);
+  // named once, by the family scan, and not again per host or per log
+  assert.equal(body.split(name).length - 1, 1);
+});
+
 test('without the artifact the body still says where the names are', async () => {
   const {calls, args} = fixture({missing: true});
   await report({...args, artifactLogs: 'target/lapack-validation/lu-team-path.log'});

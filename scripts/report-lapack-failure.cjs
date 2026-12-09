@@ -8,9 +8,14 @@ const MAX_LISTED = 20;
 // libtest's per-check line, e.g. `test linalg::lu::lapack::f32::foo ... FAILED`.
 const FAILED_CHECK = /^test (\S+) \.\.\. FAILED$/;
 
-/** Every `*.log` under `dir`, recursively, sorted; an unreadable or absent `dir` yields nothing. */
-function logsUnder(dir) {
-  return collect(dir, name => name.endsWith('.log'));
+// The non-family `cargo test` steps of the lanes and the logs they write (`target/lapack-validation/`).
+// A family failure is `summary.json`'s to name; the per-family logs carry `test ... FAILED` lines too,
+// so scanning them here would count a family failure twice (tensor4all/colmat-rs#384).
+const NON_FAMILY_LOGS = ['qz-recursive.log', 'strict-triangle.log', 'lu-team-path.log'];
+
+/** The non-family step logs under `dir`, recursively, sorted; an unreadable or absent `dir` yields nothing. */
+function nonFamilyLogsUnder(dir) {
+  return collect(dir, name => NON_FAMILY_LOGS.includes(name));
 }
 
 /** Every `summary.json` under `dir`, recursively, sorted. */
@@ -53,7 +58,7 @@ function read(file) {
  */
 function nonFamilyChecks(dir) {
   const names = new Set();
-  for (const file of logsUnder(dir)) {
+  for (const file of nonFamilyLogsUnder(dir)) {
     for (const line of read(file).split('\n')) {
       const found = FAILED_CHECK.exec(line.trimEnd());
       if (found) names.add(found[1]);
