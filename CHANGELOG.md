@@ -1,6 +1,7 @@
-# Unreleased
+# colmat 0.35.0 (tensor4all fork; with colmat-traits 0.26.0)
 
 Numbers are tensor4all/colmat-rs issues or PRs.
+`colmat-traits` 0.26.0: `RealField::mul_add_impl` (#198) plus complex mask wrapping-address (#250) and complex `sqrt`/`recip` range-limit (#252) fixes.
 
 ## Build
 
