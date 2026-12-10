@@ -26,6 +26,20 @@ upstream `faer`.
 
 ## Pending public API extension
 
+- EXPERIMENT: `?gees`-shaped Schur driver (`linalg::evd::{schur_scratch,
+  schur_real, schur_cplx, SchurDecompParams}`,
+  [#345](https://github.com/tensor4all/colmat-rs/issues/345), PR 1 of 2).
+  Reuses the private `schur_form` / `schur_form_scratch` helper (moved from
+  `evd::sylvester` into `evd`), applies `geev_scaling` before Hessenberg
+  reduction and undoes it on `T` and the eigenvalues (`Z` stays
+  orthogonal/unitary), and routes `bartels_stewart` (`sylvester`,
+  `continuous_lyapunov`) through the same helper. Covers `f32`/`f64`/`c32`/`c64`
+  with zero per-call heap allocation; leaves `hessenberg_in_place`,
+  `hessenberg_schur_*`, and `EvdParams` unchanged. Evidence:
+  `faer/tests/public_schur.rs`, `faer/tests/schur_no_alloc.rs`, and scaled
+  Sylvester/Lyapunov test `p24_scaled_sylvester_and_lyapunov` in
+  `faer/tests/sylvester.rs`.
+
 - EXPERIMENT: caller-provided scratch for owning dense constructors in
   `linalg::solvers` ([#121](https://github.com/tensor4all/colmat-rs/issues/121)).
   Adds additive `new_scratch` / `new_with_scratch` (plus `new_thin_scratch` /

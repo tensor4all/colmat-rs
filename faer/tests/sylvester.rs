@@ -1433,3 +1433,64 @@ fn p23<T: Scalar>() {
 fn p23_real_lyapunov_with_complex_eigenvalues() {
 	each!(p23());
 }
+
+/// P24: colmat-rs#345: `bartels_stewart` routes through the shared `schur_form`
+/// with `geev_scaling`, so `sylvester` and `continuous_lyapunov` stay accurate
+/// at extreme power-of-two scales (including `2^-960` for 64-bit, where
+/// unscaled Schur previously failed with ~1e-4 relative error).
+fn p24<T: Scalar>(exps: &[i32]) {
+	let n = 6;
+	let a0 = shifted::<T>(n, 71);
+	let b0 = shifted::<T>(n, 72);
+	let c0 = rnd::<T>(n, n, 73);
+	let q0 = Mat::<T>::from_fn(n, n, |i, j| {
+		let re = sample(i.min(j), i.max(j)) + if i == j { 0.5 } else { 0.0 };
+		let im = if i == j {
+			0.0
+		} else if i < j {
+			0.2 * sample(i, j + 1)
+		} else {
+			-0.2 * sample(j, i + 1)
+		};
+		T::make(re, im)
+	});
+
+	for &exp in exps {
+		let s = 2.0f64.powi(exp);
+		let scale = |m: &Mat<T>| {
+			Mat::<T>::from_fn(m.nrows(), m.ncols(), |i, j| {
+				let (re, im) = m[(i, j)].parts();
+				T::make(re * s, im * s)
+			})
+		};
+		let a = scale(&a0);
+		let b = scale(&b0);
+		let c = scale(&c0);
+		let q = scale(&q0);
+
+		let x_syl = sylv(&a, &b, &c);
+		assert_residual(
+			a0.as_ref(),
+			b0.as_ref(),
+			x_syl.as_ref(),
+			c0.as_ref(),
+			&format!("scaled sylvester s=2^{exp}"),
+		);
+
+		let x_lyap = lyap(&a, &q);
+		assert_residual(
+			a0.as_ref(),
+			adj(a0.as_ref()).as_ref(),
+			x_lyap.as_ref(),
+			q0.as_ref(),
+			&format!("scaled continuous_lyapunov s=2^{exp}"),
+		);
+	}
+}
+#[test]
+fn p24_scaled_sylvester_and_lyapunov() {
+	p24::<f64>(&[-960, -500, 500, 960]);
+	p24::<c64>(&[-960, -500, 500, 960]);
+	p24::<f32>(&[-90, -50, 50, 90]);
+	p24::<c32>(&[-90, -50, 50, 90]);
+}

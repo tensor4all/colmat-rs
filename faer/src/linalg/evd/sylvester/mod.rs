@@ -18,9 +18,10 @@
 //! (quasi-triangular for real input) problem with the kernels
 //! [`sylvester_from_schur_real`] and [`sylvester_from_schur_cplx`], which
 //! mirror LAPACK's `?TRSYL` and `?TRSYL3`, and transform back.
+use super::{SchurDecompParams, schur_form, schur_form_scratch};
 use crate::internal_prelude::*;
 use linalg::evd::hessenberg::HessenbergParams;
-use linalg::evd::schur::{self, SchurParams};
+use linalg::evd::schur::SchurParams;
 
 pub(crate) mod laln2;
 pub(crate) mod larmm;
@@ -506,119 +507,12 @@ pub(crate) fn div_real<T: ComplexField>(x: &T, s: &T::Real) -> T {
 	}
 }
 
-fn householder_block_size<T: ComplexField>(n: usize) -> usize {
-	linalg::qr::no_pivoting::factor::recommended_block_size::<T>(n - 1, n - 1)
-}
-
-/// the workspace of [`schur_form`] for an `n x n` matrix
-fn schur_form_scratch<T: ComplexField>(
-	n: usize,
-	par: ParShape,
-	params: &SylvesterParams,
-) -> StackReq {
-	if n == 0 {
-		return StackReq::EMPTY;
+fn schur_params(params: &SylvesterParams) -> SchurDecompParams {
+	SchurDecompParams {
+		hessenberg: params.hessenberg,
+		schur: params.schur,
+		non_exhaustive: NonExhaustive(()),
 	}
-	let bs = householder_block_size::<T>(n);
-	// `schur_form` takes the `bs x (n - 1)` block of the `n - 1` reflectors
-	let householder = temp_mat_scratch::<T>(bs, n - 1);
-	let apply = linalg::householder::apply_block_householder_sequence_on_the_right_in_place_scratch::<T>(n - 1, bs, n - 1);
-	StackReq::any_of(&[
-		householder.and(
-			linalg::evd::hessenberg::hessenberg_in_place_scratch::<T>(
-				n,
-				bs,
-				par,
-				params.hessenberg.into(),
-			)
-			.or(apply),
-		),
-		linalg::evd::schur::multishift_qr_scratch::<T>(
-			n,
-			n,
-			true,
-			true,
-			par,
-			params.schur,
-		),
-	])
-}
-
-/// overwrites `H` (a copy of the input) with its real (complex) Schur form and
-/// sets `Z` to the Schur vectors, as `evd` does; `s` and `s_im` receive the
-/// eigenvalues
-#[allow(clippy::missing_transmute_annotations)] // the cast reinterprets the view scalar type in the `IS_REAL` branch; both sides spelled out would repeat the view type
-fn schur_form<T: ComplexField>(
-	mut H: MatMut<'_, T>,
-	mut Z: MatMut<'_, T>,
-	mut s: ColMut<'_, T>,
-	mut s_im: Option<ColMut<'_, T>>,
-	mut par: Par,
-	stack: &mut MemStack,
-	params: &SylvesterParams,
-) -> Result<(), SylvesterError> {
-	let n = H.nrows();
-	let bs = householder_block_size::<T>(n);
-	{
-		let (mut householder, stack) =
-			unsafe { temp_mat_uninit::<T, _, _>(bs, n - 1, stack) };
-		let mut householder = householder.as_mat_mut();
-		linalg::evd::hessenberg::hessenberg_in_place(
-			H.rb_mut(),
-			householder.rb_mut(),
-			par.reborrow(),
-			stack,
-			params.hessenberg.into(),
-		);
-		Z.fill(zero());
-		Z.rb_mut().diagonal_mut().fill(one());
-		linalg::householder::apply_block_householder_sequence_on_the_right_in_place_with_conj(
-			H.rb().submatrix(1, 0, n - 1, n - 1),
-			householder.rb(),
-			Conj::No,
-			Z.rb_mut().submatrix_mut(1, 1, n - 1, n - 1),
-			par.reborrow(),
-			stack,
-		);
-		for j in 0..n {
-			for i in j + 2..n {
-				H[(i, j)] = zero();
-			}
-		}
-	}
-	if const { T::IS_REAL } {
-		let (info, _, _) = schur::real_schur::multishift_qr::<T::Real>(
-			true,
-			unsafe { core::mem::transmute(H.rb_mut()) },
-			unsafe { core::mem::transmute(Some(Z.rb_mut())) },
-			unsafe { core::mem::transmute(s.rb_mut()) },
-			unsafe { core::mem::transmute(s_im.rb_mut().unwrap()) },
-			0,
-			n,
-			par.reborrow(),
-			stack,
-			params.schur,
-		);
-		if info != 0 {
-			return Err(SylvesterError::NoConvergence);
-		}
-	} else {
-		let (info, _, _) = schur::complex_schur::multishift_qr::<T>(
-			true,
-			H.rb_mut(),
-			Some(Z.rb_mut()),
-			s.rb_mut(),
-			0,
-			n,
-			par.reborrow(),
-			stack,
-			params.schur,
-		);
-		if info != 0 {
-			return Err(SylvesterError::NoConvergence);
-		}
-	}
-	Ok(())
 }
 
 /// the workspace of [`bartels_stewart`]: `A` is `m x m`; `B` is `n x n`, or `A`
@@ -636,6 +530,7 @@ fn driver_scratch<T: ComplexField>(
 	// the Schur form and vectors of `B` are not kept in the Lyapunov case
 	let nb = if lyapunov { 0 } else { n };
 	let eig_cols = if T::IS_REAL { 2 } else { 1 };
+	let sp = schur_params(params);
 	StackReq::all_of(&[
 		temp_mat_scratch::<T>(m, m),
 		temp_mat_scratch::<T>(m, m),
@@ -644,8 +539,8 @@ fn driver_scratch<T: ComplexField>(
 		temp_mat_scratch::<T>(m, n),
 		temp_mat_scratch::<T>(Ord::max(m, nb), eig_cols),
 		StackReq::any_of(&[
-			schur_form_scratch::<T>(m, par, params),
-			schur_form_scratch::<T>(nb, par, params),
+			schur_form_scratch::<T>(m, true, par, &sp),
+			schur_form_scratch::<T>(nb, true, par, &sp),
 			sylvester_from_schur_scratch::<T>(
 				m,
 				n,
@@ -746,6 +641,7 @@ fn bartels_stewart<T: ComplexField>(
 	let mut eig = eig.as_mat_mut();
 
 	// Schur forms: A = Ua Ta Ua^H, B = Vb Tb Vb^H
+	let sp = schur_params(params);
 	{
 		let (s, s_im) = eig.rb_mut().subrows_mut(0, m).split_at_col_mut(1);
 		let s_im = if T::IS_REAL {
@@ -756,13 +652,14 @@ fn bartels_stewart<T: ComplexField>(
 		Ta.copy_from(A);
 		schur_form(
 			Ta.rb_mut(),
-			Ua.rb_mut(),
+			Some(Ua.rb_mut()),
 			s.col_mut(0),
 			s_im,
 			par.reborrow(),
 			stack,
-			params,
-		)?;
+			&sp,
+		)
+		.map_err(|_| SylvesterError::NoConvergence)?;
 	}
 	if let Some(B) = B {
 		let (s, s_im) = eig.rb_mut().subrows_mut(0, n).split_at_col_mut(1);
@@ -774,13 +671,14 @@ fn bartels_stewart<T: ComplexField>(
 		Tb.copy_from(B);
 		schur_form(
 			Tb.rb_mut(),
-			Vb.rb_mut(),
+			Some(Vb.rb_mut()),
 			s.col_mut(0),
 			s_im,
 			par.reborrow(),
 			stack,
-			params,
-		)?;
+			&sp,
+		)
+		.map_err(|_| SylvesterError::NoConvergence)?;
 	}
 	let V = if lyapunov { Ua.rb() } else { Vb.rb() };
 

@@ -42,7 +42,7 @@ type, so one Rust function serves all four where the algorithm applies to comple
 | `?lasq1` | Values-only real bidiagonal dqds | `bidiagonal_dqds` and `bidiagonal_dqds_scratch`; error rollback is supported, LAPACK iteration codes/intermediate qd factors are not | `faer/src/linalg/svd/mod.rs`, public dqds contract |
 | `?geev` | Nonsymmetric eigenproblem | `MatRef::eigen(par)` | `faer/src/linalg/solvers.rs:805` |
 | `?ggev` | Generalized nonsymmetric eigenproblem | `MatRef::generalized_eigen(b, par)` | `faer/src/linalg/solvers.rs:795` |
-| `?gees` | Schur factorization | `multishift_qr` (real and complex) | `faer/src/linalg/evd/schur/real_schur.rs:2427`, `faer/src/linalg/evd/schur/complex_schur.rs:643` |
+| `?gees` | Schur factorization | `schur_real`, `schur_cplx`, `schur_scratch` (with `SchurDecompParams`) | `faer/src/linalg/evd/mod.rs:2216`, `:2291`, `:2157` |
 | `?trevc` | Eigenvectors from a Schur form | `eigenvectors_from_schur_real`, `eigenvectors_from_schur_cplx` | `faer/src/linalg/evd/mod.rs:1797`, `:1866` |
 | `?tgevc` | Eigenvectors from a generalized Schur form | `gevd_from_schur_real`, `gevd_from_schur_cplx` | `faer/src/linalg/gevd/mod.rs:2135`, `:2212` |
 | `?trtri` | Triangular inverse | `invert_lower_triangular`, `invert_upper_triangular` | `faer/src/linalg/triangular_inverse.rs:171`, `:216` |
