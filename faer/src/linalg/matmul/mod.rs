@@ -1750,12 +1750,23 @@ fn matmul_uninit_imp<T: ComplexField>(
 		fill_zero();
 		return;
 	}
-	if m == 1 {
-		// `matmul_imp` sends a one-row product to its `matvec_*` kernels. The x86 native block
-		// below would run its full GEMM kernel instead, which is 2.2x slower and accumulates in
-		// a different order (tensor4all/faer#200). Initialize the O(n) destination and take the
-		// same route; its prior contents are still never read, and a non-x86 target already
-		// reaches this path through the native fallback below.
+	// Route a one-column product whose lhs is row-major (column stride +-1, row stride not +-1)
+	// and whose rhs is contiguous in the matching direction to `matmul_imp`'s `matvec_rowmajor`
+	// kernel (tensor4all/tenferro-rs#3039). The x86 native block below would run its full GEMM
+	// kernel instead, which is 2-3x slower and accumulates in a different order than the
+	// transposed `m == 1` path. Column-major `n == 1` (`lhs.row_stride()` in `{1, -1}`) stays
+	// on `private_gemm_x86`, as decided in tensor4all/faer#200.
+	let rowmajor_matvec = n == 1
+		&& !matches!(lhs.row_stride(), 1 | -1)
+		&& matches!(lhs.col_stride(), 1 | -1)
+		&& rhs.row_stride() == lhs.col_stride();
+	if m == 1 || rowmajor_matvec {
+		// `matmul_imp` sends a one-row product (and a row-major one-column product) to its
+		// `matvec_*` kernels. The x86 native block below would run its full GEMM kernel instead,
+		// which is 2-3x slower and accumulates in a different order (tensor4all/faer#200,
+		// tensor4all/tenferro-rs#3039). Initialize the O(m + n) destination and take the same
+		// route; its prior contents are still never read, and a non-x86 target already reaches
+		// this path through the native fallback below.
 		fill_zero();
 		// SAFETY: `fill_zero` wrote every logical element, so the destination is initialized.
 		let dst = unsafe {
@@ -2569,6 +2580,274 @@ mod tests {
 						"{m}x{k}x{n} c64 ({i}, {j}) im"
 					);
 				}
+			}
+		}
+	}
+
+	/// A row-major-lhs `n == 1` product (`O^T x`) must route through `matvec_rowmajor` and be
+	/// bitwise identical to both the vector-first `m == 1` path (`x^T O`) and the `Accum::Replace`
+	/// entry (tensor4all/tenferro-rs#3039).
+	#[test]
+	fn test_matmul_with_conj_uninit_rowmajor_matvec_matches_vector_first_bits()
+	{
+		let val_f64 = |i: usize, j: usize| {
+			let x =
+				(i.wrapping_mul(2_654_435_761).wrapping_add(j * 40_503)) % 1009;
+			x as f64 / 503.0 - 1.0
+		};
+		for &(c, s) in &[(141usize, 73usize), (64, 37)] {
+			let o = Mat::<f64>::from_fn(c, s, &val_f64);
+			let x = Mat::<f64>::from_fn(c, 1, |i, _| val_f64(i + 17, 31));
+			let ot = o.as_ref().transpose();
+			let xt = x.as_ref().transpose();
+			let mut replace = Mat::<f64>::zeros(s, 1);
+			matmul_with_conj(
+				replace.as_mut(),
+				Accum::Replace,
+				ot,
+				Conj::No,
+				x.as_ref(),
+				Conj::No,
+				1.0,
+				Par::Seq,
+			);
+			let mut mat_first_buf = alloc::vec![MaybeUninit::<f64>::uninit(); s];
+			let mat_first = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(
+					&mut mat_first_buf,
+					s,
+					1,
+				),
+				ot,
+				Conj::No,
+				x.as_ref(),
+				Conj::No,
+				1.0,
+				Par::Seq,
+			);
+			let mut vec_first_buf = alloc::vec![MaybeUninit::<f64>::uninit(); s];
+			let vec_first = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(
+					&mut vec_first_buf,
+					1,
+					s,
+				),
+				xt,
+				Conj::No,
+				o.as_ref(),
+				Conj::No,
+				1.0,
+				Par::Seq,
+			);
+			for i in 0..s {
+				::core::assert_eq!(
+					mat_first[(i, 0)].to_bits(),
+					vec_first[(0, i)].to_bits(),
+					"f64 ({c}, {s}) O^T x vs x^T O at {i}"
+				);
+				::core::assert_eq!(
+					mat_first[(i, 0)].to_bits(),
+					replace[(i, 0)].to_bits(),
+					"f64 ({c}, {s}) uninit vs replace at {i}"
+				);
+			}
+			// Negative stride pair (`lhs.col_stride() == -1`, `rhs.row_stride() == -1`)
+			// also routes to `matvec_rowmajor` and matches `Accum::Replace` bit-for-bit.
+			let mut rev_replace = Mat::<f64>::zeros(s, 1);
+			matmul_with_conj(
+				rev_replace.as_mut(),
+				Accum::Replace,
+				ot.reverse_cols(),
+				Conj::No,
+				x.as_ref().reverse_rows(),
+				Conj::No,
+				1.0,
+				Par::Seq,
+			);
+			let mut rev_buf = alloc::vec![MaybeUninit::<f64>::uninit(); s];
+			let rev_uninit = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(&mut rev_buf, s, 1),
+				ot.reverse_cols(),
+				Conj::No,
+				x.as_ref().reverse_rows(),
+				Conj::No,
+				1.0,
+				Par::Seq,
+			);
+			for i in 0..s {
+				::core::assert_eq!(
+					rev_uninit[(i, 0)].to_bits(),
+					rev_replace[(i, 0)].to_bits(),
+					"f64 ({c}, {s}) reversed strides at {i}"
+				);
+			}
+			// Column-major `n == 1` (`O y`) remains accurate.
+			let y = Mat::<f64>::from_fn(s, 1, |j, _| val_f64(j + 23, 41));
+			let mut oy_buf = alloc::vec![MaybeUninit::<f64>::uninit(); c];
+			let oy = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(&mut oy_buf, c, 1),
+				o.as_ref(),
+				Conj::No,
+				y.as_ref(),
+				Conj::No,
+				1.0,
+				Par::Seq,
+			);
+			for i in 0..c {
+				let mut ref_sum = 0.0f64;
+				for j in 0..s {
+					ref_sum += o[(i, j)] * y[(j, 0)];
+				}
+				::core::assert!(
+					(oy[(i, 0)] - ref_sum).abs() < 1e-12,
+					"f64 ({c}, {s}) col-major O y mismatch at {i}: {} vs {ref_sum}",
+					oy[(i, 0)]
+				);
+			}
+		}
+		for &(c, s) in &[(141usize, 73usize), (64, 37)] {
+			let o = Mat::<f32>::from_fn(c, s, |i, j| val_f64(i, j) as f32);
+			let x = Mat::<f32>::from_fn(c, 1, |i, _| val_f64(i + 17, 31) as f32);
+			let mut mat_first_buf = alloc::vec![MaybeUninit::<f32>::uninit(); s];
+			let mat_first = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(
+					&mut mat_first_buf,
+					s,
+					1,
+				),
+				o.as_ref().transpose(),
+				Conj::No,
+				x.as_ref(),
+				Conj::No,
+				1.0f32,
+				Par::Seq,
+			);
+			let mut vec_first_buf = alloc::vec![MaybeUninit::<f32>::uninit(); s];
+			let vec_first = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(
+					&mut vec_first_buf,
+					1,
+					s,
+				),
+				x.as_ref().transpose(),
+				Conj::No,
+				o.as_ref(),
+				Conj::No,
+				1.0f32,
+				Par::Seq,
+			);
+			for i in 0..s {
+				::core::assert_eq!(
+					mat_first[(i, 0)].to_bits(),
+					vec_first[(0, i)].to_bits(),
+					"f32 ({c}, {s}) O^T x vs x^T O at {i}"
+				);
+			}
+		}
+		let val_c64 = |i: usize, j: usize| {
+			let x =
+				(i.wrapping_mul(2_654_435_761).wrapping_add(j * 40_503)) % 1009;
+			c64::new(
+				x as f64 / 503.0 - 1.0,
+				((x * 7 + i) % 211) as f64 / 105.0 - 1.0,
+			)
+		};
+		for &(c, s) in &[(141usize, 73usize), (64, 37)] {
+			let o = Mat::<c64>::from_fn(c, s, &val_c64);
+			let x = Mat::<c64>::from_fn(c, 1, |i, _| val_c64(i + 17, 31));
+			for conj_o in [Conj::No, Conj::Yes] {
+				let mut mat_first_buf =
+					alloc::vec![MaybeUninit::<c64>::uninit(); s];
+				let mat_first = matmul_with_conj_uninit(
+					MatUninitMut::from_column_major_slice_mut(
+						&mut mat_first_buf,
+						s,
+						1,
+					),
+					o.as_ref().transpose(),
+					conj_o,
+					x.as_ref(),
+					Conj::No,
+					c64::new(1.0, 0.0),
+					Par::Seq,
+				);
+				let mut vec_first_buf =
+					alloc::vec![MaybeUninit::<c64>::uninit(); s];
+				let vec_first = matmul_with_conj_uninit(
+					MatUninitMut::from_column_major_slice_mut(
+						&mut vec_first_buf,
+						1,
+						s,
+					),
+					x.as_ref().transpose(),
+					Conj::No,
+					o.as_ref(),
+					conj_o,
+					c64::new(1.0, 0.0),
+					Par::Seq,
+				);
+				for i in 0..s {
+					::core::assert_eq!(
+						mat_first[(i, 0)].re.to_bits(),
+						vec_first[(0, i)].re.to_bits(),
+						"c64 ({c}, {s}) conj={conj_o:?} re at {i}"
+					);
+					::core::assert_eq!(
+						mat_first[(i, 0)].im.to_bits(),
+						vec_first[(0, i)].im.to_bits(),
+						"c64 ({c}, {s}) conj={conj_o:?} im at {i}"
+					);
+				}
+			}
+		}
+		for &(c, s) in &[(141usize, 73usize), (64, 37)] {
+			let o = Mat::<c32>::from_fn(c, s, |i, j| {
+				let v = val_c64(i, j);
+				c32::new(v.re as f32, v.im as f32)
+			});
+			let x = Mat::<c32>::from_fn(c, 1, |i, _| {
+				let v = val_c64(i + 17, 31);
+				c32::new(v.re as f32, v.im as f32)
+			});
+			let mut mat_first_buf = alloc::vec![MaybeUninit::<c32>::uninit(); s];
+			let mat_first = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(
+					&mut mat_first_buf,
+					s,
+					1,
+				),
+				o.as_ref().transpose(),
+				Conj::Yes,
+				x.as_ref(),
+				Conj::No,
+				c32::new(1.0, 0.0),
+				Par::Seq,
+			);
+			let mut vec_first_buf = alloc::vec![MaybeUninit::<c32>::uninit(); s];
+			let vec_first = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(
+					&mut vec_first_buf,
+					1,
+					s,
+				),
+				x.as_ref().transpose(),
+				Conj::No,
+				o.as_ref(),
+				Conj::Yes,
+				c32::new(1.0, 0.0),
+				Par::Seq,
+			);
+			for i in 0..s {
+				::core::assert_eq!(
+					mat_first[(i, 0)].re.to_bits(),
+					vec_first[(0, i)].re.to_bits(),
+					"c32 ({c}, {s}) re at {i}"
+				);
+				::core::assert_eq!(
+					mat_first[(i, 0)].im.to_bits(),
+					vec_first[(0, i)].im.to_bits(),
+					"c32 ({c}, {s}) im at {i}"
+				);
 			}
 		}
 	}
