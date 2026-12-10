@@ -68,6 +68,16 @@ pub struct EvdFromSchurParams {
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
 }
+/// schur decomposition tuning parameters (`?GEES` driver)
+#[derive(Clone, Copy, Debug)]
+pub struct SchurDecompParams {
+	/// hessenberg parameters
+	pub hessenberg: HessenbergParams,
+	/// schur from hessenberg conversion parameters
+	pub schur: SchurParams,
+	#[doc(hidden)]
+	pub non_exhaustive: NonExhaustive,
+}
 /// eigendecomposition tuning parameters
 #[derive(Clone, Copy, Debug)]
 pub struct EvdParams {
@@ -94,6 +104,15 @@ pub struct SelfAdjointEvdParams {
 	pub recursion_threshold: usize,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
+}
+impl<T: ComplexField> Auto<T> for SchurDecompParams {
+	fn auto() -> Self {
+		Self {
+			hessenberg: auto!(T),
+			schur: auto!(T),
+			non_exhaustive: NonExhaustive(()),
+		}
+	}
 }
 impl<T: ComplexField> Auto<T> for EvdParams {
 	fn auto() -> Self {
@@ -1886,6 +1905,412 @@ pub fn hessenberg_schur_cplx<T: ComplexField>(
 		}
 	}
 	Ok(())
+}
+fn householder_block_size<T: ComplexField>(n: usize) -> usize {
+	linalg::qr::no_pivoting::factor::recommended_block_size::<T>(n - 1, n - 1)
+}
+/// Workspace of [`schur_form`] for an `n x n` matrix.
+fn schur_form_scratch<T: ComplexField>(
+	n: usize,
+	compute_z: bool,
+	par: ParShape,
+	params: &SchurDecompParams,
+) -> StackReq {
+	if n <= 1 {
+		return StackReq::EMPTY;
+	}
+	let bs = householder_block_size::<T>(n);
+	let householder = temp_mat_scratch::<T>(bs, n - 1);
+	let hessenberg = hessenberg::hessenberg_in_place_scratch::<T>(
+		n,
+		bs,
+		par,
+		params.hessenberg.into(),
+	);
+	let phase1 = if compute_z {
+		let apply = linalg::householder::apply_block_householder_sequence_on_the_right_in_place_scratch::<T>(
+			n - 1,
+			bs,
+			n - 1,
+		);
+		householder.and(hessenberg.or(apply))
+	} else {
+		householder.and(hessenberg)
+	};
+	StackReq::any_of(&[
+		phase1,
+		schur::multishift_qr_scratch::<T>(
+			n,
+			n,
+			true,
+			compute_z,
+			par,
+			params.schur,
+		),
+	])
+}
+/// Overwrites `H` with its real (standardized quasi-triangular) or complex
+/// (upper triangular) Schur form `T`, writes the eigenvalues into `s` (and
+/// `s_im` when `T::IS_REAL`), and optionally writes the orthogonal/unitary
+/// Schur vectors into `Z` (`H_orig = Z * T * Z^H`).
+///
+/// Applies [`geev_scaling`] before Hessenberg reduction and undoes it on `T`
+/// and the eigenvalues afterwards (`Z` stays orthogonal/unitary).
+#[allow(clippy::missing_transmute_annotations)]
+// the cast reinterprets the view scalar type in the `IS_REAL` branch; both sides spelled out would repeat the view type
+#[allow(clippy::too_many_arguments)] // shared internal helper matching `evd_imp`
+fn schur_form<T: ComplexField>(
+	mut H: MatMut<'_, T>,
+	mut Z: Option<MatMut<'_, T>>,
+	mut s: ColMut<'_, T>,
+	mut s_im: Option<ColMut<'_, T>>,
+	mut par: Par,
+	stack: &mut MemStack,
+	params: &SchurDecompParams,
+) -> Result<(), EvdError> {
+	let n = H.nrows();
+	if n == 0 {
+		return Ok(());
+	}
+	if !H.rb().is_all_finite() {
+		return Err(EvdError::NoConvergence);
+	}
+	if n == 1 {
+		if let Some(mut Z) = Z {
+			Z[(0, 0)] = one();
+		}
+		s[0] = H[(0, 0)].copy();
+		if let Some(mut s_im) = s_im {
+			s_im[0] = zero();
+		}
+		return Ok(());
+	}
+
+	let scaling = geev_scaling(H.rb());
+	if let Some(f) = &scaling {
+		z!(H.rb_mut()).for_each(|uz!(h)| *h = h.mul_real(f));
+	}
+
+	let bs = householder_block_size::<T>(n);
+	{
+		let (mut householder, stack) =
+			unsafe { temp_mat_uninit::<T, _, _>(bs, n - 1, stack) };
+		let mut householder = householder.as_mat_mut();
+		hessenberg::hessenberg_in_place(
+			H.rb_mut(),
+			householder.rb_mut(),
+			par.reborrow(),
+			stack,
+			params.hessenberg.into(),
+		);
+		if let Some(mut Z) = Z.rb_mut() {
+			Z.fill(zero());
+			Z.rb_mut().diagonal_mut().fill(one());
+			linalg::householder::apply_block_householder_sequence_on_the_right_in_place_with_conj(
+				H.rb().submatrix(1, 0, n - 1, n - 1),
+				householder.rb(),
+				Conj::No,
+				Z.rb_mut().submatrix_mut(1, 1, n - 1, n - 1),
+				par.reborrow(),
+				stack,
+			);
+		}
+		for j in 0..n {
+			for i in j + 2..n {
+				H[(i, j)] = zero();
+			}
+		}
+	}
+
+	if const { T::IS_REAL } {
+		let (info, _, _) = schur::real_schur::multishift_qr::<T::Real>(
+			true,
+			unsafe { core::mem::transmute(H.rb_mut()) },
+			unsafe { core::mem::transmute(Z.rb_mut()) },
+			unsafe { core::mem::transmute(s.rb_mut()) },
+			unsafe { core::mem::transmute(s_im.rb_mut().unwrap()) },
+			0,
+			n,
+			par.reborrow(),
+			stack,
+			params.schur,
+		);
+		if info != 0 {
+			return Err(EvdError::NoConvergence);
+		}
+		// Zero the QR kernel's workspace below the first subdiagonal.
+		for j in 0..n {
+			for i in j + 2..n {
+				H[(i, j)] = zero();
+			}
+		}
+	} else {
+		let (info, _, _) = schur::complex_schur::multishift_qr::<T>(
+			true,
+			H.rb_mut(),
+			Z.rb_mut(),
+			s.rb_mut(),
+			0,
+			n,
+			par.reborrow(),
+			stack,
+			params.schur,
+		);
+		if info != 0 {
+			return Err(EvdError::NoConvergence);
+		}
+		// Zero the QR kernel's workspace below the main diagonal.
+		for j in 0..n {
+			for i in j + 1..n {
+				H[(i, j)] = zero();
+			}
+		}
+	}
+
+	if let Some(f) = &scaling {
+		let f_inv = f.recip();
+		if const { T::IS_REAL } {
+			for j in 0..n {
+				let end = Ord::min(n, j + 2);
+				for i in 0..end {
+					H[(i, j)] = H[(i, j)].mul_real(&f_inv);
+				}
+			}
+			z!(s.rb_mut()).for_each(|uz!(x)| *x = x.mul_real(&f_inv));
+			let mut s_im = s_im.rb_mut().unwrap();
+			z!(s_im.rb_mut()).for_each(|uz!(x)| *x = x.mul_real(&f_inv));
+
+			// If unscaling underflowed one off-diagonal of a 2x2 block to zero,
+			// restore the standardized real Schur form and keep `s_im`
+			// consistent with `H`.
+			let mut j = 0;
+			while j + 1 < n {
+				if H[(j + 1, j)] != zero() {
+					if H[(j, j + 1)] == zero() {
+						// Orthogonal 90-degree rotation R = [[0, 1], [-1, 0]]:
+						// R^T [[a, 0], [c, a]] R = [[a, -c], [0, a]].
+						H[(j, j + 1)] = -&H[(j + 1, j)];
+						H[(j + 1, j)] = zero();
+						for k in j + 2..n {
+							let r0 = H[(j, k)].copy();
+							let r1 = H[(j + 1, k)].copy();
+							H[(j, k)] = -r1;
+							H[(j + 1, k)] = r0;
+						}
+						for k in 0..j {
+							let c0 = H[(k, j)].copy();
+							let c1 = H[(k, j + 1)].copy();
+							H[(k, j)] = -c1;
+							H[(k, j + 1)] = c0;
+						}
+						if let Some(mut Z) = Z.rb_mut() {
+							for k in 0..n {
+								let z0 = Z[(k, j)].copy();
+								let z1 = Z[(k, j + 1)].copy();
+								Z[(k, j)] = -z1;
+								Z[(k, j + 1)] = z0;
+							}
+						}
+						s_im[j] = zero();
+						s_im[j + 1] = zero();
+					}
+					j += 2;
+				} else if s_im[j] != zero() {
+					s_im[j] = zero();
+					s_im[j + 1] = zero();
+					j += 2;
+				} else {
+					j += 1;
+				}
+			}
+		} else {
+			for j in 0..n {
+				for i in 0..=j {
+					H[(i, j)] = H[(i, j)].mul_real(&f_inv);
+				}
+			}
+			z!(s.rb_mut()).for_each(|uz!(x)| *x = x.mul_real(&f_inv));
+		}
+	}
+
+	if !H.rb().is_all_finite()
+		|| !s.rb().is_all_finite()
+		|| s_im.rb().is_some_and(|im| !im.is_all_finite())
+	{
+		return Err(EvdError::NoConvergence);
+	}
+	Ok(())
+}
+/// Workspace for [`schur_real`] and [`schur_cplx`].
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::evd::schur_scratch;
+/// let req = schur_scratch::<f64>(
+///     3,
+///     true,
+///     colmat::ParShape::Seq,
+///     Default::default(),
+/// );
+/// let _buffer = dyn_stack::MemBuffer::new(req);
+/// ```
+pub fn schur_scratch<T: ComplexField>(
+	dim: usize,
+	compute_z: bool,
+	par: ParShape,
+	params: Spec<SchurDecompParams, T>,
+) -> StackReq {
+	schur_form_scratch::<T>(dim, compute_z, par, &params.config)
+}
+/// Computes the real Schur decomposition `A = Z T Z^T` of a general square
+/// matrix `a` (analogous to LAPACK `?GEES`).
+///
+/// Overwrites `a` with its real Schur form `T` (quasi-upper-triangular with
+/// standardized 2×2 diagonal blocks for complex conjugate pairs: equal diagonal
+/// entries, opposite-sign off-diagonals). Writes the eigenvalues `wr ± i wi`
+/// into `wr` and `wi`, with the positive imaginary part first in each conjugate
+/// pair. When `z` is `Some`, overwrites `z` (output-only: prior contents are
+/// never read) with the orthogonal Schur vectors `Z`.
+///
+/// Applies range scaling internally (as `?GEES` / `?GEEV` do) and undoes it on
+/// `T` and `(wr, wi)`; `Z` stays orthogonal.
+///
+/// # Panics
+/// Panics on incompatible dimensions or insufficient scratch.
+///
+/// # Errors
+/// Returns [`EvdError::NoConvergence`] for nonfinite input, QR nonconvergence,
+/// or a result that overflows to nonfinite entries when undoing scaling. On
+/// nonfinite input, `a`, `z`, `wr`, and `wi` are untouched; after QR
+/// nonconvergence or overflow on unscaling, their contents are unspecified.
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::evd::*;
+/// use colmat::{Col, Mat, Par, ParShape};
+/// use dyn_stack::{MemBuffer, MemStack};
+/// let mut a = colmat::mat![[1.0f64, 2.0], [-2.0, 1.0]];
+/// let original = a.clone();
+/// let mut z = Mat::zeros(2, 2);
+/// let (mut wr, mut wi) = (Col::zeros(2), Col::zeros(2));
+/// let mut mem = MemBuffer::new(schur_scratch::<f64>(
+///     2,
+///     true,
+///     ParShape::Seq,
+///     Default::default(),
+/// ));
+/// schur_real(
+///     a.as_mut(),
+///     Some(z.as_mut()),
+///     wr.as_mut(),
+///     wi.as_mut(),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+///     Default::default(),
+/// )
+/// .unwrap();
+/// assert!(wi[0] > 0.0 && wi[1] < 0.0);
+/// assert!((&z * &a * z.transpose() - &original).norm_l2() < 1e-13);
+/// ```
+#[track_caller]
+pub fn schur_real<T: RealField>(
+	mut a: MatMut<'_, T>,
+	mut z: Option<MatMut<'_, T>>,
+	mut wr: ColMut<'_, T>,
+	mut wi: ColMut<'_, T>,
+	par: Par,
+	stack: &mut MemStack,
+	params: Spec<SchurDecompParams, T>,
+) -> Result<(), EvdError> {
+	let n = a.nrows();
+	assert!(all(a.ncols() == n, wr.nrows() == n, wi.nrows() == n));
+	if let Some(z) = z.rb() {
+		assert!(all(z.nrows() == n, z.ncols() == n));
+	}
+	schur_form(
+		a.rb_mut(),
+		z.rb_mut(),
+		wr.rb_mut(),
+		Some(wi.rb_mut()),
+		par,
+		stack,
+		&params.config,
+	)
+}
+/// Complex counterpart of [`schur_real`]: computes `A = Z T Z^H` (analogous to
+/// LAPACK `?GEES`).
+///
+/// Overwrites `a` with its upper-triangular Schur form `T`, writes the
+/// eigenvalues (the diagonal of `T`) into `w`, and when `z` is `Some`,
+/// overwrites `z` (output-only: prior contents are never read) with the unitary
+/// Schur vectors `Z`.
+///
+/// Applies range scaling internally (as `?GEES` / `?GEEV` do) and undoes it on
+/// `T` and `w`; `Z` stays unitary.
+///
+/// # Panics
+/// Panics on incompatible dimensions, a real scalar type, or insufficient
+/// scratch.
+///
+/// # Errors
+/// Returns [`EvdError::NoConvergence`] for nonfinite input, QR nonconvergence,
+/// or a result that overflows to nonfinite entries when undoing scaling. On
+/// nonfinite input, `a`, `z`, and `w` are untouched; after QR nonconvergence or
+/// overflow on unscaling, their contents are unspecified.
+///
+/// # Examples
+/// ```
+/// use colmat::linalg::evd::*;
+/// use colmat::{Col, Mat, Par, ParShape, c64};
+/// use dyn_stack::{MemBuffer, MemStack};
+/// let mut a = colmat::mat![
+///     [c64::new(1.0, 2.0), c64::new(3.0, -1.0)],
+///     [c64::new(-2.0, 0.5), c64::new(4.0, 1.0)],
+/// ];
+/// let original = a.clone();
+/// let mut z = Mat::zeros(2, 2);
+/// let mut w = Col::zeros(2);
+/// let mut mem = MemBuffer::new(schur_scratch::<c64>(
+///     2,
+///     true,
+///     ParShape::Seq,
+///     Default::default(),
+/// ));
+/// schur_cplx(
+///     a.as_mut(),
+///     Some(z.as_mut()),
+///     w.as_mut(),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+///     Default::default(),
+/// )
+/// .unwrap();
+/// assert!((&z * &a * z.adjoint() - &original).norm_l2() < 1e-13);
+/// ```
+#[track_caller]
+pub fn schur_cplx<T: ComplexField>(
+	mut a: MatMut<'_, T>,
+	mut z: Option<MatMut<'_, T>>,
+	mut w: ColMut<'_, T>,
+	par: Par,
+	stack: &mut MemStack,
+	params: Spec<SchurDecompParams, T>,
+) -> Result<(), EvdError> {
+	assert!(!T::IS_REAL);
+	let n = a.nrows();
+	assert!(all(a.ncols() == n, w.nrows() == n));
+	if let Some(z) = z.rb() {
+		assert!(all(z.nrows() == n, z.ncols() == n));
+	}
+	schur_form(
+		a.rb_mut(),
+		z.rb_mut(),
+		w.rb_mut(),
+		None,
+		par,
+		stack,
+		&params.config,
+	)
 }
 /// An adjacent real Schur block swap was rejected as ill-conditioned.
 /// `position` is the current first row of the moving block.
