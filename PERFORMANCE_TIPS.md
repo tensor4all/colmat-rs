@@ -234,3 +234,13 @@ reflectors per sweep cut `qr_factor` by 41-55% at 32-96 (`docs/worklogs/2026-11-
 whether one thread is as slow as eight before blaming the split: there it was 16.7 against 17.4 us.
 Gate such a path by work on a team (a complex multiply-add is about four real ones), and keep a
 consumer that is one wide product (a single wide block) on the team route.
+
+## A reflector of two or three entries is one dispatch too many, and bitwise it need not be
+
+`lahqr` builds a 3-entry reflector per bulge step and per `istart2` probe; going through the generic
+`make_householder_in_place` (a SIMD dispatch, the three-accumulator `norm_l2`, two `zip!` passes) was
+11-22% of the whole Schur call at n = 16..64. Doing the same arithmetic in registers is bit-identical:
+for a tail of at most two entries each square sits alone in its SIMD lane, so `norm_l2`'s unscaled
+sum is `x0^2 + x1^2` on every ISA, and the rest of the generator is scalar already. Before assuming a
+specialised kernel "changes rounding", check whether the reduction it replaces has more than one
+term per lane at that size (`docs/worklogs/2026-12-10-lahqr-small-reflectors-390.md`).
