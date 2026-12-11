@@ -82,7 +82,9 @@ pub struct SchurDecompParams {
 	/// reduction and the QR iteration run on the active range `ilo..ihi` only
 	/// (a triangular input costs O(n²)). [`schur_real`] and [`schur_cplx`]
 	/// panic on [`BalanceJob::Scale`] and [`BalanceJob::Both`]: a diagonal
-	/// scaling is not a unitary similarity.
+	/// scaling is not a unitary similarity. The returned eigenvalues (the
+	/// diagonal of the Schur form) come in the balanced/permuted order, as
+	/// LAPACK `?GEES`'s do.
 	pub balance: BalanceJob,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
@@ -112,7 +114,8 @@ pub struct EvdParams {
 	/// conjugate pair in the real case). With [`BalanceJob::Permute`] and a
 	/// triangular input the range is empty, and everything but the eigenvector
 	/// back substitution (which is O(n³) on a dense triangular Schur form, as in
-	/// `?TREVC`) is O(n²).
+	/// `?TREVC`) is O(n²). The returned eigenvalues come in the balanced/permuted
+	/// order, as LAPACK `?GEEV`'s do.
 	pub balance: BalanceJob,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
@@ -2142,6 +2145,10 @@ fn householder_block_size<T: ComplexField>(n: usize) -> usize {
 	linalg::qr::no_pivoting::factor::recommended_block_size::<T>(n - 1, n - 1)
 }
 /// Workspace of [`schur_form`] for an `n x n` matrix.
+///
+/// [`BalanceJob::Scale`] and [`BalanceJob::Both`] are rejected by the drivers:
+/// [`schur_real`] and [`schur_cplx`] panic in `assert_schur_balance`, so a
+/// scratch sized for those jobs is never used by a driver.
 fn schur_form_scratch<T: ComplexField>(
 	n: usize,
 	compute_z: bool,
@@ -2399,6 +2406,10 @@ fn assert_schur_balance(job: BalanceJob) {
 	}
 }
 /// Workspace for [`schur_real`] and [`schur_cplx`].
+///
+/// [`BalanceJob::Scale`] and [`BalanceJob::Both`] are rejected by both drivers
+/// (they panic in `assert_schur_balance`), so a scratch sized for those jobs is
+/// never used by a driver.
 ///
 /// # Examples
 /// ```
@@ -5070,7 +5081,11 @@ mod balance_work_tests {
 				[("permuted upper", &upper), ("lower bidiagonal", &lower)]
 			{
 				let (bal, ker) = evd_work(a, BalanceJob::Permute);
-				// one count of the n² entries, then n isolations of at most 8n steps
+				// one count of the n² entries, then n isolations of at most 8n steps.
+				// The bound is asserted for the two input families tested (6.50 n²
+				// measured at n = 256), while the counting argument's structural
+				// worst case is 9n² + 2n: the test pins "≤ 9 n² on these inputs",
+				// not a general constant.
 				assert!(ker == 0 && bal <= 9 * n * n);
 				let (bal_s, ker_s) = schur_work(a, BalanceJob::Permute);
 				assert!(ker_s == 0 && bal_s == bal);

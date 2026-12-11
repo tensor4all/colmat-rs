@@ -50,9 +50,10 @@ upstream `faer`.
   maps eigenvectors / Schur vectors back as `?GEBAK` does. The Schur drivers
   accept `None`/`Permute` and panic on `Scale`/`Both`. The drivers' permutation
   search is a private counted variant, O(n²) worst case and bit-identical to
-  `balance_in_place_with`. `Permute` on triangular input: 6.50 n² search steps
-  and no dense-kernel work (test-only counter, n = 32..256). The τ = 0 reflector
-  item of #345 is not included. Evidence: `faer/tests/public_evd_balance.rs`,
+  `balance_in_place_with`. `Permute` on triangular input: ≤ 9 n² search steps
+  (6.50 n² measured) and no dense-kernel work (test-only counter, n = 32..256).
+  The τ = 0 reflector item of #345 is not included. Evidence:
+  `faer/tests/public_evd_balance.rs`,
   `faer/tests/schur_no_alloc.rs::balanced_schur_and_evd_zero_alloc`,
   `linalg::evd::balance_work_tests`, `linalg::evd::balance::counted_tests`.
   [Worklog](docs/worklogs/2026-12-11-evd-balance-active-range-345.md).

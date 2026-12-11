@@ -31,8 +31,8 @@
 - O(n²) is shown by counts, not time: a test-only per-thread counter records the
   elementary steps of the permutation search and the cells handed to the dense
   kernels. With `Permute` on a permuted dense upper triangular or a lower bidiagonal
-  input, n = 32..256: 6.50 n² search steps, 0 dense-kernel cells (with `None`:
-  n² cells handed to the n³ kernels).
+  input, n = 32..256: ≤ 9 n² search steps (6.50 n² measured), 0 dense-kernel
+  cells (with `None`: n² cells handed to the n³ kernels).
 - With eigenvectors requested, the back substitution on a dense triangular Schur form
   stays O(n³) (as `?TREVC`); the O(n²) statement is for eigenvalues, and for the
   Schur form with or without `Z`.
