@@ -145,14 +145,28 @@ pub fn pfaffian<T: ComplexField>(
 	par: Par<'_>,
 	stack: &mut MemStack,
 ) -> Result<T, PfaffianError> {
-	pfaffian_impl::<false, T>(a, par, stack, None)
+	pfaffian_impl::<false, T>(
+		a,
+		par,
+		stack,
+		FactorOutput {
+			lower: MatMut::from_column_major_slice_mut(&mut [], 0, 0),
+			permutation: &mut [],
+			diagonal: &mut [],
+		},
+	)
 }
 
 /// Workspace for [`pfaffian_inverse`] on a matrix of dimension `n`.
 ///
-/// The requirement covers both sequential and caller-owned team execution,
-/// reusing the factorization scratch for the triangular-inverse and product
-/// phase once the reduction completes.
+/// The requirement is exact: it returns [`StackReq::EMPTY`] for `n == 0` and
+/// for odd `n` (which [`pfaffian_inverse`] rejects before touching the stack).
+/// This deliberately differs from [`pfaffian_scratch`], which returns a
+/// non-empty requirement for odd `n`.
+///
+/// For nonzero even `n`, the requirement covers both sequential and
+/// caller-owned team execution, reusing the factorization scratch for the
+/// triangular-inverse and product phase once the reduction completes.
 ///
 /// # Examples
 /// ```
@@ -267,8 +281,13 @@ pub fn pfaffian_inverse<T: ComplexField>(
 		par.reborrow(),
 		stack,
 	)?;
-	// Replace each pivot `d_k` with its scaled reciprocal `1 / d_k`, rejecting
-	// any reciprocal that overflows or underflows to zero.
+	// Replace each pivot `d_k` with its scaled reciprocal `1 / d_k`.
+	// `math_utils::recip` already uses `Quad::from(1.0) / d` for `fx128` and
+	// scaled complex reciprocation (avoiding intermediate `re^2 + im^2`
+	// overflow/underflow) for `c32`/`c64`/`cx128`. The `inv == zero()` guard
+	// is unreachable for IEEE scalars with subnormals (where `1 / max` is a
+	// nonzero subnormal), and exists for custom `ComplexField` types (or
+	// flush-to-zero environments) whose `recip` can underflow to zero.
 	for d in diagonal.iter_mut() {
 		let inv = crate::math_utils::recip(d);
 		if !inv.is_finite() || inv == zero::<T>() {
@@ -276,8 +295,9 @@ pub fn pfaffian_inverse<T: ComplexField>(
 		}
 		*d = inv;
 	}
-	// Phase-1 scratch has been released; reuse the remaining stack for `L^-1`
-	// and `W = D^-1 L^-1`.
+	// `pfaffian_factor` takes `&mut MemStack` and drops its advanced position
+	// on return, releasing phase-1 scratch so the next two `temp_mat_uninit`
+	// calls safely reuse that region for `L^-1` and `W = D^-1 L^-1`.
 	// SAFETY: `invert_unit_lower_triangular` writes every strict-lower entry of
 	// `inverse_l`, and both the weighting pass and the `UnitTriangularUpper`
 	// transpose product read only that strict lower triangle.
@@ -341,6 +361,12 @@ pub fn pfaffian_inverse<T: ComplexField>(
 	Ok(value)
 }
 
+struct FactorOutput<'a, T> {
+	lower: MatMut<'a, T>,
+	permutation: &'a mut [usize],
+	diagonal: &'a mut [T],
+}
+
 /// Computes the Pfaffian and retains the paired Parlett–Reid factors
 /// `a[perm, perm] = L D L^T` (without conjugation), where `L` is unit lower
 /// triangular with `L[2k+1, 2k] = 0` and `D[2k+1, 2k] = diagonal[k]`,
@@ -367,7 +393,11 @@ fn pfaffian_factor<T: ComplexField>(
 		a,
 		par,
 		stack,
-		Some((lower, permutation, diagonal)),
+		FactorOutput {
+			lower,
+			permutation,
+			diagonal,
+		},
 	)
 }
 
@@ -375,7 +405,7 @@ fn pfaffian_impl<const FACTOR: bool, T: ComplexField>(
 	a: MatRef<'_, T>,
 	mut par: Par<'_>,
 	stack: &mut MemStack,
-	mut output: Option<(MatMut<'_, T>, &mut [usize], &mut [T])>,
+	mut output: FactorOutput<'_, T>,
 ) -> Result<T, PfaffianError> {
 	let n = a.nrows();
 	if n != a.ncols() {
@@ -383,6 +413,12 @@ fn pfaffian_impl<const FACTOR: bool, T: ComplexField>(
 	}
 	if n % 2 != 0 {
 		return Err(PfaffianError::OddDimension);
+	}
+	if FACTOR {
+		debug_assert_eq!(output.lower.nrows(), n);
+		debug_assert_eq!(output.lower.ncols(), n);
+		debug_assert_eq!(output.permutation.len(), n);
+		debug_assert_eq!(output.diagonal.len(), n / 2);
 	}
 	if n == 0 {
 		return Ok(one());
@@ -475,8 +511,8 @@ fn pfaffian_impl<const FACTOR: bool, T: ComplexField>(
 				perm.swap(k + 1, pivot);
 				odd_permutation = !odd_permutation;
 				if FACTOR && k > 0 {
-					let (lower, _, _) = output.as_mut().unwrap();
-					let (mut lo, mut hi) = lower
+					let (mut lo, mut hi) = output
+						.lower
 						.rb_mut()
 						.subcols_mut(0, k)
 						.two_rows_mut(k + 1, pivot);
@@ -550,10 +586,20 @@ fn pfaffian_impl<const FACTOR: bool, T: ComplexField>(
 				}
 			}
 			if FACTOR {
-				let (lower, _, diagonal) = output.as_mut().unwrap();
-				diagonal[k / 2] = d.copy();
-				lower[(k + 1, k)] = zero();
+				output.diagonal[k / 2] = d.copy();
+				output.lower[(k + 1, k)] = zero();
 				let panel = factors.rb().subrows(0, live).subcols(0, cols);
+				// Error-variant ownership for the retained `L` columns:
+				// - `raw` (panel column `ki + 1`) and `right` (`A[r, k] / d`,
+				//   already stored in panel column `ki`) feed the trailing
+				//   Schur-complement update; a nonfinite value poisons the
+				//   trailing matrix so `pfaffian` itself would fail, hence
+				//   both must report `NumericalFailure` (never
+				//   `NonFiniteInverse`).
+				// - `left` (`-A[r, k + 1] / d`) is formed only to populate `L`
+				//   for the inverse (`pfaffian` never divides column `ki + 1`
+				//   by `d`), so an overflow here leaves `pfaffian` unaffected
+				//   and reports `NonFiniteInverse`.
 				for r in k + 2..n {
 					let raw = &panel[(r - start, ki + 1)];
 					if !raw.is_finite() {
@@ -568,8 +614,8 @@ fn pfaffian_impl<const FACTOR: bool, T: ComplexField>(
 					if !left.is_finite() {
 						return Err(PfaffianError::NonFiniteInverse);
 					}
-					lower[(r, k)] = left;
-					lower[(r, k + 1)] = right;
+					output.lower[(r, k)] = left;
+					output.lower[(r, k + 1)] = right;
 				}
 			}
 		}
@@ -608,8 +654,7 @@ fn pfaffian_impl<const FACTOR: bool, T: ComplexField>(
 		return Err(PfaffianError::NumericalFailure);
 	}
 	if FACTOR {
-		let (_, permutation, _) = output.as_mut().unwrap();
-		permutation.copy_from_slice(&perm);
+		output.permutation.copy_from_slice(&perm);
 	}
 	Ok(if odd_permutation { -value } else { value })
 }

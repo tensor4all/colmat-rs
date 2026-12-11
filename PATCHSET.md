@@ -26,6 +26,29 @@ upstream `faer`.
 
 ## Pending public API extension
 
+- EXPERIMENT: shared Pfaffian and skew-symmetric inverse,
+  `linalg::pfaffian::{pfaffian_inverse, pfaffian_inverse_scratch}` and
+  `PfaffianError::NonFiniteInverse`
+  ([#389](https://github.com/tensor4all/colmat-rs/issues/389)).
+  Retains the unit-lower factor `L`, `2 x 2` pivot subdiagonals `D`, and
+  logical permutation `P` from the existing pivoted Parlett–Reid reduction
+  (`P A P^T = L D L^T`, non-conjugating transpose) via `const FACTOR: bool`
+  monomorphization, inverts `L` with `invert_unit_lower_triangular`, forms
+  `W = D^-1 L^-1` using `math_utils::recip`, evaluates the strict lower
+  triangle of `L^-T W` via `linalg::matmul::triangular::matmul`, and scatters
+  the skew-symmetric inverse into `out` without modifying `a`. Exact scratch
+  query (`StackReq::EMPTY` for `n == 0` and odd `n`) with phase-1/phase-2 stack
+  reuse via `StackReq::or`; covers `f32`/`f64`/`c32`/`c64`/`fx128`/`cx128` with
+  `Par::Seq` and `Par::Team` and zero per-call heap allocation on warm team
+  calls. **Breaking:** adds `PfaffianError::NonFiniteInverse` to the
+  non-`#[non_exhaustive]` `PfaffianError` enum (breaks exhaustive matches;
+  allowed by `AGENTS.md`). Evidence class: correctness/API only (no formal
+  `faer-benchmark` campaign timing claim). Tests:
+  `linalg::pfaffian::tests::retained_factors_reconstruct_all_scalar_types`,
+  `faer/tests/pfaffian.rs`, `faer/tests/error_traits.rs`,
+  `faer/tests/no_step_alloc.rs`.
+  [Decisions and verification](docs/worklogs/2026-12-11-pfaffian-inverse-389.md).
+
 - EXPERIMENT: `?gees`-shaped Schur driver (`linalg::evd::{schur_scratch,
   schur_real, schur_cplx, SchurDecompParams}`,
   [#345](https://github.com/tensor4all/colmat-rs/issues/345), PR 1 of 2).

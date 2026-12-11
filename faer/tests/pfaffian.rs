@@ -520,10 +520,11 @@ fn check_skew_inverse<T: ComplexField>(
 }
 
 fn inverse_deterministic_cases<T: ComplexField>(
+	sizes: &[usize],
 	entry: impl Copy + Fn(f64, f64) -> T,
 	factor: f64,
 ) {
-	for n in [0, 2, 4, 8, 16, 26, 32, 64] {
+	for &n in sizes {
 		for a in [
 			deterministic_skew(n, entry),
 			random_skew(n, 389 + n as u64, entry),
@@ -546,14 +547,25 @@ fn inverse_deterministic_cases<T: ComplexField>(
 
 #[test]
 fn pfaffian_inverse_matches_pfaffian_and_inverts_deterministic_skew_matrices() {
-	inverse_deterministic_cases(|r, _| r, 64.0);
-	inverse_deterministic_cases(|r, _| r as f32, 64.0);
-	inverse_deterministic_cases(c64::new, 64.0);
-	inverse_deterministic_cases(|r, i| c32::new(r as f32, i as f32), 64.0);
+	// `n = 64` hits `work_rows != n` for `c64`; `n = 128` also hits it for
+	// `f64` (`f32`/`c32` stop at 64 because `8^64` overflows `f32::MAX`).
+	const F64_SIZES: &[usize] = &[0, 2, 4, 8, 16, 26, 32, 64, 128];
+	const F32_SIZES: &[usize] = &[0, 2, 4, 8, 16, 26, 32, 64];
+	inverse_deterministic_cases(F64_SIZES, |r, _| r, 64.0);
+	inverse_deterministic_cases(F32_SIZES, |r, _| r as f32, 64.0);
+	inverse_deterministic_cases(F64_SIZES, c64::new, 64.0);
+	inverse_deterministic_cases(
+		F32_SIZES,
+		|r, i| c32::new(r as f32, i as f32),
+		64.0,
+	);
 }
 
 #[test]
 fn pfaffian_inverse_shapes_singularity_and_empty() {
+	assert_eq!(pfaffian_inverse_scratch::<f64>(0), StackReq::EMPTY);
+	assert_eq!(pfaffian_inverse_scratch::<f64>(3), StackReq::EMPTY);
+	assert_ne!(pfaffian_scratch::<f64>(3), StackReq::EMPTY);
 	let mut empty = MemBuffer::new(StackReq::EMPTY);
 	for (m, n, error) in [
 		(2, 4, PfaffianError::NonSquare),
