@@ -859,6 +859,7 @@ fn strided_views() {
 }
 
 /// `Par::Team` agrees with `Par::Seq` (eigenvalues normwise, residuals at the same tolerance).
+#[cfg(feature = "threadteam")]
 #[test]
 fn par_team_agrees_with_seq() {
 	fn run<T: Scalar>(par: &mut Par<'_>) {
