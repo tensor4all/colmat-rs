@@ -5,6 +5,11 @@
 # - `llt_team_matches_sequential_bits`, `u12_team_matches_sequential_and_is_reproducible_per_width`,
 #   and `divide_and_conquer_on_a_team_is_reproducible` were in flight together when the runner
 #   SIGKILLed `testing-stable-ubuntu-latest` on 2026-12-06 (run 47588110703, job 145887844161).
+# - `llt_trailing_update_matches_generic` holds the same `[2, 3, 8]` teams and falls back to
+#   generic `gemm` on its non-routed boundary shapes (~1.1 GB RSS on a 12-core Ryzen host,
+#   matching `llt_team_matches_sequential_bits`); running both together SIGKILLed
+#   `testing-stable-ubuntu-latest` on an AWS runner on 2026-12-11 (run 48734647688, job
+#   149812056207).
 # Plain `cargo test --lib` is not capped by this: pass `-- --test-threads=2`. Run these heavy
 # tests one at a time; everything else keeps profile parallelism.
 #
@@ -29,7 +34,7 @@ slow-timeout = { period = "60s" }
 
 # `test(...)` is a substring match, so each entry must match the test's real name.
 [[profile.default.overrides]]
-filter = 'test(parallel_path_is_bit_identical) | test(lookahead_does_not_change_the_factorization) | test(lookahead_with_raised_threshold_does_not_change_the_factorization) | test(panel_group_agrees_with_the_leader_alone) | test(llt_team_matches_sequential_bits) | test(u12_team_matches_sequential_and_is_reproducible_per_width) | test(divide_and_conquer_on_a_team_is_reproducible) | test(test_lookahead_matches_sequential) | test(schur_eigenvectors_on_a_team_allocate_nothing) | test(schur_eigenvectors_with_q_on_a_team_allocate_nothing) | test(svd_on_a_team_allocates_nothing)'
+filter = 'test(parallel_path_is_bit_identical) | test(lookahead_does_not_change_the_factorization) | test(lookahead_with_raised_threshold_does_not_change_the_factorization) | test(panel_group_agrees_with_the_leader_alone) | test(llt_team_matches_sequential_bits) | test(llt_trailing_update_matches_generic) | test(u12_team_matches_sequential_and_is_reproducible_per_width) | test(divide_and_conquer_on_a_team_is_reproducible) | test(test_lookahead_matches_sequential) | test(schur_eigenvectors_on_a_team_allocate_nothing) | test(schur_eigenvectors_with_q_on_a_team_allocate_nothing) | test(svd_on_a_team_allocates_nothing)'
 test-group = 'heavy-lu'
 
 # Uninstrumented CI profile (`run-tests.yml`, #289): cap concurrency to 2 on 4-vCPU hosted runners
