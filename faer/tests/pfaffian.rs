@@ -347,45 +347,74 @@ fn insufficient_scratch_panics() {
 	let _ = pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut memory));
 }
 
-// `pfaffian_scratch` is tight, not merely sufficient: the size it returns runs
-// to completion and anything below it panics. The unit is bytes, because a
-// `MemBuffer`'s length is its layout size in bytes and dyn-stack checks
-// `remaining_len / sizeof::<T>()` per allocation; the short requirement keeps
-// the alignment, so the shortfall cannot be blamed on an alignment offset.
+// `pfaffian_scratch` and `pfaffian_inverse_scratch` are tight, not merely
+// sufficient, at the two sizes sampled here: the size each returns runs to
+// completion, and a buffer strictly smaller than it panics — one byte smaller at
+// n = 8, one alignment unit plus one byte smaller at n = 2. Nothing is claimed
+// for other sizes. The unit is bytes, because a `MemBuffer`'s length is its
+// layout size in bytes and dyn-stack checks `remaining_len / sizeof::<T>()` per
+// allocation; the short requirement keeps the alignment, so the shortfall
+// cannot be blamed on an alignment offset.
 //
 // `StackReq::and` rounds every sub-request up to the common alignment (64 bytes
 // for `f64`, from `align_for`), so a buffer one byte short is only guaranteed to
-// fail where that rounding leaves no slack. Here the routine's trailing
-// allocation is the `usize` permutation, `size_of::<usize>() * n` bytes: at
-// n = 8 it is 64 bytes and the declared size is what the routine allocates, so
-// one byte fewer panics; at n = 2 it is 16 bytes and is rounded up to 64, which
-// leaves 48 bytes of slack (measured: 256 declared against 208 in use), so
-// there the shortfall has to be one alignment unit.
+// fail where that rounding leaves no slack. At n = 8 it leaves none: measured,
+// one byte fewer than the declared size panics for both routines. At n = 2 it
+// does: a 208-byte buffer runs `pfaffian` (256 declared) and a 448-byte one runs
+// `pfaffian_inverse` (512 declared), so one alignment unit alone still fits and
+// the shortfall has to exceed it by one byte.
 #[test]
 fn scratch_requirement_is_tight() {
 	use std::panic::{AssertUnwindSafe, catch_unwind};
-	for n in [2, 8] {
-		let required = pfaffian_scratch::<f64>(n);
-		let shortfall = if n == 8 { 1 } else { required.align_bytes() };
-		let a = Mat::<f64>::zeros(n, n);
-		let run = |required: StackReq| {
-			catch_unwind(AssertUnwindSafe(|| {
-				let mut memory = MemBuffer::new(required);
-				let _ =
-					pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut memory));
-			}))
+	fn tightness(
+		name: &str,
+		n: usize,
+		required: StackReq,
+		mut run: impl FnMut(StackReq),
+	) {
+		// One byte at n = 8 on purpose: it pins dyn-stack's alignment and
+		// `size_bytes` accounting, an invariant a dependency bump can change.
+		let shortfall = if n == 8 {
+			1
+		} else {
+			required.align_bytes() + 1
 		};
-		assert!(
-			run(required).is_ok(),
-			"n={n}: the declared scratch must be sufficient"
+		let short = StackReq::new_aligned::<u8>(
+			required.size_bytes() - shortfall,
+			required.align_bytes(),
 		);
 		assert!(
-			run(StackReq::new_aligned::<u8>(
-				required.size_bytes() - shortfall,
-				required.align_bytes(),
-			))
-			.is_err(),
-			"n={n}: {shortfall} bytes fewer than pfaffian_scratch must panic"
+			catch_unwind(AssertUnwindSafe(|| run(required))).is_ok(),
+			"{name}, n={n}: the declared scratch must be sufficient"
+		);
+		assert!(
+			catch_unwind(AssertUnwindSafe(|| run(short))).is_err(),
+			"{name}, n={n}: {shortfall} bytes fewer must panic"
+		);
+	}
+	for n in [2, 8] {
+		let a = random_skew(n, 7, |r, _| r);
+		tightness("pfaffian", n, pfaffian_scratch::<f64>(n), |req| {
+			let mut memory = MemBuffer::new(req);
+			let _ = pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut memory));
+		});
+		// The inverse reaches its scratch peak only after a successful
+		// factorization, so this case needs a nonsingular matrix: a zero matrix
+		// returns `ZeroPivot` before the second phase allocates.
+		let mut out = Mat::<f64>::zeros(n, n);
+		tightness(
+			"pfaffian_inverse",
+			n,
+			pfaffian_inverse_scratch::<f64>(n),
+			|req| {
+				let mut memory = MemBuffer::new(req);
+				let _ = pfaffian_inverse(
+					a.as_ref(),
+					out.as_mut(),
+					Par::Seq,
+					MemStack::new(&mut memory),
+				);
+			},
 		);
 	}
 }
