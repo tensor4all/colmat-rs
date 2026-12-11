@@ -2680,6 +2680,86 @@ pub fn multishift_qr<T: RealField>(
 	}
 	(info, count_aed, count_sweep)
 }
+/// [`make_householder_in_place`] for a real tail of `N = 1` or `2` entries held in registers,
+/// returning its `tau` (faer's convention, the reciprocal of LAPACK's). `lahqr` builds one such
+/// reflector per backward `istart2` probe and per bulge step; the generic generator costs a
+/// SIMD dispatch, a three-accumulator `norm_l2` and two `zip!` passes for at most two entries
+/// (tensor4all/colmat-rs#390).
+///
+/// Bit-identical to the generic generator, not just close to it: for `f32`/`f64` `norm_l2`
+/// places each of the at most two squares in its own SIMD lane (every other lane is zero), so
+/// its middle accumulator is exactly `x0^2` or `x0^2 + x1^2` whatever the instruction set, and
+/// everything after the norm is the same scalar expression sequence as
+/// `make_householder_imp`. Any other type, a sum of squares outside `norm_l2`'s unscaled range
+/// (or NaN), and a head above the generator's `x / 4` rescaling threshold take the generic
+/// generator itself.
+#[inline(always)]
+fn make_householder_small<T: RealField, const N: usize>(
+	head: &mut T,
+	tail: &mut [T; N],
+) -> T {
+	const { core::assert!(N == 1 || N == 2) };
+	#[inline(never)]
+	fn generic<T: RealField, const N: usize>(
+		head: &mut T,
+		tail: &mut [T; N],
+	) -> T {
+		stack_mat!(buf, 2, 1, T);
+		let mut buf = buf.rb_mut().col_mut(0).subrows_mut(0, N);
+		for k in 0..N {
+			buf[k] = tail[k].copy();
+		}
+		let HouseholderInfo { tau, .. } =
+			make_householder_in_place(head, buf.rb_mut());
+		for k in 0..N {
+			tail[k] = buf[k].copy();
+		}
+		tau
+	}
+	if const { !(T::IS_NATIVE_F32 || T::IS_NATIVE_F64) } {
+		return generic(head, tail);
+	}
+	let acc_med = if N == 1 {
+		tail[0].abs2()
+	} else {
+		tail[0].abs2() + tail[1].abs2()
+	};
+	// `norm_l2` takes the unscaled accumulator exactly on this range; NaN fails it too.
+	if !(acc_med >= sqrt_min_positive::<T>()
+		&& acc_med < sqrt_max_positive::<T>())
+	{
+		return generic(head, tail);
+	}
+	let tail_norm = acc_med.sqrt();
+	let mut head_norm = head.abs();
+	// `tail_norm <= sqrt_max_positive^(1/2)` is far below the rescaling threshold; the head
+	// is not.
+	if head_norm > max_positive::<T>() {
+		return generic(head, tail);
+	}
+	if head_norm < min_positive::<T>() {
+		*head = zero();
+		head_norm = zero();
+	}
+	// `tail_norm >= min_positive^(1/4)`, so the generator's identity-reflector exit
+	// (`tail_norm < min_positive`) cannot be taken here.
+	let head_norm = &head_norm;
+	let one_half = &from_f64::<T>(0.5);
+	let norm = head_norm.hypot(&tail_norm);
+	let sign = if *head_norm != zero() {
+		head.mul_real(head_norm.recip())
+	} else {
+		one()
+	};
+	let signed_norm = &(sign * norm);
+	let head_with_beta = &(&*head + signed_norm);
+	let head_with_beta_inv = head_with_beta.recip();
+	for x in tail.iter_mut() {
+		*x *= &head_with_beta_inv;
+	}
+	*head = -signed_norm;
+	one_half * (one::<T>() + (tail_norm * head_with_beta_inv.abs()).abs2())
+}
 /// Applies the 3-element reflector `(1, v2, v3)` with coefficient `t1` to the three columns of
 /// `m`: for every row, `sum = m0 + v2*m1 + v3*m2; m0 -= sum*t1; m1 -= sum*t2; m2 -= sum*t3`.
 /// Same operation order as the scalar loop it replaces, so results are bit-identical; the zipped
@@ -2905,14 +2985,10 @@ pub fn lahqr<T: RealField>(
 					((s2.0).copy(), (s2.1).copy()),
 				);
 				let mut head = v[0].copy();
-				let HouseholderInfo { tau, .. } = make_householder_in_place(
-					&mut head,
-					v.rb_mut().subrows_mut(1, 2),
-				);
-				let tau = &tau.recip();
+				let mut ess = [v[1].copy(), v[2].copy()];
+				let tau = &make_householder_small(&mut head, &mut ess).recip();
 				let v0 = tau;
-				let v1 = &v[1];
-				let v2 = &v[2];
+				let [v1, v2] = &ess;
 				let refsum = &(v0 * &a[(i, i - 1)] + v1 * &a[(i + 1, i - 1)]);
 				if (&a[(i + 1, i - 1)] - refsum * v1).abs()
 					+ (refsum * v2).abs()
@@ -2927,48 +3003,50 @@ pub fn lahqr<T: RealField>(
 		}
 		for i in istart2..istop - 1 {
 			let nr = Ord::min(3, istop - i);
-			let mut t1;
+			// `(1, v2, v3)` and LAPACK's `t1`; `v3` is unused when `nr == 2`.
+			let (t1, v2, v3);
 			if i == istart2 {
 				let h = a.rb().submatrix(i, i, nr, nr);
-				let mut x = v.rb_mut().subrows_mut(0, nr);
 				lahqr_shiftcolumn(
 					h,
-					x.rb_mut(),
+					v.rb_mut().subrows_mut(0, nr),
 					((s1.0).copy(), (s1.1).copy()),
 					((s2.0).copy(), (s2.1).copy()),
 				);
-				let mut beta = x[0].copy();
-				let tail = x.rb_mut().subrows_mut(1, nr - 1);
-				HouseholderInfo { tau: t1, .. } =
-					make_householder_in_place(&mut beta, tail);
-				v[0] = beta;
-				t1 = t1.recip();
+				let mut beta = v[0].copy();
+				if nr == 3 {
+					let mut ess = [v[1].copy(), v[2].copy()];
+					t1 = make_householder_small(&mut beta, &mut ess).recip();
+					[v2, v3] = ess;
+				} else {
+					let mut ess = [v[1].copy()];
+					t1 = make_householder_small(&mut beta, &mut ess).recip();
+					[v2] = ess;
+					v3 = zero();
+				}
 				if i > istart {
 					a[(i, i - 1)] *= one - &t1;
 				}
 			} else {
-				v[0] = a[(i, i - 1)].copy();
-				v[1] = a[(i + 1, i - 1)].copy();
+				let mut beta = a[(i, i - 1)].copy();
 				if nr == 3 {
-					v[2] = a[(i + 2, i - 1)].copy();
-				}
-				let mut beta = v[0].copy();
-				let tail = v.rb_mut().subrows_mut(1, nr - 1);
-				HouseholderInfo { tau: t1, .. } =
-					make_householder_in_place(&mut beta, tail);
-				t1 = t1.recip();
-				v[0] = beta.copy();
-				a[(i, i - 1)] = beta.copy();
-				a[(i + 1, i - 1)] = zero();
-				if nr == 3 {
+					let mut ess =
+						[a[(i + 1, i - 1)].copy(), a[(i + 2, i - 1)].copy()];
+					t1 = make_householder_small(&mut beta, &mut ess).recip();
+					[v2, v3] = ess;
 					a[(i + 2, i - 1)] = zero();
+				} else {
+					let mut ess = [a[(i + 1, i - 1)].copy()];
+					t1 = make_householder_small(&mut beta, &mut ess).recip();
+					[v2] = ess;
+					v3 = zero();
 				}
+				a[(i, i - 1)] = beta;
+				a[(i + 1, i - 1)] = zero();
 			}
-			let t1 = &t1;
-			let v2 = &v[1];
+			let (t1, v2, v3) = (&t1, &v2, &v3);
 			let t2 = &(t1 * v2);
 			if nr == 3 {
-				let v3 = &v[2];
 				let t3 = &(t1 * v3);
 				let c = (v2, v3, t1, t2, t3);
 				apply_reflector3_to_cols(
@@ -3184,6 +3262,74 @@ mod tests {
 				assert!(im_v[k].to_bits() == im[k].to_bits());
 			}
 		}
+	}
+	/// tensor4all/colmat-rs#390: `lahqr`'s register-held 2/3-entry reflector generator returns
+	/// the generic generator's `beta`, essential part and `tau` bit for bit, across the
+	/// magnitudes where `norm_l2` and the generator switch to their rescaled paths, with signed
+	/// zeros, subnormals, infinities and NaN.
+	#[test]
+	fn small_reflector_is_bit_identical_to_the_generic_generator() {
+		use super::*;
+		use crate::assert;
+		use rand::prelude::*;
+
+		fn same<T: RealField>(a: &T, b: &T) -> bool {
+			(a.is_nan() && b.is_nan()) || (a == b && (a.recip() == b.recip()))
+		}
+		fn check<T: RealField + Copy, const N: usize>(head: T, tail: [T; N]) {
+			let mut col = Col::<T>::from_fn(N, |k| tail[k]);
+			let mut h_ref = head;
+			let HouseholderInfo { tau, .. } =
+				make_householder_in_place(&mut h_ref, col.as_mut());
+			let mut h_new = head;
+			let mut t_new = tail;
+			let tau_new = make_householder_small(&mut h_new, &mut t_new);
+			assert!(same(&tau, &tau_new));
+			assert!(same(&h_ref, &h_new));
+			for k in 0..N {
+				assert!(same(&col[k], &t_new[k]));
+			}
+		}
+		fn run<T: RealField + Copy>(
+			from: impl Fn(f64) -> T,
+			exponents: core::ops::RangeInclusive<i32>,
+		) {
+			let rng = &mut StdRng::seed_from_u64(390);
+			let mut values = vec![
+				0.0,
+				-0.0,
+				1.0,
+				-1.0,
+				f64::INFINITY,
+				f64::NEG_INFINITY,
+				f64::NAN,
+				f64::MIN_POSITIVE,
+				f64::from_bits(1),
+				f64::MAX,
+			];
+			for e in exponents.clone().step_by(7) {
+				values.push(2.0f64.powi(e));
+				values.push(-1.5 * 2.0f64.powi(e));
+			}
+			for &a in &values {
+				for &b in &values {
+					check(from(a), [from(b)]);
+					for &c in &values {
+						check(from(a), [from(b), from(c)]);
+					}
+				}
+			}
+			for _ in 0..20_000 {
+				let mut x = || {
+					let e = rng.random_range(exponents.clone());
+					from((rng.random::<f64>() - 0.5) * 2.0f64.powi(e))
+				};
+				check(x(), [x()]);
+				check(x(), [x(), x()]);
+			}
+		}
+		run::<f64>(|x| x, -1100..=1030);
+		run::<f32>(|x| x as f32, -160..=135);
 	}
 	mod lapack_ports {
 		use super::super::*;
