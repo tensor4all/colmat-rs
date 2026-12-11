@@ -240,10 +240,21 @@ pub fn balance_in_place_with<T: ComplexField>(
 			break;
 		}
 	}
-	if !rescale {
-		// `P` and `N`: no scaling step
-		return Ok(lo..hi);
+	if rescale {
+		scale_active(a, scale, lo, hi);
 	}
+	Ok(lo..hi)
+}
+
+/// The scaling step of [`balance_in_place_with`] on the active range `lo..hi` of
+/// `a`, whose `scale` entries are one on entry.
+fn scale_active<T: ComplexField>(
+	mut a: MatMut<'_, T>,
+	scale: &mut [T::Real],
+	lo: usize,
+	hi: usize,
+) {
+	let n = a.nrows();
 	// Own implementation of Parlett-Reinsch balancing (Numer. Math. 13,
 	// 293-304, 1969), using the 2-norm convergence rule of LAPACK >= 3.5
 	// xGEBAL (James-Langou-Lowery, arXiv:1401.5766). No LAPACK source is
@@ -323,7 +334,154 @@ pub fn balance_in_place_with<T: ComplexField>(
 			break;
 		}
 	}
-	Ok(lo..hi)
+}
+
+/// Workspace of [`balance_counted`]: the two count arrays of the permutation
+/// search.
+pub(super) fn balance_counted_scratch(dim: usize) -> StackReq {
+	StackReq::new::<usize>(dim).and(StackReq::new::<usize>(dim))
+}
+
+/// [`balance_in_place_with`] for the drivers: the same output (matrix, `perm`,
+/// `scale` and range, for every `job`), with a permutation search that is O(n²)
+/// in the worst case. The search of [`balance_in_place_with`] rescans the rows
+/// and columns of the active range after every isolation, which is O(n³) on
+/// some triangular inputs (a lower bidiagonal matrix reads ~n³/6 entries); here
+/// the off-diagonal nonzeros of every active row and column are counted once
+/// and decremented when an index leaves the range, so each isolation costs
+/// O(n). The input must be finite (the drivers check it first).
+pub(super) fn balance_counted<T: ComplexField>(
+	mut a: MatMut<'_, T>,
+	perm: &mut [usize],
+	scale: &mut [T::Real],
+	job: BalanceJob,
+	stack: &mut MemStack,
+) -> core::ops::Range<usize> {
+	let n = a.nrows();
+	assert!(a.ncols() == n && perm.len() == n && scale.len() == n);
+	for i in 0..n {
+		perm[i] = i;
+		scale[i] = one();
+	}
+	let mut lo = 0;
+	let mut hi = n;
+	let permute = matches!(job, BalanceJob::Permute | BalanceJob::Both);
+	let rescale = matches!(job, BalanceJob::Scale | BalanceJob::Both);
+	if permute {
+		let (mut row_nnz, stack) = stack.make_with(n, |_| 0usize);
+		let (mut col_nnz, _) = stack.make_with(n, |_| 0usize);
+		let (lo_, hi_) =
+			isolate_counted(a.rb_mut(), perm, &mut row_nnz, &mut col_nnz);
+		lo = lo_;
+		hi = hi_;
+	}
+	if rescale {
+		scale_active(a, scale, lo, hi);
+	}
+	lo..hi
+}
+
+/// The permutation search of [`balance_counted`]. `row_nnz[i]` (`col_nnz[j]`)
+/// is the number of nonzero off-diagonal entries of row `i` (column `j`) inside
+/// the active range; a row (column) is isolated when its count is zero. The
+/// order of the search is that of [`balance_in_place_with`]: the last isolated
+/// row first, else the first isolated column, so the permutation is the same.
+fn isolate_counted<T: ComplexField>(
+	mut a: MatMut<'_, T>,
+	perm: &mut [usize],
+	row_nnz: &mut [usize],
+	col_nnz: &mut [usize],
+) -> (usize, usize) {
+	let n = a.nrows();
+	// elementary steps: matrix entries read or moved, and count entries
+	// visited
+	let mut cells = n * n;
+	for j in 0..n {
+		for i in 0..n {
+			if i != j && a[(i, j)] != zero() {
+				row_nnz[i] += 1;
+				col_nnz[j] += 1;
+			}
+		}
+	}
+	let mut lo = 0;
+	let mut hi = n;
+	loop {
+		cells += hi - lo;
+		if let Some(i) = (lo..hi).rev().find(|&i| row_nnz[i] == 0) {
+			hi -= 1;
+			swap_rows_idx(a.rb_mut(), i, hi);
+			swap_cols_idx(a.rb_mut(), i, hi);
+			perm.swap(i, hi);
+			row_nnz.swap(i, hi);
+			col_nnz.swap(i, hi);
+			// index `hi` leaves the range: drop its column from the row
+			// counts and its row from the column counts
+			for k in lo..hi {
+				if a[(k, hi)] != zero() {
+					row_nnz[k] -= 1;
+				}
+				if a[(hi, k)] != zero() {
+					col_nnz[k] -= 1;
+				}
+			}
+			cells += 4 * n + 2 * (hi - lo);
+			continue;
+		}
+		cells += hi - lo;
+		if let Some(j) = (lo..hi).find(|&j| col_nnz[j] == 0) {
+			swap_rows_idx(a.rb_mut(), j, lo);
+			swap_cols_idx(a.rb_mut(), j, lo);
+			perm.swap(j, lo);
+			row_nnz.swap(j, lo);
+			col_nnz.swap(j, lo);
+			for k in lo + 1..hi {
+				if a[(k, lo)] != zero() {
+					row_nnz[k] -= 1;
+				}
+				if a[(lo, k)] != zero() {
+					col_nnz[k] -= 1;
+				}
+			}
+			cells += 4 * n + 2 * (hi - lo - 1);
+			lo += 1;
+			continue;
+		}
+		break;
+	}
+	#[cfg(all(test, feature = "std"))]
+	work_counter::add_balance(cells);
+	#[cfg(not(all(test, feature = "std")))]
+	let _ = cells;
+	(lo, hi)
+}
+
+/// Per-thread counters of the work the EVD and Schur drivers hand to their
+/// kernels, for the tests that show the O(n²) bound of a balanced triangular
+/// input (tensor4all/colmat-rs#345). Only compiled for the unit tests.
+#[cfg(all(test, feature = "std"))]
+pub(super) mod work_counter {
+	use core::cell::Cell;
+	std::thread_local! {
+		static BALANCE: Cell<usize> = const { Cell::new(0) };
+		static KERNEL: Cell<usize> = const { Cell::new(0) };
+	}
+	/// Adds the elementary steps of a permutation search.
+	pub fn add_balance(cells: usize) {
+		BALANCE.with(|c| c.set(c.get() + cells));
+	}
+	/// Adds the cells of an operand handed to a dense (Hessenberg, QR,
+	/// accumulation or off-block update) kernel.
+	pub fn add_kernel(cells: usize) {
+		KERNEL.with(|c| c.set(c.get() + cells));
+	}
+	/// Returns `(balance, kernel)` and resets both to zero.
+	pub fn take() -> (usize, usize) {
+		(
+			BALANCE.with(|c| c.replace(0)),
+			KERNEL.with(|c| c.replace(0)),
+		)
+	}
 }
 
 /// Workspace for [`balance_eigenvectors_in_place`].
@@ -385,5 +543,101 @@ pub fn balance_eigenvectors_in_place<T: ComplexField>(
 			tmp[perm[i]] = x[(i, j)].mul_pow2(scale[i].copy());
 		}
 		x.rb_mut().col_mut(j).copy_from(tmp.rb());
+	}
+}
+
+#[cfg(all(test, feature = "std"))]
+mod counted_tests {
+	use super::*;
+	use crate::assert;
+	use crate::{Mat, c64};
+	use dyn_stack::MemBuffer;
+
+	fn lcg(state: &mut u64) -> u64 {
+		*state = state
+			.wrapping_mul(6364136223846793005)
+			.wrapping_add(1442695040888963407);
+		*state >> 33
+	}
+
+	/// The counted search gives the matrix, metadata and range of the scan of
+	/// `balance_in_place_with`, bit for bit, for every job.
+	fn same_as_scan<T: ComplexField>(a: &Mat<T>) {
+		let n = a.nrows();
+		for job in [
+			BalanceJob::None,
+			BalanceJob::Permute,
+			BalanceJob::Scale,
+			BalanceJob::Both,
+		] {
+			let mut b0 = a.clone();
+			let (mut p0, mut s0) = (vec![0; n], vec![zero::<T::Real>(); n]);
+			let r0 = balance_in_place_with(
+				b0.as_mut(),
+				&mut p0,
+				&mut s0,
+				job,
+				Par::Seq,
+				MemStack::new(&mut MemBuffer::new(balance_scratch())),
+			)
+			.unwrap();
+			let mut b1 = a.clone();
+			let (mut p1, mut s1) = (vec![0; n], vec![zero::<T::Real>(); n]);
+			let r1 = balance_counted(
+				b1.as_mut(),
+				&mut p1,
+				&mut s1,
+				job,
+				MemStack::new(&mut MemBuffer::new(balance_counted_scratch(n))),
+			);
+			assert!(r0 == r1);
+			assert!(p0 == p1);
+			assert!(s0 == s1);
+			assert!(b0 == b1);
+		}
+	}
+
+	#[test]
+	fn counted_search_matches_scan() {
+		let mut state = 0x345u64;
+		for n in [0usize, 1, 2, 3, 5, 8, 13, 24] {
+			for density in [0u64, 5, 15, 40, 70, 100] {
+				for _ in 0..4 {
+					let a = Mat::<f64>::from_fn(n, n, |_, _| {
+						if lcg(&mut state) % 100 < density {
+							(lcg(&mut state) % 2001) as f64 / 1000.0 - 1.0
+						} else {
+							0.0
+						}
+					});
+					same_as_scan(&a);
+					let c = Mat::<c64>::from_fn(n, n, |i, j| {
+						c64::new(
+							a[(i, j)],
+							if i == j { 0.0 } else { a[(j, i)] },
+						)
+					});
+					same_as_scan(&c);
+				}
+			}
+			// permuted upper triangular and lower bidiagonal
+			let mut perm: alloc::vec::Vec<usize> = (0..n).collect();
+			for i in (1..n).rev() {
+				perm.swap(i, lcg(&mut state) as usize % (i + 1));
+			}
+			let tri = Mat::<f64>::from_fn(n, n, |i, j| {
+				let (i, j) = (perm[i], perm[j]);
+				if i <= j { (1 + i + 2 * j) as f64 } else { 0.0 }
+			});
+			same_as_scan(&tri);
+			let bidiag = Mat::<f64>::from_fn(n, n, |i, j| {
+				if i == j || i == j + 1 {
+					1.0 + i as f64
+				} else {
+					0.0
+				}
+			});
+			same_as_scan(&bidiag);
+		}
 	}
 }

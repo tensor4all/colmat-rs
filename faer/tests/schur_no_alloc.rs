@@ -3,9 +3,13 @@
 //! `z = Some` and `z = None`, including inputs that trigger internal
 //! `geev_scaling`.
 #![cfg(feature = "std")]
+use colmat::diag::Diag;
 use colmat::dyn_stack::{MemBuffer, MemStack};
-use colmat::linalg::evd::{schur_cplx, schur_real, schur_scratch};
-use colmat::{Col, Mat, Par, ParShape, c32, c64};
+use colmat::linalg::evd::{
+	BalanceJob, ComputeEigenvectors, EvdParams, SchurDecompParams, evd_cplx,
+	evd_real, evd_scratch, schur_cplx, schur_real, schur_scratch,
+};
+use colmat::{Col, Mat, Par, ParShape, Spec, auto, c32, c64};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -184,5 +188,151 @@ fn schur_real_and_cplx_zero_alloc() {
 			n_alloc_c32, 0,
 			"schur_cplx<c32> compute_z={compute_z} allocated"
 		);
+	}
+}
+
+/// colmat-rs#345 PR 2: the balanced paths allocate nothing either: the Schur
+/// drivers with `BalanceJob::Permute` and the EVD driver with every job, with
+/// and without eigenvectors, on a block upper triangular input that leaves a
+/// nonempty active range with isolated rows and columns on both sides.
+#[test]
+fn balanced_schur_and_evd_zero_alloc() {
+	let n = 12;
+	// isolated 0 and n - 1, an active block 1..n - 1 with a graded coupling
+	let block = |i: usize| (i > 0) as usize + (i + 1 == n) as usize;
+	let pattern = |i: usize, j: usize| {
+		if block(i) > block(j) {
+			0.0
+		} else {
+			entry(i, j) * 2.0f64.powi(i as i32 - j as i32)
+		}
+	};
+	let src = Mat::<f64>::from_fn(n, n, pattern);
+	let src_c = Mat::<c64>::from_fn(n, n, |i, j| {
+		let x = pattern(i, j);
+		c64::new(x, if x == 0.0 { 0.0 } else { entry(j, i) })
+	});
+	let permute_c = Spec::new(SchurDecompParams {
+		balance: BalanceJob::Permute,
+		..auto!(c64)
+	});
+	let permute = Spec::new(SchurDecompParams {
+		balance: BalanceJob::Permute,
+		..auto!(f64)
+	});
+	for compute_z in [true, false] {
+		let mut a = src.clone();
+		let mut z = Mat::<f64>::zeros(n, n);
+		let (mut wr, mut wi) = (Col::<f64>::zeros(n), Col::<f64>::zeros(n));
+		let mut mem = MemBuffer::new(schur_scratch::<f64>(
+			n,
+			compute_z,
+			ParShape::Seq,
+			permute,
+		));
+		let n_alloc = allocations(|| {
+			a.copy_from(&src);
+			schur_real(
+				a.as_mut(),
+				compute_z.then_some(z.as_mut()),
+				wr.as_mut(),
+				wi.as_mut(),
+				Par::Seq,
+				MemStack::new(&mut mem),
+				permute,
+			)
+			.unwrap();
+		});
+		assert_eq!(n_alloc, 0, "schur_real Permute compute_z={compute_z}");
+
+		let mut ac = src_c.clone();
+		let mut zc = Mat::<c64>::zeros(n, n);
+		let mut wc = Col::<c64>::zeros(n);
+		let mut mem_c = MemBuffer::new(schur_scratch::<c64>(
+			n,
+			compute_z,
+			ParShape::Seq,
+			permute_c,
+		));
+		let n_alloc_c = allocations(|| {
+			ac.copy_from(&src_c);
+			schur_cplx(
+				ac.as_mut(),
+				compute_z.then_some(zc.as_mut()),
+				wc.as_mut(),
+				Par::Seq,
+				MemStack::new(&mut mem_c),
+				permute_c,
+			)
+			.unwrap();
+		});
+		assert_eq!(n_alloc_c, 0, "schur_cplx Permute compute_z={compute_z}");
+	}
+	for balance in [
+		BalanceJob::None,
+		BalanceJob::Permute,
+		BalanceJob::Scale,
+		BalanceJob::Both,
+	] {
+		for vectors in [ComputeEigenvectors::No, ComputeEigenvectors::Yes] {
+			let params = Spec::new(EvdParams {
+				balance,
+				..auto!(f64)
+			});
+			let params_c = Spec::new(EvdParams {
+				balance,
+				..auto!(c64)
+			});
+			let want = vectors == ComputeEigenvectors::Yes;
+			let (mut s_re, mut s_im) =
+				(Diag::<f64>::zeros(n), Diag::<f64>::zeros(n));
+			let (mut ul, mut ur) =
+				(Mat::<f64>::zeros(n, n), Mat::<f64>::zeros(n, n));
+			let mut mem = MemBuffer::new(evd_scratch::<f64>(
+				n,
+				vectors,
+				vectors,
+				ParShape::Seq,
+				params,
+			));
+			let n_alloc = allocations(|| {
+				evd_real(
+					src.as_ref(),
+					s_re.as_mut(),
+					s_im.as_mut(),
+					want.then_some(ul.as_mut()),
+					want.then_some(ur.as_mut()),
+					Par::Seq,
+					MemStack::new(&mut mem),
+					params,
+				)
+				.unwrap();
+			});
+			assert_eq!(n_alloc, 0, "evd_real {balance:?} vectors={want}");
+
+			let mut s = Diag::<c64>::zeros(n);
+			let (mut ul, mut ur) =
+				(Mat::<c64>::zeros(n, n), Mat::<c64>::zeros(n, n));
+			let mut mem = MemBuffer::new(evd_scratch::<c64>(
+				n,
+				vectors,
+				vectors,
+				ParShape::Seq,
+				params_c,
+			));
+			let n_alloc = allocations(|| {
+				evd_cplx(
+					src_c.as_ref(),
+					s.as_mut(),
+					want.then_some(ul.as_mut()),
+					want.then_some(ur.as_mut()),
+					Par::Seq,
+					MemStack::new(&mut mem),
+					params_c,
+				)
+				.unwrap();
+			});
+			assert_eq!(n_alloc, 0, "evd_cplx {balance:?} vectors={want}");
+		}
 	}
 }
