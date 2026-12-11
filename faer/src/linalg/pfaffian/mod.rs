@@ -34,6 +34,7 @@ use pulp::Simd;
 /// assert_eq!(result, Err(PfaffianError::OddDimension));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PfaffianError {
 	/// The input is not square.
 	NonSquare,

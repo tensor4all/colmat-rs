@@ -41,8 +41,9 @@ upstream `faer`.
   reuse via `StackReq::or`; covers `f32`/`f64`/`c32`/`c64`/`fx128`/`cx128` with
   `Par::Seq` and `Par::Team` and zero per-call heap allocation on warm team
   calls. **Breaking:** adds `PfaffianError::NonFiniteInverse` to the
-  non-`#[non_exhaustive]` `PfaffianError` enum (breaks exhaustive matches;
-  allowed by `AGENTS.md`). Evidence class: correctness/API only (no formal
+  `PfaffianError` enum (breaks exhaustive matches); the same release marks the
+  enum `#[non_exhaustive]` (colmat 0.36.0), allowed by `AGENTS.md`. Evidence
+  class: correctness/API only (no formal
   `faer-benchmark` campaign timing claim). Tests:
   `linalg::pfaffian::tests::retained_factors_reconstruct_all_scalar_types`,
   `faer/tests/pfaffian.rs`, `faer/tests/error_traits.rs`,
