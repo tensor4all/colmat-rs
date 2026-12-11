@@ -75,6 +75,15 @@ pub struct SchurDecompParams {
 	pub hessenberg: HessenbergParams,
 	/// schur from hessenberg conversion parameters
 	pub schur: SchurParams,
+	/// balancing before the reduction, like the `?GEBAL(job = 'P')` call of
+	/// `?GEES`: [`BalanceJob::None`] (the default and the auto value) or
+	/// [`BalanceJob::Permute`]. A permutation is an orthogonal/unitary
+	/// similarity, so `Z` stays orthogonal/unitary, and the Hessenberg
+	/// reduction and the QR iteration run on the active range `ilo..ihi` only
+	/// (a triangular input costs O(n²)). [`schur_real`] and [`schur_cplx`]
+	/// panic on [`BalanceJob::Scale`] and [`BalanceJob::Both`]: a diagonal
+	/// scaling is not a unitary similarity.
+	pub balance: BalanceJob,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
 }
@@ -87,6 +96,24 @@ pub struct EvdParams {
 	pub schur: SchurParams,
 	/// eigendecomposition from schur conversion parameters
 	pub evd_from_schur: EvdFromSchurParams,
+	/// balancing before the reduction, like the `?GEBAL` call of `?GEEV`
+	/// (see [`BalanceJob`]); the default and the auto value are
+	/// [`BalanceJob::None`], which leaves every result as it was before this
+	/// field existed.
+	///
+	/// With another job the driver balances `A = P D B D⁻¹ Pᵀ` (`P` a
+	/// permutation, `D` a diagonal of powers of two), runs the Hessenberg
+	/// reduction and the QR iteration on the active range `ilo..ihi` of `B`
+	/// only (the rows and columns that the permutation isolated are already
+	/// triangular and keep their place; the Schur vectors are the identity
+	/// there), and maps the eigenvectors back: a right eigenvector `x` of `B`
+	/// gives `P D x`, a left one `y` gives `P D⁻¹ y`. The eigenvectors are then
+	/// normalized as without balancing (unit 2-norm per eigenvector, per
+	/// conjugate pair in the real case). With [`BalanceJob::Permute`] and a
+	/// triangular input the range is empty, and everything but the eigenvector
+	/// back substitution (which is O(n³) on a dense triangular Schur form, as in
+	/// `?TREVC`) is O(n²).
+	pub balance: BalanceJob,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
 }
@@ -110,6 +137,7 @@ impl<T: ComplexField> Auto<T> for SchurDecompParams {
 		Self {
 			hessenberg: auto!(T),
 			schur: auto!(T),
+			balance: BalanceJob::None,
 			non_exhaustive: NonExhaustive(()),
 		}
 	}
@@ -120,6 +148,7 @@ impl<T: ComplexField> Auto<T> for EvdParams {
 			hessenberg: auto!(T),
 			schur: auto!(T),
 			evd_from_schur: auto!(T),
+			balance: BalanceJob::None,
 			non_exhaustive: NonExhaustive(()),
 		}
 	}
@@ -1693,28 +1722,38 @@ pub fn evd_scratch<T: ComplexField>(
 	let Z = temp_mat_scratch::<T>(n, if compute_eigen { n } else { 0 });
 	let householder = temp_mat_scratch::<T>(bs, n);
 	let apply = linalg::householder::apply_block_householder_sequence_on_the_right_in_place_scratch::<T>(n - 1, bs, n - 1);
+	let phase1 = householder.and(
+		hessenberg::hessenberg_in_place_scratch::<T>(
+			n,
+			bs,
+			par,
+			params.hessenberg.into(),
+		)
+		.or(apply),
+	);
+	let qr = schur::multishift_qr_scratch::<T>(
+		n,
+		n,
+		compute_eigen,
+		compute_eigen,
+		par,
+		params.schur,
+	);
+	if params.balance == BalanceJob::None {
+		return StackReq::all_of(&[H, Z, StackReq::any_of(&[phase1, qr, X])]);
+	}
+	// the off-block update and the back-transform of the eigenvectors fit in
+	// `X`'s workspace
 	StackReq::all_of(&[
 		H,
 		Z,
+		balance_meta_scratch::<T>(n, params.balance),
 		StackReq::any_of(&[
-			householder.and(
-				hessenberg::hessenberg_in_place_scratch::<T>(
-					n,
-					bs,
-					par,
-					params.hessenberg.into(),
-				)
-				.or(apply),
-			),
-			schur::multishift_qr_scratch::<T>(
-				n,
-				n,
-				compute_eigen,
-				compute_eigen,
-				par,
-				params.schur,
-			),
-			X,
+			balance::balance_counted_scratch(n),
+			phase1,
+			qr,
+			update_off_blocks_scratch::<T>(n),
+			X.and(unbalance_rows_scratch::<T>(n)),
 		]),
 	])
 }
@@ -1906,6 +1945,199 @@ pub fn hessenberg_schur_cplx<T: ComplexField>(
 	}
 	Ok(())
 }
+/// The workspace of the balancing metadata (`perm` and `scale`) of the
+/// drivers; empty for [`BalanceJob::None`].
+fn balance_meta_scratch<T: ComplexField>(
+	n: usize,
+	job: BalanceJob,
+) -> StackReq {
+	if job == BalanceJob::None {
+		StackReq::EMPTY
+	} else {
+		StackReq::new::<usize>(n).and(StackReq::new::<T::Real>(n))
+	}
+}
+/// The Hessenberg reduction and the QR iteration of the active block `H` (the
+/// `m x m` range `ilo..ihi` of a balanced matrix, or the whole matrix), with
+/// the optional accumulation of its Schur vectors into `Q` (output only). `s`
+/// (and `s_im`) receive its eigenvalues. Entries below the first subdiagonal
+/// of `H` are left as the QR kernel's workspace.
+#[allow(clippy::too_many_arguments)] // the kernels' parameters, passed through
+#[allow(clippy::missing_transmute_annotations)] // the cast reinterprets the view scalar type in the `IS_REAL` branch; both sides spelled out would repeat the view type
+fn active_block_schur<T: ComplexField>(
+	want_t: bool,
+	mut H: MatMut<'_, T>,
+	mut Q: Option<MatMut<'_, T>>,
+	mut s: ColMut<'_, T>,
+	mut s_im: Option<ColMut<'_, T>>,
+	mut par: Par,
+	stack: &mut MemStack,
+	hessenberg_params: HessenbergParams,
+	schur_params: SchurParams,
+) -> Result<(), EvdError> {
+	let m = H.nrows();
+	if m == 0 {
+		return Ok(());
+	}
+	if m == 1 {
+		if let Some(mut Q) = Q {
+			Q[(0, 0)] = one();
+		}
+		s[0] = H[(0, 0)].copy();
+		if let Some(mut s_im) = s_im {
+			s_im[0] = zero();
+		}
+		return Ok(());
+	}
+	#[cfg(all(test, feature = "std"))]
+	balance::work_counter::add_kernel(m * m);
+	let bs = householder_block_size::<T>(m);
+	{
+		let (mut householder, stack) =
+			unsafe { temp_mat_uninit::<T, _, _>(bs, m - 1, stack) };
+		let mut householder = householder.as_mat_mut();
+		hessenberg::hessenberg_in_place(
+			H.rb_mut(),
+			householder.rb_mut(),
+			par.reborrow(),
+			stack,
+			hessenberg_params.into(),
+		);
+		if let Some(mut Q) = Q.rb_mut() {
+			Q.fill(zero());
+			Q.rb_mut().diagonal_mut().fill(one());
+			linalg::householder::apply_block_householder_sequence_on_the_right_in_place_with_conj(
+				H.rb().submatrix(1, 0, m - 1, m - 1),
+				householder.rb(),
+				Conj::No,
+				Q.rb_mut().submatrix_mut(1, 1, m - 1, m - 1),
+				par.reborrow(),
+				stack,
+			);
+		}
+		for j in 0..m {
+			for i in j + 2..m {
+				H[(i, j)] = zero();
+			}
+		}
+	}
+	let info = if const { T::IS_REAL } {
+		schur::real_schur::multishift_qr::<T::Real>(
+			want_t,
+			unsafe { core::mem::transmute(H.rb_mut()) },
+			unsafe { core::mem::transmute(Q.rb_mut()) },
+			unsafe { core::mem::transmute(s.rb_mut()) },
+			unsafe { core::mem::transmute(s_im.rb_mut().unwrap()) },
+			0,
+			m,
+			par.reborrow(),
+			stack,
+			schur_params,
+		)
+		.0
+	} else {
+		schur::complex_schur::multishift_qr::<T>(
+			want_t,
+			H.rb_mut(),
+			Q.rb_mut(),
+			s.rb_mut(),
+			0,
+			m,
+			par.reborrow(),
+			stack,
+			schur_params,
+		)
+		.0
+	};
+	if info != 0 {
+		return Err(EvdError::NoConvergence);
+	}
+	Ok(())
+}
+/// Workspace of [`update_off_blocks`] for an `n x n` matrix.
+fn update_off_blocks_scratch<T: ComplexField>(n: usize) -> StackReq {
+	temp_mat_scratch::<T>(n, n)
+}
+/// Completes the similarity of the active block `lo..hi` of `H`, whose Schur
+/// vectors are `Q`, on the rest of the matrix (`?HSEQR`'s `wantt` update of the
+/// rows and columns outside `ilo..ihi`): `H[..lo, lo..hi] <- H[..lo, lo..hi] Q`
+/// and `H[lo..hi, hi..] <- Q^H H[lo..hi, hi..]`. The blocks below the active
+/// block are zero after balancing and stay zero.
+fn update_off_blocks<T: ComplexField>(
+	mut H: MatMut<'_, T>,
+	Q: MatRef<'_, T>,
+	lo: usize,
+	hi: usize,
+	mut par: Par,
+	stack: &mut MemStack,
+) {
+	let n = H.nrows();
+	let m = hi - lo;
+	if m == 0 {
+		return;
+	}
+	#[cfg(all(test, feature = "std"))]
+	balance::work_counter::add_kernel(m * (lo + (n - hi)));
+	if lo > 0 {
+		let (mut tmp, _) = unsafe { temp_mat_uninit::<T, _, _>(lo, m, stack) };
+		let mut tmp = tmp.as_mat_mut();
+		linalg::matmul::matmul(
+			tmp.rb_mut(),
+			Accum::Replace,
+			H.rb().submatrix(0, lo, lo, m),
+			Q,
+			one(),
+			par.reborrow(),
+		);
+		H.rb_mut().submatrix_mut(0, lo, lo, m).copy_from(tmp.rb());
+	}
+	if hi < n {
+		let (mut tmp, _) =
+			unsafe { temp_mat_uninit::<T, _, _>(m, n - hi, stack) };
+		let mut tmp = tmp.as_mat_mut();
+		linalg::matmul::matmul(
+			tmp.rb_mut(),
+			Accum::Replace,
+			Q.adjoint(),
+			H.rb().submatrix(lo, hi, m, n - hi),
+			one(),
+			par.reborrow(),
+		);
+		H.rb_mut()
+			.submatrix_mut(lo, hi, m, n - hi)
+			.copy_from(tmp.rb());
+	}
+}
+/// Workspace of [`unbalance_rows`] for `n` rows.
+fn unbalance_rows_scratch<T: ComplexField>(n: usize) -> StackReq {
+	temp_mat_scratch::<T>(n, 1)
+}
+/// Maps the rows of `x` from the balanced matrix back to the input
+/// (`?GEBAK`): `x_out[perm[i]] = x[i] * scale[i]` for right eigenvectors and
+/// Schur vectors, `x[i] / scale[i]` for left eigenvectors. The scales are
+/// powers of two, so this rounds only on underflow.
+fn unbalance_rows<T: ComplexField>(
+	mut x: MatMut<'_, T>,
+	perm: &[usize],
+	scale: &[T::Real],
+	left: bool,
+	stack: &mut MemStack,
+) {
+	let n = x.nrows();
+	let (mut tmp, _) = unsafe { temp_mat_uninit::<T, _, _>(n, 1, stack) };
+	let mut tmp = tmp.as_mat_mut().col_mut(0);
+	for j in 0..x.ncols() {
+		for i in 0..n {
+			let f = if left {
+				scale[i].recip()
+			} else {
+				scale[i].copy()
+			};
+			tmp[perm[i]] = x[(i, j)].mul_pow2(f);
+		}
+		x.rb_mut().col_mut(j).copy_from(tmp.rb());
+	}
+}
 fn householder_block_size<T: ComplexField>(n: usize) -> usize {
 	linalg::qr::no_pivoting::factor::recommended_block_size::<T>(n - 1, n - 1)
 }
@@ -1927,7 +2159,11 @@ fn schur_form_scratch<T: ComplexField>(
 		par,
 		params.hessenberg.into(),
 	);
-	let phase1 = if compute_z {
+	// with balancing, the active block's Schur vectors are kept for the
+	// off-block update even when `Z` is not requested
+	let balancing = params.balance != BalanceJob::None;
+	let accumulate = compute_z || balancing;
+	let phase1 = if accumulate {
 		let apply = linalg::householder::apply_block_householder_sequence_on_the_right_in_place_scratch::<T>(
 			n - 1,
 			bs,
@@ -1937,16 +2173,27 @@ fn schur_form_scratch<T: ComplexField>(
 	} else {
 		householder.and(hessenberg)
 	};
-	StackReq::any_of(&[
-		phase1,
-		schur::multishift_qr_scratch::<T>(
-			n,
-			n,
-			true,
-			compute_z,
-			par,
-			params.schur,
-		),
+	let qr = schur::multishift_qr_scratch::<T>(
+		n,
+		n,
+		true,
+		accumulate,
+		par,
+		params.schur,
+	);
+	if !balancing {
+		return StackReq::any_of(&[phase1, qr]);
+	}
+	StackReq::all_of(&[
+		balance_meta_scratch::<T>(n, params.balance),
+		temp_mat_scratch::<T>(n, if compute_z { 0 } else { n }),
+		StackReq::any_of(&[
+			balance::balance_counted_scratch(n),
+			phase1,
+			qr,
+			update_off_blocks_scratch::<T>(n),
+			unbalance_rows_scratch::<T>(n),
+		]),
 	])
 }
 /// Overwrites `H` with its real (standardized quasi-triangular) or complex
@@ -1991,79 +2238,75 @@ fn schur_form<T: ComplexField>(
 		z!(H.rb_mut()).for_each(|uz!(h)| *h = h.mul_real(f));
 	}
 
-	let bs = householder_block_size::<T>(n);
-	{
-		let (mut householder, stack) =
-			unsafe { temp_mat_uninit::<T, _, _>(bs, n - 1, stack) };
-		let mut householder = householder.as_mat_mut();
-		hessenberg::hessenberg_in_place(
-			H.rb_mut(),
-			householder.rb_mut(),
-			par.reborrow(),
-			stack,
-			params.hessenberg.into(),
-		);
+	// `?GEES` balances with job `P` after the scaling; the reduction and the
+	// QR iteration then run on the active block `lo..hi` only
+	let job = params.balance;
+	let balancing = job != BalanceJob::None;
+	let (mut meta, stack) = if balancing {
+		let (perm, stack) = stack.make_with(n, |i| i);
+		let (scale, stack) = stack.make_with(n, |_| one::<T::Real>());
+		(Some((perm, scale)), stack)
+	} else {
+		(None, stack)
+	};
+	let (lo, hi) = match meta.as_mut() {
+		Some((perm, scale)) => {
+			let range =
+				balance::balance_counted(H.rb_mut(), perm, scale, job, stack);
+			(range.start, range.end)
+		},
+		None => (0, n),
+	};
+	let m = hi - lo;
+	// without `Z`, the active block's Schur vectors are still needed for the
+	// rows and columns outside it
+	let (mut q_tmp, stack) = if Z.is_none() && (lo > 0 || hi < n) {
+		let (q, stack) = unsafe { temp_mat_uninit::<T, _, _>(m, m, stack) };
+		(Some(q), stack)
+	} else {
+		(None, stack)
+	};
+	if balancing {
 		if let Some(mut Z) = Z.rb_mut() {
+			// the identity outside the active block
 			Z.fill(zero());
 			Z.rb_mut().diagonal_mut().fill(one());
-			linalg::householder::apply_block_householder_sequence_on_the_right_in_place_with_conj(
-				H.rb().submatrix(1, 0, n - 1, n - 1),
-				householder.rb(),
-				Conj::No,
-				Z.rb_mut().submatrix_mut(1, 1, n - 1, n - 1),
-				par.reborrow(),
-				stack,
-			);
-		}
-		for j in 0..n {
-			for i in j + 2..n {
-				H[(i, j)] = zero();
-			}
 		}
 	}
-
-	if const { T::IS_REAL } {
-		let (info, _, _) = schur::real_schur::multishift_qr::<T::Real>(
+	{
+		let mut Q = match (Z.rb_mut(), q_tmp.as_mut()) {
+			(Some(Z), _) => Some(Z.submatrix_mut(lo, lo, m, m)),
+			(None, Some(q)) => Some(q.as_mat_mut()),
+			(None, None) => None,
+		};
+		active_block_schur(
 			true,
-			unsafe { core::mem::transmute(H.rb_mut()) },
-			unsafe { core::mem::transmute(Z.rb_mut()) },
-			unsafe { core::mem::transmute(s.rb_mut()) },
-			unsafe { core::mem::transmute(s_im.rb_mut().unwrap()) },
-			0,
-			n,
+			H.rb_mut().submatrix_mut(lo, lo, m, m),
+			Q.rb_mut(),
+			s.rb_mut().subrows_mut(lo, m),
+			s_im.rb_mut().map(|s_im| s_im.subrows_mut(lo, m)),
 			par.reborrow(),
 			stack,
+			params.hessenberg,
 			params.schur,
-		);
-		if info != 0 {
-			return Err(EvdError::NoConvergence);
-		}
-		// Zero the QR kernel's workspace below the first subdiagonal.
-		for j in 0..n {
-			for i in j + 2..n {
+		)?;
+		// Zero the QR kernel's workspace below the first subdiagonal (real) or
+		// the main diagonal (complex) of the active block.
+		let below = if const { T::IS_REAL } { 2 } else { 1 };
+		for j in lo..hi {
+			for i in j + below..hi {
 				H[(i, j)] = zero();
 			}
 		}
-	} else {
-		let (info, _, _) = schur::complex_schur::multishift_qr::<T>(
-			true,
-			H.rb_mut(),
-			Z.rb_mut(),
-			s.rb_mut(),
-			0,
-			n,
-			par.reborrow(),
-			stack,
-			params.schur,
-		);
-		if info != 0 {
-			return Err(EvdError::NoConvergence);
+		if let Some(Q) = Q.rb() {
+			update_off_blocks(H.rb_mut(), Q, lo, hi, par.reborrow(), stack);
 		}
-		// Zero the QR kernel's workspace below the main diagonal.
-		for j in 0..n {
-			for i in j + 1..n {
-				H[(i, j)] = zero();
-			}
+	}
+	// the eigenvalues that the permutation isolated
+	for i in (0..lo).chain(hi..n) {
+		s[i] = H[(i, i)].copy();
+		if let Some(mut s_im) = s_im.rb_mut() {
+			s_im[i] = zero();
 		}
 	}
 
@@ -2133,6 +2376,10 @@ fn schur_form<T: ComplexField>(
 		}
 	}
 
+	if let (Some((perm, scale)), Some(Z)) = (meta.as_ref(), Z.rb_mut()) {
+		// `A = P B Pᵀ` and `B = Z_B T Z_Bᴴ`, so `Z = P Z_B`
+		unbalance_rows(Z, perm, scale, false, stack);
+	}
 	if !H.rb().is_all_finite()
 		|| !s.rb().is_all_finite()
 		|| s_im.rb().is_some_and(|im| !im.is_all_finite())
@@ -2140,6 +2387,16 @@ fn schur_form<T: ComplexField>(
 		return Err(EvdError::NoConvergence);
 	}
 	Ok(())
+}
+/// The Schur drivers keep `Z` orthogonal/unitary: they accept no scaling.
+#[track_caller]
+fn assert_schur_balance(job: BalanceJob) {
+	if !matches!(job, BalanceJob::None | BalanceJob::Permute) {
+		panic!(
+			"the Schur driver accepts BalanceJob::None or BalanceJob::Permute \
+			 only, not {job:?}"
+		);
+	}
 }
 /// Workspace for [`schur_real`] and [`schur_cplx`].
 ///
@@ -2175,8 +2432,16 @@ pub fn schur_scratch<T: ComplexField>(
 /// Applies range scaling internally (as `?GEES` / `?GEEV` do) and undoes it on
 /// `T` and `(wr, wi)`; `Z` stays orthogonal.
 ///
+/// With [`SchurDecompParams::balance`] set to [`BalanceJob::Permute`], the
+/// matrix is permuted first (as `?GEES` calls `?GEBAL` with job `P`): the rows
+/// and columns that isolate eigenvalues stay triangular, the Hessenberg
+/// reduction and the QR iteration run on the active range `ilo..ihi` only, and
+/// `Z` (a permutation outside that range) stays orthogonal.
+///
 /// # Panics
-/// Panics on incompatible dimensions or insufficient scratch.
+/// Panics on incompatible dimensions or insufficient scratch, and when
+/// [`SchurDecompParams::balance`] is [`BalanceJob::Scale`] or
+/// [`BalanceJob::Both`] (a scaling is not an orthogonal similarity).
 ///
 /// # Errors
 /// Returns [`EvdError::NoConvergence`] for nonfinite input, QR nonconvergence,
@@ -2224,6 +2489,7 @@ pub fn schur_real<T: RealField>(
 ) -> Result<(), EvdError> {
 	let n = a.nrows();
 	assert!(all(a.ncols() == n, wr.nrows() == n, wi.nrows() == n));
+	assert_schur_balance(params.config.balance);
 	if let Some(z) = z.rb() {
 		assert!(all(z.nrows() == n, z.ncols() == n));
 	}
@@ -2248,9 +2514,18 @@ pub fn schur_real<T: RealField>(
 /// Applies range scaling internally (as `?GEES` / `?GEEV` do) and undoes it on
 /// `T` and `w`; `Z` stays unitary.
 ///
+/// With [`SchurDecompParams::balance`] set to [`BalanceJob::Permute`], the
+/// matrix is permuted first (as `?GEES` calls `?GEBAL` with job `P`): the rows
+/// and columns that isolate eigenvalues stay triangular, the Hessenberg
+/// reduction and the QR iteration run on the active range `ilo..ihi` only, and
+/// `Z` (a permutation outside that range) stays unitary. On a triangular input
+/// (in any row/column order) the range is empty and the call is O(n²).
+///
 /// # Panics
 /// Panics on incompatible dimensions, a real scalar type, or insufficient
-/// scratch.
+/// scratch, and when [`SchurDecompParams::balance`] is [`BalanceJob::Scale`]
+/// or [`BalanceJob::Both`] (a scaling is not a unitary similarity, so `Z`
+/// would not be unitary).
 ///
 /// # Errors
 /// Returns [`EvdError::NoConvergence`] for nonfinite input, QR nonconvergence,
@@ -2299,6 +2574,7 @@ pub fn schur_cplx<T: ComplexField>(
 	assert!(!T::IS_REAL);
 	let n = a.nrows();
 	assert!(all(a.ncols() == n, w.nrows() == n));
+	assert_schur_balance(params.config.balance);
 	if let Some(z) = z.rb() {
 		assert!(all(z.nrows() == n, z.ncols() == n));
 	}
@@ -2769,26 +3045,15 @@ fn evd_imp<T: ComplexField>(
 			}
 		}
 	}
-	let bs = linalg::qr::no_pivoting::factor::recommended_block_size::<T>(
-		n - 1,
-		n - 1,
-	);
+	let compute_z = u_left.is_some() || u_right.is_some();
 	let mut s = s;
 	let mut s_im = s_im;
 	let (mut H, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
 	let (mut Z, stack) = unsafe {
-		temp_mat_uninit::<T, _, _>(
-			n,
-			if u_left.is_some() || u_right.is_some() {
-				n
-			} else {
-				0
-			},
-			stack,
-		)
+		temp_mat_uninit::<T, _, _>(n, if compute_z { n } else { 0 }, stack)
 	};
 	let mut H = H.as_mat_mut();
-	let mut Z = if u_left.is_some() || u_right.is_some() {
+	let mut Z = if compute_z {
 		Some(Z.as_mat_mut())
 	} else {
 		None
@@ -2799,66 +3064,61 @@ fn evd_imp<T: ComplexField>(
 	if let Some(f) = &scaling {
 		z!(H.rb_mut()).for_each(|uz!(h)| *h = h.mul_real(f));
 	}
-	{
-		let (mut householder, stack) =
-			unsafe { temp_mat_uninit::<T, _, _>(bs, n - 1, stack) };
-		let mut householder = householder.as_mat_mut();
-		hessenberg::hessenberg_in_place(
-			H.rb_mut(),
-			householder.rb_mut(),
-			par.reborrow(),
-			stack,
-			params.hessenberg.into(),
-		);
+	// `?GEEV` balances after the scaling; the reduction and the QR iteration
+	// then run on the active block `lo..hi` only
+	let job = params.balance;
+	let balancing = job != BalanceJob::None;
+	let (mut meta, stack) = if balancing {
+		let (perm, stack) = stack.make_with(n, |i| i);
+		let (scale, stack) = stack.make_with(n, |_| one::<T::Real>());
+		(Some((perm, scale)), stack)
+	} else {
+		(None, stack)
+	};
+	let (lo, hi) = match meta.as_mut() {
+		Some((perm, scale)) => {
+			let range =
+				balance::balance_counted(H.rb_mut(), perm, scale, job, stack);
+			(range.start, range.end)
+		},
+		None => (0, n),
+	};
+	let m = hi - lo;
+	if balancing {
 		if let Some(mut Z) = Z.rb_mut() {
+			// the identity outside the active block
 			Z.fill(zero());
 			Z.rb_mut().diagonal_mut().fill(one());
-			linalg::householder::apply_block_householder_sequence_on_the_right_in_place_with_conj(
-				H.rb().submatrix(1, 0, n - 1, n - 1),
-				householder.rb(),
-				Conj::No,
-				Z.rb_mut().submatrix_mut(1, 1, n - 1, n - 1),
-				par.reborrow(),
-				stack,
-			);
-		}
-		for j in 0..n {
-			for i in j + 2..n {
-				H[(i, j)] = zero();
-			}
 		}
 	}
-	if const { T::IS_REAL } {
-		let (info, _, _) = schur::real_schur::multishift_qr::<T::Real>(
-			Z.is_some(),
-			unsafe { core::mem::transmute(H.rb_mut()) },
-			unsafe { core::mem::transmute(Z.rb_mut()) },
-			unsafe { core::mem::transmute(s.rb_mut()) },
-			unsafe { core::mem::transmute(s_im.rb_mut().unwrap()) },
-			0,
-			n,
-			par.reborrow(),
-			stack,
-			params.schur,
-		);
-		if info != 0 {
-			return Err(EvdError::NoConvergence);
+	active_block_schur(
+		compute_z,
+		H.rb_mut().submatrix_mut(lo, lo, m, m),
+		Z.rb_mut().map(|Z| Z.submatrix_mut(lo, lo, m, m)),
+		s.rb_mut().subrows_mut(lo, m),
+		s_im.rb_mut().map(|s_im| s_im.subrows_mut(lo, m)),
+		par.reborrow(),
+		stack,
+		params.hessenberg,
+		params.schur,
+	)?;
+	// the eigenvalues that the permutation isolated
+	for i in (0..lo).chain(hi..n) {
+		s[i] = H[(i, i)].copy();
+		if let Some(mut s_im) = s_im.rb_mut() {
+			s_im[i] = zero();
 		}
-	} else {
-		let (info, _, _) = schur::complex_schur::multishift_qr::<T>(
-			Z.is_some(),
+	}
+	if let Some(Z) = Z.rb() {
+		// the eigenvectors need the whole Schur form
+		update_off_blocks(
 			H.rb_mut(),
-			Z.rb_mut(),
-			s.rb_mut(),
-			0,
-			n,
+			Z.submatrix(lo, lo, m, m),
+			lo,
+			hi,
 			par.reborrow(),
 			stack,
-			params.schur,
 		);
-		if info != 0 {
-			return Err(EvdError::NoConvergence);
-		}
 	}
 	let H = H.rb();
 	if let (Some(mut u), Some(Z)) = (u_right, Z.rb()) {
@@ -2882,17 +3142,41 @@ fn evd_imp<T: ComplexField>(
 				params.evd_from_schur,
 			);
 		}
+		// `U = Z X` with `Z` the identity outside the active block and `X`
+		// upper triangular: the rows outside the block are those of `X`, the
+		// block rows are `Q X[lo..hi, lo..]` (with balancing off, this is the
+		// one product `Z X` over the whole matrix)
+		let X = X.rb();
+		for i in (0..lo).chain(hi..n) {
+			for j in 0..n {
+				u[(i, j)] = if i <= j { X[(i, j)].copy() } else { zero() };
+			}
+		}
+		u.rb_mut().submatrix_mut(lo, 0, m, lo).fill(zero());
 		linalg::matmul::triangular::matmul(
-			u.rb_mut(),
+			u.rb_mut().submatrix_mut(lo, lo, m, m),
 			BlockStructure::Rectangular,
 			Accum::Replace,
-			Z,
+			Z.submatrix(lo, lo, m, m),
 			BlockStructure::Rectangular,
-			X.rb(),
+			X.submatrix(lo, lo, m, m),
 			BlockStructure::TriangularUpper,
 			one(),
 			par.reborrow(),
 		);
+		if hi < n {
+			linalg::matmul::matmul(
+				u.rb_mut().submatrix_mut(lo, hi, m, n - hi),
+				Accum::Replace,
+				Z.submatrix(lo, lo, m, m),
+				X.submatrix(lo, hi, m, n - hi),
+				one(),
+				par.reborrow(),
+			);
+		}
+		if let Some((perm, scale)) = meta.as_ref() {
+			unbalance_rows(u.rb_mut(), perm, scale, false, stack);
+		}
 		normalize_eigenvectors(u.rb_mut(), H);
 		if !eigenvectors_ok(u.rb()) {
 			return Err(EvdError::NoConvergence);
@@ -2921,17 +3205,39 @@ fn evd_imp<T: ComplexField>(
 				params.evd_from_schur,
 			);
 		}
+		// `U = Z X` with `X` lower triangular: as for the right eigenvectors,
+		// the block rows are `Q X[lo..hi, ..hi]`
+		let X = X.rb().reverse_rows_and_cols();
+		for i in (0..lo).chain(hi..n) {
+			for j in 0..n {
+				u[(i, j)] = if i >= j { X[(i, j)].copy() } else { zero() };
+			}
+		}
+		u.rb_mut().submatrix_mut(lo, hi, m, n - hi).fill(zero());
+		if lo > 0 {
+			linalg::matmul::matmul(
+				u.rb_mut().submatrix_mut(lo, 0, m, lo),
+				Accum::Replace,
+				Z.submatrix(lo, lo, m, m),
+				X.submatrix(lo, 0, m, lo),
+				one(),
+				par.reborrow(),
+			);
+		}
 		linalg::matmul::triangular::matmul(
-			u.rb_mut(),
+			u.rb_mut().submatrix_mut(lo, lo, m, m),
 			BlockStructure::Rectangular,
 			Accum::Replace,
-			Z,
+			Z.submatrix(lo, lo, m, m),
 			BlockStructure::Rectangular,
-			X.rb().reverse_rows_and_cols(),
+			X.submatrix(lo, lo, m, m),
 			BlockStructure::TriangularLower,
 			one(),
-			par,
+			par.reborrow(),
 		);
+		if let Some((perm, scale)) = meta.as_ref() {
+			unbalance_rows(u.rb_mut(), perm, scale, true, stack);
+		}
 		normalize_eigenvectors(u.rb_mut(), H);
 		if !eigenvectors_ok(u.rb()) {
 			return Err(EvdError::NoConvergence);
@@ -4604,6 +4910,181 @@ mod dense_range_tests {
 			);
 		for (label, w, _) in evd(a.as_ref()) {
 			assert_eq!(w, [0.0, q as f64], "{label}");
+		}
+	}
+}
+/// tensor4all/colmat-rs#345: with [`BalanceJob::Permute`] a triangular input (in any row and
+/// column order) costs O(n²): the permutation search is counted in elementary steps, and the
+/// dense kernels (Hessenberg reduction, QR iteration, accumulation, off-block update) get no
+/// cell at all, because the active range is empty.
+#[cfg(all(test, feature = "std"))]
+mod balance_work_tests {
+	use super::*;
+	use crate::assert;
+	use crate::c64;
+	use balance::work_counter;
+	use dyn_stack::MemBuffer;
+
+	fn lcg(state: &mut u64) -> u64 {
+		*state = state
+			.wrapping_mul(6364136223846793005)
+			.wrapping_add(1442695040888963407);
+		*state >> 33
+	}
+
+	/// a dense upper triangular matrix under a random symmetric permutation
+	fn permuted_upper(n: usize, seed: u64) -> Mat<c64> {
+		let mut state = seed;
+		let mut perm: Vec<usize> = (0..n).collect();
+		for i in (1..n).rev() {
+			perm.swap(i, lcg(&mut state) as usize % (i + 1));
+		}
+		Mat::from_fn(n, n, |i, j| {
+			let (i, j) = (perm[i], perm[j]);
+			if i <= j {
+				c64::new(1.0 + i as f64 + 0.5 * j as f64, 0.25 * (i + j) as f64)
+			} else {
+				c64::ZERO
+			}
+		})
+	}
+
+	/// lower bidiagonal: the input on which the scan of `balance_in_place_with` reads ~n³/6
+	/// entries
+	fn lower_bidiagonal(n: usize) -> Mat<c64> {
+		Mat::from_fn(n, n, |i, j| {
+			if i == j || i == j + 1 {
+				c64::new(1.0 + i as f64, -(j as f64))
+			} else {
+				c64::ZERO
+			}
+		})
+	}
+
+	/// the entries the scan of `balance_in_place_with` (job `P`) reads, for contrast
+	fn scan_reads(a: &Mat<c64>) -> usize {
+		let mut a = a.clone();
+		let n = a.nrows();
+		let (mut lo, mut hi, mut reads) = (0, n, 0usize);
+		loop {
+			let mut isolated = |a: &Mat<c64>, i: usize, row: bool| {
+				(lo..hi).all(|j| {
+					reads += 1;
+					let x = if row { a[(i, j)] } else { a[(j, i)] };
+					i == j || x == c64::ZERO
+				})
+			};
+			if let Some(i) = (lo..hi).rev().find(|&i| isolated(&a, i, true)) {
+				hi -= 1;
+				crate::perm::swap_rows_idx(a.as_mut(), i, hi);
+				crate::perm::swap_cols_idx(a.as_mut(), i, hi);
+				continue;
+			}
+			if let Some(j) = (lo..hi).find(|&j| isolated(&a, j, false)) {
+				crate::perm::swap_rows_idx(a.as_mut(), j, lo);
+				crate::perm::swap_cols_idx(a.as_mut(), j, lo);
+				lo += 1;
+				continue;
+			}
+			break;
+		}
+		reads
+	}
+
+	fn evd_work(a: &Mat<c64>, balance: BalanceJob) -> (usize, usize) {
+		let n = a.nrows();
+		let params = Spec::new(EvdParams {
+			balance,
+			..auto!(c64)
+		});
+		let mut mem = MemBuffer::new(evd_scratch::<c64>(
+			n,
+			ComputeEigenvectors::No,
+			ComputeEigenvectors::No,
+			ParShape::Seq,
+			params,
+		));
+		let mut s = Diag::<c64>::zeros(n);
+		work_counter::take();
+		evd_cplx(
+			a.as_ref(),
+			s.as_mut(),
+			None,
+			None,
+			Par::Seq,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap();
+		let work = work_counter::take();
+		if balance == BalanceJob::Permute {
+			// the eigenvalues are the diagonal, exactly, in the balanced order
+			let mut d: Vec<(f64, f64)> =
+				(0..n).map(|i| (a[(i, i)].re, a[(i, i)].im)).collect();
+			let mut e: Vec<(f64, f64)> =
+				(0..n).map(|i| (s[i].re, s[i].im)).collect();
+			d.sort_by(|x, y| x.partial_cmp(y).unwrap());
+			e.sort_by(|x, y| x.partial_cmp(y).unwrap());
+			assert!(d == e);
+		}
+		work
+	}
+
+	fn schur_work(a: &Mat<c64>, balance: BalanceJob) -> (usize, usize) {
+		let n = a.nrows();
+		let params = Spec::new(SchurDecompParams {
+			balance,
+			..auto!(c64)
+		});
+		let mut mem = MemBuffer::new(schur_scratch::<c64>(
+			n,
+			true,
+			ParShape::Seq,
+			params,
+		));
+		let mut t = a.clone();
+		let mut z = Mat::<c64>::zeros(n, n);
+		let mut w = Col::<c64>::zeros(n);
+		work_counter::take();
+		schur_cplx(
+			t.as_mut(),
+			Some(z.as_mut()),
+			w.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap();
+		let work = work_counter::take();
+		let r = (&z * &t * z.adjoint() - a).norm_l2() / a.norm_l2();
+		assert!(r < 1e-14);
+		work
+	}
+
+	#[test]
+	fn permute_on_triangular_input_is_quadratic() {
+		for n in [32usize, 64, 128, 256] {
+			let upper = permuted_upper(n, 0x345 + n as u64);
+			let lower = lower_bidiagonal(n);
+			for (name, a) in
+				[("permuted upper", &upper), ("lower bidiagonal", &lower)]
+			{
+				let (bal, ker) = evd_work(a, BalanceJob::Permute);
+				// one count of the n² entries, then n isolations of at most 8n steps
+				assert!(ker == 0 && bal <= 9 * n * n);
+				let (bal_s, ker_s) = schur_work(a, BalanceJob::Permute);
+				assert!(ker_s == 0 && bal_s == bal);
+				let (bal0, ker0) = evd_work(a, BalanceJob::None);
+				assert!(bal0 == 0 && ker0 == n * n);
+				std::eprintln!(
+					"#345 O(n²) {name:>16} n = {n:>3}: Permute: balance steps {bal:>7} \
+					 ({:.2} n²), dense-kernel cells {ker}; None: dense-kernel cells {ker0} \
+					 (n²); scan of balance_in_place_with: {} reads ({:.2} n²)",
+					bal as f64 / (n * n) as f64,
+					scan_reads(a),
+					scan_reads(a) as f64 / (n * n) as f64,
+				);
+			}
 		}
 	}
 }

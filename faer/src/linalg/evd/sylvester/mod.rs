@@ -511,6 +511,7 @@ fn schur_params(params: &SylvesterParams) -> SchurDecompParams {
 	SchurDecompParams {
 		hessenberg: params.hessenberg,
 		schur: params.schur,
+		balance: super::BalanceJob::None,
 		non_exhaustive: NonExhaustive(()),
 	}
 }
