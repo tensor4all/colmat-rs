@@ -1,3 +1,46 @@
+# colmat 0.36.0 (tensor4all fork; with colmat-traits 0.26.0)
+
+Released 2026-12-11 (Asia/Tokyo). Changes since `colmat` 0.35.0 (tag `v0.35.0`). Numbers are
+tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
+
+## Breaking
+
+- `linalg::pfaffian::PfaffianError::NonFiniteInverse` is a new variant, added by the shared
+  skew-symmetric inverse (`pfaffian_inverse`, `pfaffian_inverse_scratch`, #389, merged as #396).
+  A downstream `match` on `PfaffianError` that listed 0.35.0's four variants no longer compiles.
+- `linalg::pfaffian::PfaffianError` is `#[non_exhaustive]` from this release. A downstream `match`
+  must therefore end in a wildcard arm (which also covers the variant above), and later variants
+  can be added in a minor release. No behaviour change: the variants, their payloads, `Display`
+  and `core::error::Error` are as they were, and the crate's own matches stay exhaustive.
+
+## Added
+
+- Skew-symmetric inverse sharing the Parlett-Reid factors, `linalg::pfaffian::pfaffian_inverse`
+  and `pfaffian_inverse_scratch` (#389, #396), for f32, f64, c32 and c64 with `Par` and an exact
+  scratch query; `a` is not modified. The inverse's unrepresentable cases report
+  `PfaffianError::NonFiniteInverse`.
+  [Decisions and verification](docs/worklogs/2026-12-11-pfaffian-inverse-389.md).
+- A `?GEES`-shaped Schur driver, `linalg::evd::{schur_scratch, schur_real, schur_cplx,
+  SchurDecompParams}` (#345, #393), and `EvdParams::balance` / `SchurDecompParams::balance`
+  (#345, #394), which run the Hessenberg reduction, reflector accumulation and QR iteration on
+  the `?GEBAL` active range and map the vectors back. Defaults are `None` (and auto `None`), so no
+  existing result moves; the Schur drivers accept `None` / `Permute`.
+  [Decisions and limits](docs/worklogs/2026-12-11-evd-balance-active-range-345.md).
+
+## Performance
+
+- LAHQR builds its 2- and 3-entry reflectors (the backward `istart2` probe and the bulge step) in
+  registers instead of through the generic `make_householder_in_place` dispatch (#390, #395).
+  Results are bit-identical, selection and Schur form included; timing on one pinned core, branch
+  against main: -11 to -22 % at n = 16/32/64, within noise at n = 96/128 (multishift path).
+  [Isolation and limits](docs/worklogs/2026-12-10-lahqr-small-reflectors-390.md).
+
+## CI
+
+- `llt_trailing_update_matches_generic` joins the `heavy-lu` nextest group (#397), so it no longer
+  runs beside `llt_team_matches_sequential_bits`; the two together drove an AWS us-east-1 runner to
+  ~1.10 GB RSS per cached worker thread and the job was killed.
+
 # colmat 0.35.0 (tensor4all fork; with colmat-traits 0.26.0)
 
 Numbers are tensor4all/colmat-rs issues or PRs.
