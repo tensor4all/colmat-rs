@@ -2852,6 +2852,89 @@ mod tests {
 		}
 	}
 
+	/// The route of the two one-column `matmul_uninit_imp` products on a team, read from the
+	/// dispatch counters rather than from a time: the column-major `O y` takes the packed
+	/// `private_gemm_x86` product and the row-major-lhs `O^T x` does not. The gate sits above the
+	/// `Par` match, so pinning the branch on a team pins the sequential call as well
+	/// (tensor4all/tenferro-rs#3039, colmat-rs#388).
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn rowmajor_matvec_uninit_leaves_the_packed_gemm_kernel_alone() {
+		use crate::utils::team::{kernel, stats};
+		if kernel::available::<f64>().is_none() {
+			// no packed kernel on this host: both shapes take the fallback
+			return;
+		}
+		let (c, s) = (2048usize, 512usize);
+		let o = Mat::<f64>::from_fn(c, s, |i, j| {
+			let v =
+				(i.wrapping_mul(2_654_435_761).wrapping_add(j * 40_503)) % 1009;
+			v as f64 / 503.0 - 1.0
+		});
+		let x = Mat::<f64>::from_fn(c, 1, |i, _| (i % 13) as f64 * 0.1);
+		let y = Mat::<f64>::from_fn(s, 1, |j, _| (j % 11) as f64 * 0.1);
+		// one one-column product through the uninit entry, into a fresh buffer
+		let mul = |par: Par<'_>, lhs: MatRef<'_, f64>, rows: usize, rhs| {
+			let mut buf = alloc::vec![MaybeUninit::<f64>::uninit(); rows];
+			let dst = matmul_with_conj_uninit(
+				MatUninitMut::from_column_major_slice_mut(&mut buf, rows, 1),
+				lhs,
+				Conj::No,
+				rhs,
+				Conj::No,
+				1.0,
+				par,
+			);
+			(0..rows)
+				.map(|i| dst[(i, 0)])
+				.collect::<alloc::vec::Vec<f64>>()
+		};
+		let mut par = Par::Seq;
+		let packed_seq = mul(par.reborrow(), o.as_ref(), c, y.as_ref());
+		let matvec_seq =
+			mul(par.reborrow(), o.as_ref().transpose(), s, x.as_ref());
+		let (packed_team, matvec_team, packed, matvec) =
+			crate::team::with_team(4, |mut par| {
+				stats::enable(true);
+				let _ = stats::take();
+				let cm = mul(par.reborrow(), o.as_ref(), c, y.as_ref());
+				let packed = stats::take();
+				let rm =
+					mul(par.reborrow(), o.as_ref().transpose(), s, x.as_ref());
+				let matvec = stats::take();
+				stats::enable(false);
+				(cm, rm, packed, matvec)
+			});
+		// the probe sees the packed kernel at this shape (otherwise the assertion below
+		// would hold for the wrong reason)
+		crate::assert!(
+			packed.gemm_tiled + packed.gemm_team_kernel > 0,
+			"column-major n == 1 must run the packed product on the team: {packed:?}"
+		);
+		::core::assert_eq!(
+			matvec.gemm_tiled
+				+ matvec.gemm_team_kernel
+				+ matvec.gemm_below_floor,
+			0,
+			"row-major-lhs n == 1 must take the matvec route: {matvec:?}"
+		);
+		// and the route computes the same product: rows are independent reductions, so the
+		// team's row split of `matvec_rowmajor` is bit-identical to the sequential call
+		for i in 0..s {
+			::core::assert_eq!(
+				matvec_team[i].to_bits(),
+				matvec_seq[i].to_bits(),
+				"O^T x row {i} differs between 4T and 1T"
+			);
+		}
+		for (i, (a, b)) in packed_team.iter().zip(&packed_seq).enumerate() {
+			crate::assert!(
+				(a - b).abs() <= 1e-12 * (1.0 + b.abs()),
+				"O y row {i}: {a} vs {b}"
+			);
+		}
+	}
+
 	#[test]
 	fn test_matmul_with_conj_uninit_strided_and_conjugated() {
 		let lhs = mat![
