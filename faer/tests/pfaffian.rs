@@ -347,6 +347,49 @@ fn insufficient_scratch_panics() {
 	let _ = pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut memory));
 }
 
+// `pfaffian_scratch` is tight, not merely sufficient: the size it returns runs
+// to completion and anything below it panics. The unit is bytes, because a
+// `MemBuffer`'s length is its layout size in bytes and dyn-stack checks
+// `remaining_len / sizeof::<T>()` per allocation; the short requirement keeps
+// the alignment, so the shortfall cannot be blamed on an alignment offset.
+//
+// `StackReq::and` rounds every sub-request up to the common alignment (64 bytes
+// for `f64`, from `align_for`), so a buffer one byte short is only guaranteed to
+// fail where that rounding leaves no slack. Here the routine's trailing
+// allocation is the `usize` permutation, `size_of::<usize>() * n` bytes: at
+// n = 8 it is 64 bytes and the declared size is what the routine allocates, so
+// one byte fewer panics; at n = 2 it is 16 bytes and is rounded up to 64, which
+// leaves 48 bytes of slack (measured: 256 declared against 208 in use), so
+// there the shortfall has to be one alignment unit.
+#[test]
+fn scratch_requirement_is_tight() {
+	use std::panic::{AssertUnwindSafe, catch_unwind};
+	for n in [2, 8] {
+		let required = pfaffian_scratch::<f64>(n);
+		let shortfall = if n == 8 { 1 } else { required.align_bytes() };
+		let a = Mat::<f64>::zeros(n, n);
+		let run = |required: StackReq| {
+			catch_unwind(AssertUnwindSafe(|| {
+				let mut memory = MemBuffer::new(required);
+				let _ =
+					pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut memory));
+			}))
+		};
+		assert!(
+			run(required).is_ok(),
+			"n={n}: the declared scratch must be sufficient"
+		);
+		assert!(
+			run(StackReq::new_aligned::<u8>(
+				required.size_bytes() - shortfall,
+				required.align_bytes(),
+			))
+			.is_err(),
+			"n={n}: {shortfall} bytes fewer than pfaffian_scratch must panic"
+		);
+	}
+}
+
 #[test]
 fn generic_extended_precision_real_and_complex() {
 	use colmat_traits::{cx128, fx128};
