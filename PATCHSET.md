@@ -3,6 +3,17 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Pending: private-gemm 0.1.31 and the one-column matvec route
+
+- **EXPERIMENT (dependency + routing)**: `t4a-private-gemm-x86` is pinned at `=0.1.31`, which
+  clears the upper vector state at every Rust-to-assembly call boundary (#32), and
+  `matmul_uninit_imp` routes column-major `n == 1` to the same `matvec_*` path as `m == 1`,
+  reversing the tensor4all/faer#200 exception. Zen 5 spot check at `[47, 8] x [8, 1]`: the following
+  SSE2 loop went 5.51 / 6.50 / 6.49 ms at 1T / 4T / 8T with `XSTATE_BV upper 0x44` to
+  1.81 / 1.15 / 1.15 ms with `0x00`; the packed-product cost of the route change at 1T was 0-13 %
+  on the smaller shapes and within run-to-run noise at 4T. Tests pin the route and its bit-identity.
+  [Evidence, limits](docs/worklogs/2026-12-11-matmul-uninit-n1-vecstate.md).
+
 ## Pending EVD experiment
 
 - **EXPERIMENT (draft)**: values-only `self_adjoint_evd` / `tridiagonal_self_adjoint_evd` use a DSTERF-style Pal-Walker-Kahan iteration (`tridiag_evd::sterf`) in place of `qr_algorithm` with no vectors ([#287](https://github.com/tensor4all/colmat-rs/issues/287)). Eigenvalues change in the last bits (bounded by `4 n eps ||T||` in a test); vector paths unchanged apart from the shared `normalize_range` threshold now being DSTERF's `sqrt(SAFMAX)/3` (#312). f64 1T Zen 5: 0.69-0.79 of main, 0.94-1.13 of OpenBLAS `dsyevr('N')`. [Attribution, numbers, decision](docs/worklogs/2026-11-28-sa-evd-values-sterf-287.md).

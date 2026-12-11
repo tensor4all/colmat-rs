@@ -1750,23 +1750,17 @@ fn matmul_uninit_imp<T: ComplexField>(
 		fill_zero();
 		return;
 	}
-	// Route a one-column product whose lhs is row-major (column stride +-1, row stride not +-1)
-	// and whose rhs is contiguous in the matching direction to `matmul_imp`'s `matvec_rowmajor`
-	// kernel (tensor4all/tenferro-rs#3039). The x86 native block below would run its full GEMM
-	// kernel instead, which is 2-3x slower and accumulates in a different order than the
-	// transposed `m == 1` path. Column-major `n == 1` (`lhs.row_stride()` in `{1, -1}`) stays
-	// on `private_gemm_x86`, as decided in tensor4all/faer#200.
-	let rowmajor_matvec = n == 1
-		&& !matches!(lhs.row_stride(), 1 | -1)
-		&& matches!(lhs.col_stride(), 1 | -1)
-		&& rhs.row_stride() == lhs.col_stride();
-	if m == 1 || rowmajor_matvec {
-		// `matmul_imp` sends a one-row product (and a row-major one-column product) to its
-		// `matvec_*` kernels. The x86 native block below would run its full GEMM kernel instead,
-		// which is 2-3x slower and accumulates in a different order (tensor4all/faer#200,
-		// tensor4all/tenferro-rs#3039). Initialize the O(m + n) destination and take the same
-		// route; its prior contents are still never read, and a non-x86 target already reaches
-		// this path through the native fallback below.
+	// Route every one-column product to `matmul_imp`'s `matvec_*` kernels, as the `m == 1`
+	// case below already is: the x86 native block would run its full GEMM kernel instead, which
+	// leaves the upper vector state dirty without a `vzeroupper` on the way out
+	// (tensor4all/tenferro-rs#3042) and accumulates in a different order than the matvec path.
+	if m == 1 || n == 1 {
+		// `matmul_imp` sends a one-row or one-column product to its `matvec_*` kernels. The x86
+		// native block below would run its full GEMM kernel instead, which is 2-3x slower and
+		// accumulates in a different order (tensor4all/faer#200, tensor4all/tenferro-rs#3039) and
+		// left the upper vector state dirty on Zen 5 (tensor4all/tenferro-rs#3042). Initialize
+		// the O(m + n) destination and take the same route; its prior contents are still never
+		// read, and a non-x86 target already reaches this path through the native fallback below.
 		fill_zero();
 		// SAFETY: `fill_zero` wrote every logical element, so the destination is initialized.
 		let dst = unsafe {
@@ -2487,9 +2481,11 @@ mod tests {
 		assert!(result[(1, 0)] == 11.0);
 	}
 
-	/// A one-row destination must take the same `matvec` route as the replace entry and
-	/// produce its bits. The x86 AVX2 native block used to run the full GEMM kernel for one
-	/// row, which is 2.2x slower and accumulates in a different order (tensor4all/faer#200).
+	/// A one-row destination and a one-column one (the matrix-vector shape) must take the same
+	/// `matvec` route as the replace entry and produce its bits. The x86 AVX2 native block used
+	/// to run the full GEMM kernel for one row or one column, which is 2-3x slower and accumulates
+	/// in a different order (tensor4all/faer#200, tensor4all/tenferro-rs#3039,
+	/// tensor4all/tenferro-rs#3042).
 	#[test]
 	fn test_matmul_with_conj_uninit_thin_matches_replace_bits() {
 		let value = |i: usize, j: usize| {
@@ -2497,7 +2493,7 @@ mod tests {
 				(i.wrapping_mul(2_654_435_761).wrapping_add(j * 40_503)) % 1009;
 			x as f64 / 503.0 - 1.0
 		};
-		for (m, k, n) in [(1usize, 141, 282), (1, 141, 141)] {
+		for (m, k, n) in [(1usize, 141, 282), (1, 141, 141), (47, 8, 1)] {
 			let lhs = Mat::<f64>::from_fn(m, k, &value);
 			let rhs = Mat::<f64>::from_fn(k, n, |i, j| value(i + 17, j + 31));
 			let mut expected = Mat::<f64>::zeros(m, n);
@@ -2541,7 +2537,7 @@ mod tests {
 				((x * 7 + i) % 211) as f64 / 105.0 - 1.0,
 			)
 		};
-		for (m, k, n) in [(1usize, 141, 282), (1, 141, 141)] {
+		for (m, k, n) in [(1usize, 141, 282), (1, 141, 141), (47, 8, 1)] {
 			let lhs = Mat::<c64>::from_fn(m, k, &value);
 			let rhs = Mat::<c64>::from_fn(k, n, |i, j| value(i + 17, j + 31));
 			let mut expected = Mat::<c64>::zeros(m, n);
@@ -2852,20 +2848,20 @@ mod tests {
 		}
 	}
 
-	/// The route of the two one-column `matmul_uninit_imp` products on a team, read from the
-	/// dispatch counters rather than from a time: the column-major `O y` takes the packed
-	/// `private_gemm_x86` product and the row-major-lhs `O^T x` does not. The gate sits above the
-	/// `Par` match, so pinning the branch on a team pins the sequential call as well
-	/// (tensor4all/tenferro-rs#3039, colmat-rs#388).
+	/// Both one-column `matmul_uninit_imp` routes take the `matvec` path, read from the dispatch
+	/// counters rather than from a time: neither the column-major `O y` nor the row-major-lhs
+	/// `O^T x` may reach the packed `private_gemm_x86` product. The gate sits above the `Par`
+	/// match, so pinning the branch on a team pins the sequential call as well
+	/// (tensor4all/tenferro-rs#3039, tensor4all/tenferro-rs#3042, colmat-rs#388).
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	#[test]
-	fn rowmajor_matvec_uninit_leaves_the_packed_gemm_kernel_alone() {
+	fn one_column_matvec_uninit_takes_the_matvec_route() {
 		use crate::utils::team::{kernel, stats};
 		if kernel::available::<f64>().is_none() {
-			// no packed kernel on this host: both shapes take the fallback
+			// no packed kernel on this host: every shape takes the fallback
 			return;
 		}
-		let (c, s) = (2048usize, 512usize);
+		let (c, s) = (47usize, 8usize);
 		let o = Mat::<f64>::from_fn(c, s, |i, j| {
 			let v =
 				(i.wrapping_mul(2_654_435_761).wrapping_add(j * 40_503)) % 1009;
@@ -2873,61 +2869,70 @@ mod tests {
 		});
 		let x = Mat::<f64>::from_fn(c, 1, |i, _| (i % 13) as f64 * 0.1);
 		let y = Mat::<f64>::from_fn(s, 1, |j, _| (j % 11) as f64 * 0.1);
-		// one one-column product through the uninit entry, into a fresh buffer
-		let mul = |par: Par<'_>, lhs: MatRef<'_, f64>, rows: usize, rhs| {
-			let mut buf = alloc::vec![MaybeUninit::<f64>::uninit(); rows];
-			let dst = matmul_with_conj_uninit(
-				MatUninitMut::from_column_major_slice_mut(&mut buf, rows, 1),
-				lhs,
-				Conj::No,
-				rhs,
-				Conj::No,
-				1.0,
-				par,
-			);
-			(0..rows)
-				.map(|i| dst[(i, 0)])
-				.collect::<alloc::vec::Vec<f64>>()
-		};
+		// a two-dimensional control product that must reach the packed kernel, so that a
+		// `0` below cannot be the probe having stopped observing dispatch
+		let square = Mat::<f64>::from_fn(64, 64, |i, j| (i + 3 * j) as f64 * 0.01);
+		let mul =
+			|par: Par<'_>, lhs: MatRef<'_, f64>, rhs: MatRef<'_, f64>, rows: usize, cols: usize| {
+				let mut buf = alloc::vec![MaybeUninit::<f64>::uninit(); rows * cols];
+				let dst = matmul_with_conj_uninit(
+					MatUninitMut::from_column_major_slice_mut(&mut buf, rows, cols),
+					lhs,
+					Conj::No,
+					rhs,
+					Conj::No,
+					1.0,
+					par,
+				);
+				(0..rows * cols).map(|i| dst[(i % rows, i / rows)]).collect::<alloc::vec::Vec<f64>>()
+			};
 		let mut par = Par::Seq;
-		let packed_seq = mul(par.reborrow(), o.as_ref(), c, y.as_ref());
-		let matvec_seq =
-			mul(par.reborrow(), o.as_ref().transpose(), s, x.as_ref());
-		let (packed_team, matvec_team, packed, matvec) =
+		let cm_seq = mul(par.reborrow(), o.as_ref(), y.as_ref(), c, 1);
+		let rm_seq = mul(par.reborrow(), o.as_ref().transpose(), x.as_ref(), s, 1);
+		let (cm_team, rm_team, control, cm, rm) =
 			crate::team::with_team(4, |mut par| {
 				stats::enable(true);
 				let _ = stats::take();
-				let cm = mul(par.reborrow(), o.as_ref(), c, y.as_ref());
-				let packed = stats::take();
-				let rm =
-					mul(par.reborrow(), o.as_ref().transpose(), s, x.as_ref());
-				let matvec = stats::take();
+				let _ = mul(par.reborrow(), square.as_ref(), square.as_ref(), 64, 64);
+				let control = stats::take();
+				let cm = mul(par.reborrow(), o.as_ref(), y.as_ref(), c, 1);
+				let cm_stats = stats::take();
+				let rm = mul(
+					par.reborrow(),
+					o.as_ref().transpose(),
+					x.as_ref(),
+					s,
+					1,
+				);
+				let rm_stats = stats::take();
 				stats::enable(false);
-				(cm, rm, packed, matvec)
+				(cm, rm, control, cm_stats, rm_stats)
 			});
-		// the probe sees the packed kernel at this shape (otherwise the assertion below
-		// would hold for the wrong reason)
 		crate::assert!(
-			packed.gemm_tiled + packed.gemm_team_kernel > 0,
-			"column-major n == 1 must run the packed product on the team: {packed:?}"
+			control.gemm_tiled + control.gemm_team_kernel > 0,
+			"the two-dimensional control must run the packed product: {control:?}"
 		);
 		::core::assert_eq!(
-			matvec.gemm_tiled
-				+ matvec.gemm_team_kernel
-				+ matvec.gemm_below_floor,
+			cm.gemm_tiled + cm.gemm_team_kernel + cm.gemm_below_floor,
 			0,
-			"row-major-lhs n == 1 must take the matvec route: {matvec:?}"
+			"column-major n == 1 must take the matvec route: {cm:?}"
+		);
+		::core::assert_eq!(
+			rm.gemm_tiled + rm.gemm_team_kernel + rm.gemm_below_floor,
+			0,
+			"row-major-lhs n == 1 must take the matvec route: {rm:?}"
 		);
 		// and the route computes the same product: rows are independent reductions, so the
 		// team's row split of `matvec_rowmajor` is bit-identical to the sequential call
 		for i in 0..s {
 			::core::assert_eq!(
-				matvec_team[i].to_bits(),
-				matvec_seq[i].to_bits(),
+				rm_team[i].to_bits(),
+				rm_seq[i].to_bits(),
 				"O^T x row {i} differs between 4T and 1T"
 			);
 		}
-		for (i, (a, b)) in packed_team.iter().zip(&packed_seq).enumerate() {
+		for i in 0..c {
+			let (a, b) = (cm_team[i], cm_seq[i]);
 			crate::assert!(
 				(a - b).abs() <= 1e-12 * (1.0 + b.abs()),
 				"O y row {i}: {a} vs {b}"
