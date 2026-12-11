@@ -537,6 +537,36 @@ fn parallel_regions_allocate_nothing() {
 			);
 			assert_eq!(allocs, 0, "Pfaffian, width {width}");
 
+			// Pfaffian + inverse sharing one Parlett-Reid reduction.
+			let mut inv_out = Mat::<f64>::zeros(258, 258);
+			let mut inv_mem = MemBuffer::new(
+				colmat::linalg::pfaffian::pfaffian_inverse_scratch::<f64>(258),
+			);
+			// Warm any thread-local GEMM packing workspace before counting.
+			let warm_pf = colmat::linalg::pfaffian::pfaffian_inverse(
+				a0.as_ref(),
+				inv_out.as_mut(),
+				par.reborrow(),
+				MemStack::new(&mut inv_mem),
+			)
+			.unwrap();
+			assert!(warm_pf.is_finite());
+			let (allocs, parallel) = counted(|| {
+				let value = colmat::linalg::pfaffian::pfaffian_inverse(
+					a0.as_ref(),
+					inv_out.as_mut(),
+					par.reborrow(),
+					MemStack::new(&mut inv_mem),
+				)
+				.unwrap();
+				assert!(value.is_finite());
+			});
+			assert!(
+				parallel > 0,
+				"pfaffian_inverse, width {width}: no parallel region"
+			);
+			assert_eq!(allocs, 0, "pfaffian_inverse, width {width}");
+
 			// a plain product on the team takes one of two x86 routes, and both must stay
 			// allocation free: a product of at most `TILED_CEILING` serial work is cut into
 			// tiles (no job tables), a larger one goes to the kernel's own job grid, whose

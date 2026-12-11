@@ -1,7 +1,10 @@
 //! Independent definitions and congruences, not fixtures ported from PfaPack.
 use colmat::dyn_stack::{MemBuffer, MemStack, StackReq};
-use colmat::linalg::pfaffian::{PfaffianError, pfaffian, pfaffian_scratch};
-use colmat::{Mat, MatRef, Par, c32, c64};
+use colmat::linalg::pfaffian::{
+	PfaffianError, pfaffian, pfaffian_inverse, pfaffian_inverse_scratch,
+	pfaffian_scratch,
+};
+use colmat::{Mat, MatMut, MatRef, Par, c32, c64};
 use colmat_traits::ComplexField;
 use colmat_traits::ext::*;
 use colmat_traits::math_utils::{eps, from_f64, one, zero};
@@ -426,4 +429,386 @@ fn team_agreement_and_actual_row_dispatch() {
 	check(random_skew(258, 37, |r, _| r as f32));
 	check(random_skew(258, 37, c64::new));
 	check(random_skew(258, 37, |r, i| c32::new(r as f32, i as f32)));
+}
+
+fn compute_inverse<T: ComplexField>(
+	a: MatRef<'_, T>,
+	out: MatMut<'_, T>,
+	par: Par<'_>,
+) -> Result<T, PfaffianError> {
+	let mut memory = MemBuffer::new(pfaffian_inverse_scratch::<T>(a.nrows()));
+	pfaffian_inverse(a, out, par, MemStack::new(&mut memory))
+}
+
+/// Deterministic, well-conditioned skew-symmetric matrix with strengthened 2x2
+/// diagonal blocks (matching the fixture in tensor4all/colmat-rs#389).
+fn deterministic_skew<T: ComplexField>(
+	n: usize,
+	entry: impl Fn(f64, f64) -> T,
+) -> Mat<T> {
+	Mat::from_fn(n, n, |i, j| {
+		if i == j {
+			return zero();
+		}
+		let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+		let re = if lo.is_multiple_of(2) && hi == lo + 1 {
+			8.0
+		} else {
+			((lo * 17 + hi * 31) % 23) as f64 / 23.0 - 0.5
+		};
+		let im = if lo.is_multiple_of(2) && hi == lo + 1 {
+			1.5
+		} else {
+			((lo * 13 + hi * 29) % 19) as f64 / 19.0 - 0.5
+		};
+		let v = entry(re, im);
+		if i < j { v } else { -v }
+	})
+}
+
+fn max_residual<T: ComplexField>(
+	a: MatRef<'_, T>,
+	x: MatRef<'_, T>,
+) -> T::Real {
+	let n = a.nrows();
+	let prod = a * x;
+	let mut max_err = zero::<T::Real>();
+	for j in 0..n {
+		for i in 0..n {
+			let target = if i == j { one::<T>() } else { zero::<T>() };
+			let err = (&prod[(i, j)] - &target).abs();
+			if err > max_err {
+				max_err = err;
+			}
+		}
+	}
+	max_err
+}
+
+fn check_skew_inverse<T: ComplexField>(
+	a: MatRef<'_, T>,
+	x: MatRef<'_, T>,
+	factor: f64,
+) {
+	let n = a.nrows();
+	for j in 0..n {
+		assert_eq!(x[(j, j)], zero::<T>(), "nonzero inverse diagonal at {j}");
+		for i in j + 1..n {
+			assert!(x[(i, j)].is_finite(), "nonfinite inverse entry ({i},{j})");
+			assert_eq!(
+				x[(i, j)],
+				-&x[(j, i)],
+				"inverse not skew-symmetric at ({i},{j})"
+			);
+		}
+	}
+	let norm_a = a.norm_max();
+	let norm_x = x.norm_max();
+	let bound = eps::<T::Real>()
+		* from_f64::<T::Real>(factor * n.max(1) as f64)
+		* (&norm_a * &norm_x + one::<T::Real>());
+	let r_ax = max_residual(a, x);
+	let r_xa = max_residual(x, a);
+	assert!(
+		r_ax <= bound,
+		"n={n}: max |A X - I| = {r_ax:?} > bound {bound:?}"
+	);
+	assert!(
+		r_xa <= bound,
+		"n={n}: max |X A - I| = {r_xa:?} > bound {bound:?}"
+	);
+}
+
+fn inverse_deterministic_cases<T: ComplexField>(
+	entry: impl Copy + Fn(f64, f64) -> T,
+	factor: f64,
+) {
+	for n in [0, 2, 4, 8, 16, 26, 32, 64] {
+		for a in [
+			deterministic_skew(n, entry),
+			random_skew(n, 389 + n as u64, entry),
+		] {
+			let before = a.clone();
+			let pf_ref = compute(a.as_ref(), Par::Seq).unwrap();
+			let mut inv = Mat::<T>::zeros(n, n);
+			let pf_inv =
+				compute_inverse(a.as_ref(), inv.as_mut(), Par::Seq).unwrap();
+			assert_eq!(pf_inv, pf_ref, "n={n}: Pfaffian mismatch");
+			check_skew_inverse(a.as_ref(), inv.as_ref(), factor);
+			for j in 0..n {
+				for i in 0..n {
+					assert_eq!(a[(i, j)], before[(i, j)]);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn pfaffian_inverse_matches_pfaffian_and_inverts_deterministic_skew_matrices() {
+	inverse_deterministic_cases(|r, _| r, 64.0);
+	inverse_deterministic_cases(|r, _| r as f32, 64.0);
+	inverse_deterministic_cases(c64::new, 64.0);
+	inverse_deterministic_cases(|r, i| c32::new(r as f32, i as f32), 64.0);
+}
+
+#[test]
+fn pfaffian_inverse_shapes_singularity_and_empty() {
+	let mut empty = MemBuffer::new(StackReq::EMPTY);
+	for (m, n, error) in [
+		(2, 4, PfaffianError::NonSquare),
+		(3, 2, PfaffianError::NonSquare),
+		(3, 3, PfaffianError::OddDimension),
+	] {
+		let a = Mat::<f64>::zeros(m, n);
+		let mut out = Mat::<f64>::zeros(m, m);
+		assert_eq!(
+			pfaffian_inverse(
+				a.as_ref(),
+				out.as_mut(),
+				Par::Seq,
+				MemStack::new(&mut empty),
+			),
+			Err(error)
+		);
+	}
+	let a0 = Mat::<f64>::zeros(0, 0);
+	let mut out0 = Mat::<f64>::zeros(0, 0);
+	assert_eq!(
+		pfaffian_inverse(
+			a0.as_ref(),
+			out0.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut empty),
+		),
+		Ok(1.0)
+	);
+	let mut out8 = Mat::<f64>::zeros(8, 8);
+	assert_eq!(
+		compute_inverse(
+			Mat::<f64>::zeros(8, 8).as_ref(),
+			out8.as_mut(),
+			Par::Seq,
+		),
+		Err(PfaffianError::ZeroPivot { index: 0 })
+	);
+	let mut singular = Mat::<f64>::zeros(4, 4);
+	singular[(1, 0)] = 2.0;
+	let mut out4 = Mat::<f64>::zeros(4, 4);
+	assert_eq!(
+		compute_inverse(singular.as_ref(), out4.as_mut(), Par::Seq),
+		Err(PfaffianError::ZeroPivot { index: 2 })
+	);
+}
+
+#[test]
+#[should_panic]
+fn pfaffian_inverse_insufficient_scratch_panics() {
+	let a = colmat::mat![[0.0, 2.0], [-2.0, 0.0]];
+	let mut out = Mat::<f64>::zeros(2, 2);
+	let mut memory = MemBuffer::new(StackReq::EMPTY);
+	let _ = pfaffian_inverse(
+		a.as_ref(),
+		out.as_mut(),
+		Par::Seq,
+		MemStack::new(&mut memory),
+	);
+}
+
+#[test]
+#[should_panic]
+fn pfaffian_inverse_mismatched_output_panics() {
+	let a = colmat::mat![[0.0, 2.0], [-2.0, 0.0]];
+	let mut out = Mat::<f64>::zeros(4, 4);
+	let mut memory = MemBuffer::new(pfaffian_inverse_scratch::<f64>(2));
+	let _ = pfaffian_inverse(
+		a.as_ref(),
+		out.as_mut(),
+		Par::Seq,
+		MemStack::new(&mut memory),
+	);
+}
+
+#[test]
+fn pfaffian_inverse_lower_triangle_strides_and_buffer_reuse() {
+	let n = 34;
+	let a = deterministic_skew(n, c64::new);
+	let before = a.clone();
+	let mut want_inv = Mat::<c64>::zeros(n, n);
+	let want_pf =
+		compute_inverse(a.as_ref(), want_inv.as_mut(), Par::Seq).unwrap();
+	// Row-major, negative-row-stride input with NaN in diagonal and upper
+	// triangle, paired with a strided, pre-dirtied output buffer.
+	let mut a_backing =
+		Mat::<c64>::from_fn(70, 70, |_, _| c64::new(f64::NAN, f64::NAN));
+	let mut a_view = a_backing
+		.as_mut()
+		.transpose_mut()
+		.reverse_rows_mut()
+		.submatrix_mut(3, 7, n, n);
+	for j in 0..n {
+		for i in j + 1..n {
+			a_view[(i, j)] = a[(i, j)];
+		}
+	}
+	let mut out_backing =
+		Mat::<c64>::from_fn(70, 70, |_, _| c64::new(f64::NAN, f64::INFINITY));
+	let mut out_view = out_backing
+		.as_mut()
+		.transpose_mut()
+		.reverse_rows_mut()
+		.submatrix_mut(5, 2, n, n);
+	let got_pf =
+		compute_inverse(a_view.as_ref(), out_view.as_mut(), Par::Seq).unwrap();
+	assert_eq!(got_pf, want_pf);
+	for j in 0..n {
+		for i in 0..n {
+			assert_eq!(out_view[(i, j)], want_inv[(i, j)]);
+			assert_eq!(a[(i, j)], before[(i, j)]);
+		}
+	}
+}
+
+#[test]
+fn pfaffian_inverse_nonfinite_inverse_and_numerical_failures() {
+	// Nonfinite lower-triangle input -> NumericalFailure.
+	for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+		let mut a = Mat::<f64>::zeros(4, 4);
+		a[(3, 2)] = value;
+		let mut out = Mat::<f64>::zeros(4, 4);
+		assert_eq!(
+			compute_inverse(a.as_ref(), out.as_mut(), Par::Seq),
+			Err(PfaffianError::NumericalFailure)
+		);
+	}
+	// Pfaffian product underflow/overflow -> NumericalFailure.
+	for (first, second) in [(1e-200, 1e-200), (1e200, 1e200)] {
+		let mut a = Mat::<f64>::zeros(4, 4);
+		a[(1, 0)] = -first;
+		a[(3, 2)] = -second;
+		let mut out = Mat::<f64>::zeros(4, 4);
+		assert_eq!(
+			compute_inverse(a.as_ref(), out.as_mut(), Par::Seq),
+			Err(PfaffianError::NumericalFailure)
+		);
+	}
+	// 1. Subnormal 2x2 real: Pfaffian is finite & nonzero, 1/d overflows -> NonFiniteInverse.
+	let tiny = f64::from_bits(1);
+	let mut a2 = Mat::<f64>::zeros(2, 2);
+	a2[(1, 0)] = tiny;
+	assert_eq!(compute(a2.as_ref(), Par::Seq), Ok(-tiny));
+	let mut out2 = Mat::<f64>::zeros(2, 2);
+	assert_eq!(
+		compute_inverse(a2.as_ref(), out2.as_mut(), Par::Seq),
+		Err(PfaffianError::NonFiniteInverse)
+	);
+	// 2. 4x4 real with finite Pf = 1e-2, but one subnormal pivot whose reciprocal overflows.
+	let mut a4 = Mat::<f64>::zeros(4, 4);
+	a4[(1, 0)] = -1e-310;
+	a4[(3, 2)] = -1e308;
+	assert!(compute(a4.as_ref(), Par::Seq).unwrap().is_finite());
+	let mut out4 = Mat::<f64>::zeros(4, 4);
+	assert_eq!(
+		compute_inverse(a4.as_ref(), out4.as_mut(), Par::Seq),
+		Err(PfaffianError::NonFiniteInverse)
+	);
+	// 3. Complex 2x2 with subnormal pivot whose reciprocal overflows -> NonFiniteInverse.
+	for z in [c64::new(tiny, 0.0), c64::new(1e-310, 1e-310)] {
+		let mut c2 = Mat::<c64>::zeros(2, 2);
+		c2[(1, 0)] = z;
+		assert!(compute(c2.as_ref(), Par::Seq).unwrap().is_finite());
+		let mut cout2 = Mat::<c64>::zeros(2, 2);
+		assert_eq!(
+			compute_inverse(c2.as_ref(), cout2.as_mut(), Par::Seq),
+			Err(PfaffianError::NonFiniteInverse)
+		);
+	}
+	// 4. Factor overflow: finite pivots d0=1e-180, d1=1e180 (Pf = 1.0), but L[2,0] = -1e180/1e-180 overflows.
+	let mut factor_ovf = Mat::<f64>::zeros(4, 4);
+	factor_ovf[(1, 0)] = 1e-180;
+	factor_ovf[(2, 1)] = 1e180;
+	factor_ovf[(3, 2)] = 1e180;
+	assert!(compute(factor_ovf.as_ref(), Par::Seq).unwrap().is_finite());
+	assert_eq!(
+		compute_inverse(factor_ovf.as_ref(), out4.as_mut(), Par::Seq),
+		Err(PfaffianError::NonFiniteInverse)
+	);
+	// 5. Weighted overflow: finite L and finite 1/d, but W = D^-1 L^-1 overflows.
+	// d0 = 1e20, d1 = 1e-200 (Pf = 1e-180, 1/d1 = 1e200), L[2,0] = 1e200
+	// (A[2,1] = -1e220): W[3,0] = -L^-1[2,0] / d1 = 1e200 * 1e200 = +inf.
+	let mut w_ovf = Mat::<f64>::zeros(4, 4);
+	w_ovf[(1, 0)] = 1e20;
+	w_ovf[(2, 1)] = -1e220;
+	w_ovf[(3, 2)] = 1e-200;
+	assert!(compute(w_ovf.as_ref(), Par::Seq).unwrap().is_finite());
+	assert_eq!(
+		compute_inverse(w_ovf.as_ref(), out4.as_mut(), Par::Seq),
+		Err(PfaffianError::NonFiniteInverse)
+	);
+	// 6. Final product overflow: finite L^-1 and W, but (L^-T W)[2,0] overflows.
+	// d0 = 1e100, d1 = 1e100, d2 = 1e-200 (Pf = 1.0, 1/d2 = 1e200),
+	// L[4,0] = 1e80 (A[4,1] = -1e180), L[5,2] = 1e80 (A[5,3] = -1e180):
+	// L^-1[4,0] = -1e80, L^-1[5,2] = -1e80, W[5,0] = 1e80 * 1e200 = 1e280 (finite),
+	// (L^-T W)[2,0] = L^-1[5,2] * W[5,0] = (-1e80) * 1e280 = -inf.
+	let mut prod_ovf = Mat::<f64>::zeros(6, 6);
+	prod_ovf[(1, 0)] = 1e100;
+	prod_ovf[(4, 1)] = -1e180;
+	prod_ovf[(3, 2)] = 1e100;
+	prod_ovf[(5, 3)] = -1e180;
+	prod_ovf[(5, 4)] = 1e-200;
+	let mut out6 = Mat::<f64>::zeros(6, 6);
+	assert!(compute(prod_ovf.as_ref(), Par::Seq).unwrap().is_finite());
+	assert_eq!(
+		compute_inverse(prod_ovf.as_ref(), out6.as_mut(), Par::Seq),
+		Err(PfaffianError::NonFiniteInverse)
+	);
+}
+
+#[test]
+fn pfaffian_inverse_extended_precision_real_and_complex() {
+	use colmat_traits::{cx128, fx128};
+	let a = deterministic_skew(8, |r, _| from_f64::<fx128>(r));
+	let pf_ref = compute(a.as_ref(), Par::Seq).unwrap();
+	let mut inv = Mat::<fx128>::zeros(8, 8);
+	let pf_inv = compute_inverse(a.as_ref(), inv.as_mut(), Par::Seq).unwrap();
+	assert_eq!(pf_inv, pf_ref);
+	check_skew_inverse(a.as_ref(), inv.as_ref(), 64.0);
+
+	let a = deterministic_skew(8, |r, i| cx128::new(from_f64(r), from_f64(i)));
+	let pf_ref = compute(a.as_ref(), Par::Seq).unwrap();
+	let mut inv = Mat::<cx128>::zeros(8, 8);
+	let pf_inv = compute_inverse(a.as_ref(), inv.as_mut(), Par::Seq).unwrap();
+	assert_eq!(pf_inv, pf_ref);
+	check_skew_inverse(a.as_ref(), inv.as_ref(), 64.0);
+}
+
+#[cfg(feature = "threadteam")]
+#[test]
+fn pfaffian_inverse_team_agreement() {
+	fn check<T: ComplexField>(a: Mat<T>) {
+		let n = a.nrows();
+		let mut want_inv = Mat::<T>::zeros(n, n);
+		let want_pf =
+			compute_inverse(a.as_ref(), want_inv.as_mut(), Par::Seq).unwrap();
+		check_skew_inverse(a.as_ref(), want_inv.as_ref(), 64.0);
+		for width in [1, 3, 8] {
+			colmat::team::with_team(width, |par| {
+				let mut got_inv = Mat::<T>::zeros(n, n);
+				let got_pf =
+					compute_inverse(a.as_ref(), got_inv.as_mut(), par).unwrap();
+				let bound = eps::<T::Real>()
+					* from_f64::<T::Real>(200.0 * n as f64)
+					* want_pf.clone().abs();
+				assert!(
+					(&got_pf - &want_pf).abs() <= bound,
+					"width={width}: {got_pf:?} vs {want_pf:?}"
+				);
+				check_skew_inverse(a.as_ref(), got_inv.as_ref(), 64.0);
+			});
+		}
+	}
+	check(deterministic_skew(66, |r, _| r));
+	check(deterministic_skew(66, |r, _| r as f32));
+	check(deterministic_skew(66, c64::new));
+	check(deterministic_skew(66, |r, i| c32::new(r as f32, i as f32)));
 }

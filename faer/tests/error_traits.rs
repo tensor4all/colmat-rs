@@ -57,6 +57,7 @@ fn dense_errors() {
 	check(&PfaffianError::OddDimension);
 	check(&PfaffianError::ZeroPivot { index: 1 });
 	check(&PfaffianError::NumericalFailure);
+	check(&PfaffianError::NonFiniteInverse);
 	check(&SvdError::NoConvergence);
 	check(&EvdError::NoConvergence);
 	check(&EvdSchurReorderError { position: 2 });
