@@ -39,6 +39,23 @@ upstream `faer`.
 
 ## Pending public API extension
 
+- EXPERIMENT: run-time `Option<usize>` overrides for the Schur and QZ iteration
+  (`SchurParams::{shift_count, deflation_window}`,
+  `GeneralizedSchurParams::{shift_count, deflation_window, shift_chase_cost}`), with
+  `None` keeping the existing `extern "C"` heuristic and `Some(v)` using `v`
+  ([#134](https://github.com/tensor4all/colmat-rs/issues/134), PR #383). The
+  default heuristics `default_recommended_shift_count`,
+  `default_recommended_deflation_window` and
+  `default_relative_cost_estimate_of_shift_chase_to_matmul` are public, so a
+  caller can override one size range and delegate the rest. Additive only: no
+  field is removed or renamed, and the `faer-ffi` `#[repr(C)]` mirrors are not
+  extended (adding a field would break their ABI; the Rust structs stay plain
+  data). Evidence: `faer/tests/public_schur_params_overrides.rs` covers `Some` /
+  `None` for every field on both structs, the default functions against
+  `auto!`, and bit-for-bit equality of the explicit-`None` and matching-callback
+  paths; `linalg::evd::schur::tests::real_and_complex_schur_overrides_change_multishift_qr_counts`
+  pins the count changes on a fixed input.
+
 - EXPERIMENT: shared Pfaffian and skew-symmetric inverse,
   `linalg::pfaffian::{pfaffian_inverse, pfaffian_inverse_scratch}` and
   `PfaffianError::NonFiniteInverse`
