@@ -3,6 +3,19 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Pending: private-gemm 0.1.31 (clean upper vector state)
+
+- **EXPERIMENT (dependency)**: `t4a-private-gemm-x86` is bumped from `"0.1.30"` to `"0.1.31"`
+  (caret in `faer/Cargo.toml`, locked to `0.1.31` in `Cargo.lock`), which clears the upper vector
+  state (`vzeroupper`) at every Rust-to-assembly call boundary (`t4a-private-gemm-x86#32`,
+  `tensor4all/tenferro-rs#3042`). `matmul_uninit_imp` routing is unchanged (column-major `n == 1`
+  stays on `t4a-private-gemm-x86` per `tensor4all/faer#200`). Zen 5 spot check isolating `0.1.30`
+  vs `0.1.31`: `O y` (`[47, 8] x [8, 1]`) moved from `XSTATE_BV upper 0x44` (following SSE2 loop
+  `10.78 / 6.57 / 3.51 ms` at 1T / 4T / 8T) to `0x00` (`1.81 / 1.26 / 1.17 ms`), and packed 2D
+  `64x64x64` at 1T moved from `0x44` (`5.51 ms`) to `0x00` (`1.81 ms`). Guarded by
+  `matmul_with_conj_uninit_leaves_clean_upper_vector_state`.
+  [Evidence, limits](docs/worklogs/2026-12-11-matmul-uninit-n1-vecstate.md).
+
 ## Pending EVD experiment
 
 - **EXPERIMENT (draft)**: values-only `self_adjoint_evd` / `tridiagonal_self_adjoint_evd` use a DSTERF-style Pal-Walker-Kahan iteration (`tridiag_evd::sterf`) in place of `qr_algorithm` with no vectors ([#287](https://github.com/tensor4all/colmat-rs/issues/287)). Eigenvalues change in the last bits (bounded by `4 n eps ||T||` in a test); vector paths unchanged apart from the shared `normalize_range` threshold now being DSTERF's `sqrt(SAFMAX)/3` (#312). f64 1T Zen 5: 0.69-0.79 of main, 0.94-1.13 of OpenBLAS `dsyevr('N')`. [Attribution, numbers, decision](docs/worklogs/2026-11-28-sa-evd-values-sterf-287.md).

@@ -71,7 +71,10 @@ nano-gemm = { version = "0.2.2", default-features = false }
 # (faer#223): `gemm_team` lends it this thread's workspace, so a warm product allocates nothing.
 # 0.1.30 (#294) adds `gemm_with_stack` and the f64 lower `syrk_lower_block`, neither called
 # here yet, and an Intel-only packed AVX2 driver that is bit-identical to the classical path.
-t4a-private-gemm-x86 = { version = "0.1.30", default-features = false, optional = true }
+# 0.1.31 clears the upper vector state (`vzeroupper`) at every Rust-to-assembly call boundary
+# (#32), which packed products (including column-major one-column `matmul_uninit_imp`) left dirty
+# on Zen 5 (tensor4all/tenferro-rs#3042).
+t4a-private-gemm-x86 = { version = "0.1.31", default-features = false, optional = true }
 
 [features]
 default = [

@@ -2857,7 +2857,7 @@ mod tests {
 	/// `private_gemm_x86` product and the row-major-lhs `O^T x` does not. The gate sits above the
 	/// `Par` match, so pinning the branch on a team pins the sequential call as well
 	/// (tensor4all/tenferro-rs#3039, colmat-rs#388).
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
 	#[test]
 	fn rowmajor_matvec_uninit_leaves_the_packed_gemm_kernel_alone() {
 		use crate::utils::team::{kernel, stats};
@@ -2933,6 +2933,74 @@ mod tests {
 				"O y row {i}: {a} vs {b}"
 			);
 		}
+	}
+
+	/// Packed x86_64 products through `matmul_with_conj_uninit` (both column-major `n == 1`
+	/// `O y` and two-dimensional `n >= 2`) must return with the upper vector state
+	/// (`XSTATE_BV` bits 2 and 6, `YMM_Hi128 | ZMM_Hi256`) clean, as guaranteed by
+	/// `t4a-private-gemm-x86 >= 0.1.31` (tensor4all/tenferro-rs#3042,
+	/// t4a-private-gemm-x86#32).
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn matmul_with_conj_uninit_leaves_clean_upper_vector_state() {
+		use core::arch::x86_64::{__cpuid_count, _xgetbv};
+		let has_packed_kernel = std::arch::is_x86_feature_detected!("avx512f")
+			|| (std::arch::is_x86_feature_detected!("avx2")
+				&& std::arch::is_x86_feature_detected!("fma"));
+		// XGETBV with ECX = 1 needs CPUID.(EAX = 0DH, ECX = 1):EAX[2]
+		let xgetbv1 = (__cpuid_count(0xd, 1).eax & (1 << 2)) != 0;
+		if !has_packed_kernel || !xgetbv1 {
+			return;
+		}
+		#[target_feature(enable = "xsave")]
+		unsafe fn in_use() -> u64 {
+			// SAFETY: `xgetbv1` was checked above, and it implies XSAVE.
+			unsafe { _xgetbv(1) }
+		}
+		const UPPER: u64 = (1 << 2) | (1 << 6);
+
+		let check =
+			|label: &str, lhs: MatRef<'_, f64>, rhs: MatRef<'_, f64>| {
+				let (m, n) = (lhs.nrows(), rhs.ncols());
+				let mut buf = alloc::vec![MaybeUninit::<f64>::uninit(); m * n];
+				crate::utils::simd::clear_upper_vector_state();
+				// SAFETY: `xgetbv1` was checked above.
+				let before = unsafe { in_use() } & UPPER;
+				::core::assert_eq!(
+					before, 0,
+					"{label}: upper vector state not clean before call ({before:#04x})"
+				);
+				let dst = matmul_with_conj_uninit(
+					MatUninitMut::from_column_major_slice_mut(&mut buf, m, n),
+					lhs,
+					Conj::No,
+					rhs,
+					Conj::No,
+					1.0,
+					Par::Seq,
+				);
+				// SAFETY: `xgetbv1` was checked above.
+				let after = unsafe { in_use() } & UPPER;
+				core::hint::black_box(&dst);
+				::core::assert_eq!(
+					after, 0,
+					"{label}: upper vector state dirty after call ({after:#04x})"
+				);
+			};
+
+		// Column-major n == 1 (`O y`, shape of tensor4all/tenferro-rs#3042)
+		let o = Mat::<f64>::from_fn(47, 8, |i, j| ((i * 3 + j) % 7) as f64 * 0.1);
+		let y = Mat::<f64>::from_fn(8, 1, |j, _| (j % 11) as f64 * 0.1);
+		check("O y (47x8x1)", o.as_ref(), y.as_ref());
+
+		// Two-dimensional packed product (n >= 2)
+		let a = Mat::<f64>::from_fn(64, 64, |i, j| {
+			((i + 3 * j) % 13) as f64 * 0.01
+		});
+		let b = Mat::<f64>::from_fn(64, 64, |i, j| {
+			((2 * i + j) % 11) as f64 * 0.01
+		});
+		check("A B (64x64x64)", a.as_ref(), b.as_ref());
 	}
 
 	#[test]
