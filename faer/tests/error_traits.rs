@@ -26,6 +26,7 @@ use colmat::linalg::gevd::{
 	SchurReorderError as GevdSchurReorderError, SelfAdjointGevdError,
 };
 use colmat::linalg::lu::banded::BandedLuError;
+use colmat::linalg::qr::banded::BandedQrError;
 use colmat::linalg::lu::tridiagonal::TridiagonalError;
 use colmat::linalg::pfaffian::PfaffianError;
 use colmat::linalg::polar::PolarError;
@@ -71,6 +72,7 @@ fn dense_errors() {
 	check(&SchurEigenvalueError { position: 2 });
 	check(&PolarError::NoConvergence);
 	check(&BandedLuError::SingularPivot { index: 0 });
+	check(&BandedQrError::ZeroDiagonal { index: 0 });
 	check(&TridiagonalError::SingularPivot { index: 0 });
 }
 

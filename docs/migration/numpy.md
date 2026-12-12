@@ -25,6 +25,7 @@ It maps mathematical operations. There is no binding, no `PyObject`, and no dtyp
 | `scipy.linalg.lu(a)` | `let lu = a.partial_piv_lu(par)`; see the convention note below. |
 | `scipy.linalg.lu_factor(a)` + `lu_solve` | `a.partial_piv_lu(par)`, then `solve` / `solve_in_place`. |
 | `scipy.linalg.qr(a, pivoting=True)` | `a.col_piv_qr(par)` (`faer/src/linalg/solvers.rs:426`); `P()`, `R()` (`:1531`, `:1482`). |
+| `scipy.interpolate._dierckx.qr_reduce` + `fpback` (the solver behind `make_lsq_spline(method="qr")`) | `colmat::linalg::qr::banded::qr_in_place`, then `BandedQrRef::solve_in_place`. The packed layout and the offsets are SciPy's; rows of `R` may differ in sign. |
 | `scipy.linalg.solve_triangular(T, b)` | `colmat::linalg::triangular_solve::solve_lower_triangular_in_place(tri, rhs, par)` (`faer/src/linalg/triangular_solve.rs:283`) or `solve_upper_triangular_in_place` (`:385`). |
 | `np.linalg.norm(a)` (Frobenius) | `a.norm_l2()` (`faer/src/mat/matref.rs:1669`). |
 | `np.linalg.norm(a, np.inf)` | `a.norm_max()` (`faer/src/mat/matref.rs:1658`). |

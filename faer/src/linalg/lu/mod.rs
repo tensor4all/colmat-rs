@@ -10,7 +10,7 @@ pub mod tridiagonal;
 mod lapack;
 
 #[inline]
-fn divide_pivot<T: ComplexField>(lhs: &T, rhs: &T) -> T {
+pub(crate) fn divide_pivot<T: ComplexField>(lhs: &T, rhs: &T) -> T {
 	if T::IS_REAL {
 		return lhs / rhs;
 	}
