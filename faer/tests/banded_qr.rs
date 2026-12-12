@@ -535,6 +535,78 @@ fn rejects_decreasing_offsets() {
 }
 
 #[test]
+#[should_panic(expected = "offsets must not decrease")]
+fn rejects_decreasing_offsets_within_the_appended_rows() {
+	let mut r = Mat::<f64>::zeros(5, 1);
+	let mut y = Mat::<f64>::zeros(5, 1);
+	let _ = banded::qr_in_place(
+		r.as_mut(),
+		&[0, 1, 0, 1, 0],
+		4,
+		y.as_mut(),
+		2,
+		Par::Seq,
+		MemStack::new(&mut []),
+	);
+}
+
+/// The offsets may drop at `start_row`: `R` and `Q^H B` are then still those of all rows.
+///
+/// `R^H R = A^H A` and `R^H (Q^H B)[..nc] = A^H B` hold to first order within
+/// `2 gamma ||A||_F^2` and `2 gamma ||A||_F ||B||_F` (the backward errors of the module
+/// documentation).
+#[test]
+fn appended_rows_may_start_left_of_the_previous_row() {
+	let (nz, nc, k) = (3usize, 6usize, 2usize);
+	// the appended rows start at row 4 (before `R` has `nc` rows) and at row 9
+	for (first, appended) in [
+		(vec![0, 1, 2, 3], vec![0, 0, 1, 2, 3, 3]),
+		(vec![0, 0, 1, 1, 2, 2, 3, 3, 3], vec![0, 1, 3]),
+	] {
+		let m1 = first.len();
+		let offsets = [first, appended].concat();
+		let m = offsets.len();
+		assert!(offsets[m1] < offsets[m1 - 1]);
+		let value = |i: usize, j: usize| {
+			c64::new(
+				((i * 7 + j * 5 + 3) % 11) as f64 - 4.5,
+				((i * 3 + j * 8 + 1) % 13) as f64 - 6.5,
+			)
+		};
+		let packed = Mat::from_fn(m, nz, value);
+		let b = Mat::from_fn(m, k, |i, j| value(j + 2, i));
+		let a = dense(packed.as_ref(), &offsets, nc);
+		let (mut r, mut y) = (packed.clone(), b.clone());
+		let _ = banded::qr_in_place(
+			r.as_mut().submatrix_mut(0, 0, m1, nz),
+			&offsets[..m1],
+			nc,
+			y.as_mut().submatrix_mut(0, 0, m1, k),
+			0,
+			Par::Seq,
+			MemStack::new(&mut []),
+		);
+		let _ = banded::qr_in_place(
+			r.as_mut(),
+			&offsets,
+			nc,
+			y.as_mut(),
+			m1,
+			Par::Seq,
+			MemStack::new(&mut []),
+		);
+		let upper = dense_r(r.as_ref(), nc);
+		let top = y.as_ref().subrows(0, nc);
+		let gamma = C_BACKWARD * f64::EPSILON * (m + nc) as f64;
+		let (norm_a, norm_b) = (a.norm_l2(), b.norm_l2());
+		let gram = (upper.adjoint() * &upper - a.adjoint() * &a).norm_l2();
+		assert!(gram <= 2.0 * gamma * norm_a * norm_a, "{gram:e}");
+		let moment = (upper.adjoint() * top - a.adjoint() * &b).norm_l2();
+		assert!(moment <= 2.0 * gamma * norm_a * norm_b, "{moment:e}");
+	}
+}
+
+#[test]
 #[should_panic(expected = "band exceeds the matrix")]
 fn rejects_band_past_last_column() {
 	let mut r = Mat::<f64>::zeros(3, 2);

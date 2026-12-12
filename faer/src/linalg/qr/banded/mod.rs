@@ -115,8 +115,8 @@ pub fn solve_in_place_scratch() -> StackReq {
 /// same rotations to a block of right-hand sides.
 ///
 /// `r` is the `m x nz` packed matrix: `r[(i, l)]` is the entry of the dense `m x nc` matrix `A` in
-/// row `i` and column `offsets[i] + l`, and every other entry of the row is zero. The offsets do
-/// not decrease. `rhs` holds `m` rows, one column per right-hand side `B`.
+/// row `i` and column `offsets[i] + l`, and every other entry of the row is zero. The offsets of
+/// the rows reduced by one call do not decrease. `rhs` holds `m` rows, one column per right-hand side `B`.
 ///
 /// Rows are processed in order from `start_row`. Row `i` is rotated against the rows `j` with
 /// `offsets[i] <= j < min(i, nc)` above it, with LAPACK `?LARTG` semantics
@@ -131,10 +131,12 @@ pub fn solve_in_place_scratch() -> StackReq {
 ///
 /// # Appending rows
 ///
-/// Rows below `start_row` are taken to be reduced already: they are neither read nor rotated, and
-/// their offsets are not consulted (a reduced row `j < nc` has the implicit offset `j`). To append
-/// rows, reduce the first `m1` rows, then store the new rows below them, extend `offsets`, and call
-/// again with `start_row = m1`. The result is bit for bit the one-shot reduction of all rows.
+/// The rows `0..start_row` are taken to be reduced already, as left by an earlier call: the new rows
+/// are rotated against them, and their offsets are not consulted (a reduced row `j < nc` has the
+/// implicit offset `j`). To append rows, reduce the first `m1` rows, then store the new rows below
+/// them, extend `offsets`, and call again with `start_row = m1`. The first new row may have a
+/// smaller offset than the row before it, so rows can be added anywhere in the band. If the offsets
+/// of all rows together do not decrease, the result is bit for bit the one-shot reduction.
 /// The reduction never fails: a rank lost by the first rows can be restored by a later row, and
 /// rank deficiency is reported only by [`BandedQrRef::solve_in_place`].
 ///
@@ -146,12 +148,13 @@ pub fn solve_in_place_scratch() -> StackReq {
 /// Panics if `offsets.len()` or `rhs.nrows()` differs from the number of rows of `r`, if
 /// `start_row > m`, or for a row `i >= start_row` if
 ///
-/// * its offset is smaller than the previous row's (offsets must not decrease);
+/// * `i > start_row` and its offset is smaller than the previous row's (offsets must not decrease
+///   within one call; row `start_row` is not compared with the reduced row before it);
 /// * the band exceeds the matrix, `offsets[i] + nz > nc`;
 /// * `i < nc` and `offsets[i] > i`. The diagonal of row `i` of `R` would then lie to the left of
 ///   its first possible nonzero, which the packed layout cannot hold. Such a matrix has fewer
-///   than `offsets[i]` rows in its first `offsets[i]` columns, so it is rank deficient, and later
-///   rows, whose offsets do not decrease, cannot change that.
+///   than `offsets[i]` rows in its first `offsets[i]` columns, so it is rank deficient, and the later
+///   rows of the same call, whose offsets do not decrease, cannot change that.
 ///
 /// # Examples
 ///
