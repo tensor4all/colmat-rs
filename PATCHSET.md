@@ -127,6 +127,15 @@ upstream `faer`.
   Evidence is the `banded_cholesky` LAPACK validation family and public contract
   tests. [Design and verification](docs/worklogs/2026-12-03-banded-cholesky-351.md).
 
+- EXPERIMENT: banded QR by Givens rotations and banded back substitution,
+  `linalg::qr::banded` ([#406](https://github.com/tensor4all/colmat-rs/issues/406)).
+  Reduces a packed-row matrix (`nz` consecutive entries per row, SciPy's `qr_reduce` layout) to
+  a banded `R` together with a right-hand-side block, can append rows to an earlier reduction,
+  and reports an exactly zero diagonal of `R` by its dense column. Covers f32/f64/c32/c64. LAPACK
+  has no such routine, so there is no validation family; evidence is the public contract test
+  against SciPy 1.16.3 and LAPACK `?GEQRF`/`?GELS` fixtures, and unit tests against the dense QR.
+  [Design and verification](docs/worklogs/2026-12-12-banded-qr-406.md).
+
 - EXPERIMENT: `Display` and `core::error::Error` for every public error type that lacked them
   ([#348](https://github.com/tensor4all/colmat-rs/issues/348)): `linalg::{svd, evd, gevd, polar}`
   (including `linalg::evd::{SylvesterError, BalanceError}`), `TryReserveError`,
