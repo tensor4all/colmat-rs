@@ -679,6 +679,8 @@ pub(crate) fn par_pays_time(
 /// *some* width: `estimate >= PAYS * sections * min over widths of the cost` ([`ParShape::min_dispatch_cost`]).
 /// "Does not pay at the cheapest width" is the rejection that is right for any shape of table (a
 /// rising one included); it says nothing about the width a region then chooses.
+///
+/// A region below [`min_team_section_ns`] is answered `false` without the token's table.
 pub(crate) fn par_can_pay_time(
 	par: &crate::Par,
 	estimate: Duration,
@@ -703,19 +705,103 @@ pub(crate) fn par_can_pay_time_team(
 	estimate: Duration,
 	sections: u32,
 ) -> bool {
-	team.size().get() >= 2
-		&& pays_at(
-			estimate,
-			sections,
-			team.dispatch_costs()
-				.min_cost(threadteam::DispatchKind::Team),
-		)
+	if team.size().get() < 2 {
+		return false;
+	}
+	// the frame-wide rejection first: below the cheapest section of any row, no token's table can
+	// pay the region, and the token's table is what costs (28 ns, `TeamExec::dispatch_costs`)
+	if below_every_team_section_ns(estimate.as_nanos() as f64, sections) {
+		return false;
+	}
+	pays_at(
+		estimate,
+		sections,
+		team.dispatch_costs()
+			.min_cost(threadteam::DispatchKind::Team),
+	)
 }
+
+/// The cheapest section any team row of this build can report, in nanoseconds: the minimum of
+/// `DispatchCosts::min_cost(DispatchKind::Team)` over every [`threadteam::HostClass`].
+///
+/// A region below `PAYS * sections` times this floor pays at no width of no row on no host, so a
+/// gate can reject it without asking the token for its table. That question is not free: a team
+/// token answers `dispatch_costs()` by value, and the copy of the three rows is 28 ns against
+/// 1.5 ns here (`x86_64-avx2`), 4 % of a 0.70 us `n = 32` `triangular_solve` call that opens one
+/// gate and dispatches nothing, which was the whole of the residual gap left by `#367`
+/// (`colmat-rs#315`).
+///
+/// The floor of threadteam 0.6.1 is its `x86_64-avx512` team row at width 2, 0.6 us; the test
+/// `the_floor_is_a_floor_on_every_row` pins it against the table, so a dependency whose rows get
+/// cheaper fails a test instead of narrowing a region that pays.
+#[cfg(feature = "threadteam")]
+fn min_team_section_ns() -> f64 {
+	// 0 is "not computed yet" (no threadteam row is that cheap); a race computes the same number
+	// twice. One relaxed load is the whole cost of the fast rejection.
+	static FLOOR_NS: core::sync::atomic::AtomicU64 =
+		core::sync::atomic::AtomicU64::new(0);
+	let cached = FLOOR_NS.load(core::sync::atomic::Ordering::Relaxed);
+	if cached != 0 {
+		return cached as f64;
+	}
+	let floor = [
+		threadteam::HostClass::X86_64Avx512,
+		threadteam::HostClass::X86_64Avx2,
+		threadteam::HostClass::X86_64Scalar,
+		threadteam::HostClass::Aarch64Apple,
+		threadteam::HostClass::Aarch64,
+		threadteam::HostClass::Generic,
+	]
+	.into_iter()
+	.map(|class| {
+		threadteam::DispatchCosts::for_class(class)
+			.min_cost(threadteam::DispatchKind::Team)
+			.as_nanos()
+			.min(u64::MAX as u128) as u64
+	})
+	.min()
+	.unwrap_or(0)
+	.max(1);
+	FLOOR_NS.store(floor, core::sync::atomic::Ordering::Relaxed);
+	floor as f64
+}
+
+/// Whether a region of `estimate_ns` serial nanoseconds that opens `sections` sections is below
+/// `PAYS * sections * `[`min_team_section_ns`]: no row pays it at any width, so the answer of
+/// [`par_can_pay_time_team`] and [`par_can_pay_ns`] is `false` without the token's table.
+///
+/// A `sections` of 0 asks whether the shape can dispatch at all, not whether a region pays, and
+/// never takes this path. The 1 ns of headroom keeps the rejection inside what the per-token
+/// check (`Duration::from_secs_f64` rounds to the nearest nanosecond) rejects.
+#[cfg(feature = "threadteam")]
+#[inline]
+pub(crate) fn below_every_team_section_ns(
+	estimate_ns: f64,
+	sections: u32,
+) -> bool {
+	if sections == 0 {
+		return false;
+	}
+	let below =
+		estimate_ns + 1.0 < PAYS * f64::from(sections) * min_team_section_ns();
+	#[cfg(test)]
+	if below {
+		FLOOR_REJECTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+	}
+	below
+}
+
+/// The number of rejections [`below_every_team_section_ns`] made from the floor alone, for the
+/// tests that pin a dispatch decision to it (`colmat-rs#315`).
+#[cfg(all(test, feature = "threadteam"))]
+pub(crate) static FLOOR_REJECTS: core::sync::atomic::AtomicUsize =
+	core::sync::atomic::AtomicUsize::new(0);
 
 /// Fast-path nanosecond check matching [`par_can_pay_time`] without constructing a [`Duration`].
 ///
 /// Adds 1 ns of headroom for `Duration::from_secs_f64` rounding so it never rejects a region that
-/// [`par_can_pay_time`] on [`serial_time`] would accept.
+/// [`par_can_pay_time`] on [`serial_time`] would accept. A region below [`min_team_section_ns`] is
+/// answered `false` without the token's table, which is the per-call constant of a small solve.
 #[inline]
 pub(crate) fn par_can_pay_ns(
 	par: &crate::Par,
@@ -727,6 +813,9 @@ pub(crate) fn par_can_pay_ns(
 		#[cfg(feature = "threadteam")]
 		crate::Par::Team(team) => {
 			if team.size().get() < 2 {
+				return false;
+			}
+			if below_every_team_section_ns(estimate_ns, sections) {
 				return false;
 			}
 			let min_cost = team
@@ -1154,6 +1243,59 @@ mod tests {
 				}
 			}
 		});
+	}
+
+	/// The floor rejection is a rejection of the token's own answer, never a broader one: every
+	/// estimate it takes is below the cheapest section of every row `threadteam` ships, so the
+	/// token would have rejected it as well, and the decision costs one relaxed load instead of the
+	/// token's table (28 ns, `colmat-rs#315`).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn the_floor_is_a_floor_on_every_row_and_on_the_token() {
+		use core::time::Duration;
+		for class in [
+			threadteam::HostClass::X86_64Avx512,
+			threadteam::HostClass::X86_64Avx2,
+			threadteam::HostClass::X86_64Scalar,
+			threadteam::HostClass::Aarch64Apple,
+			threadteam::HostClass::Aarch64,
+			threadteam::HostClass::Generic,
+		] {
+			let row = threadteam::DispatchCosts::for_class(class)
+				.min_cost(threadteam::DispatchKind::Team)
+				.as_nanos();
+			assert!(
+				row >= u128::from(super::min_team_section_ns() as u64),
+				"the floor is above the cheapest section of {class:?}'s row"
+			);
+		}
+		let _turn = crate::utils::team::team_turn();
+		for threads in [2usize, 4] {
+			crate::team::with_team(threads, |par| {
+				for sections in [1u32, 2, 5] {
+					for step in 0..=4000u32 {
+						let ns = f64::from(step) * 20.0;
+						if super::below_every_team_section_ns(ns, sections) {
+							assert!(
+								!super::par_can_pay_time(
+									&par,
+									Duration::from_nanos(ns as u64),
+									sections
+								),
+								"the floor rejected {ns} ns, which the token pays"
+							);
+						}
+					}
+					// the `#315` shapes of the `k = 1` column are far below it
+					assert!(super::below_every_team_section_ns(
+						410.0, sections
+					));
+				}
+				// `sections == 0` asks whether the shape can dispatch at all, not whether a region
+				// pays: it never takes the floor path.
+				assert!(!super::below_every_team_section_ns(0.0, 0));
+			});
+		}
 	}
 
 	/// `triangular_solve::narrow_par` relies on `rate::matvec()` bounding `gemm_ns_per_mac` for

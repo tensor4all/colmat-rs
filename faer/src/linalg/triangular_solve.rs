@@ -1519,6 +1519,51 @@ mod team_dispatch {
 		}
 	}
 
+	/// The `k = 1` column of the `#315` grid (`n = 32..128` on all four native scalars) narrows to
+	/// `Par::Seq` from the frame-wide floor (`cost::min_team_section_ns`) and not from the token:
+	/// a one-column solve that small is below the cheapest section any row `threadteam` ships, so
+	/// the decision never reads the token's cost table -- the copy of its three rows (28 ns) is the
+	/// per-call constant that made a small call slower on four threads than on one. Pinned as a
+	/// decision and as a count of floor rejections, never as a time.
+	#[test]
+	fn small_trsv_decision_comes_from_the_floor_not_the_token() {
+		use core::sync::atomic::Ordering;
+		let _gate = crate::utils::team::team_turn();
+		fn narrow_k1<T: ComplexField>(
+			sizes: &[usize],
+			team: &mut Par<'_>,
+			calls: &mut usize,
+		) {
+			for &n in sizes {
+				core::assert!(
+					matches!(narrow_par::<T>(team.reborrow(), n, 1), Par::Seq),
+					"a one-column solve of {n} did not narrow to Par::Seq"
+				);
+				*calls += 1;
+			}
+		}
+		for threads in [4usize, 8] {
+			crate::team::with_team(threads, |mut team| {
+				let before =
+					crate::utils::cost::FLOOR_REJECTS.load(Ordering::Relaxed);
+				let mut calls = 0usize;
+				// `c64` stops at 96: at 128 its estimate is within 30% of the cheapest section
+				// `threadteam` ships, and a static list must not depend on that margin.
+				narrow_k1::<f64>(&[32, 64, 96, 128], &mut team, &mut calls);
+				narrow_k1::<f32>(&[32, 64, 96, 128], &mut team, &mut calls);
+				narrow_k1::<c32>(&[32, 64, 96, 128], &mut team, &mut calls);
+				narrow_k1::<c64>(&[32, 64, 96], &mut team, &mut calls);
+				let floor = crate::utils::cost::FLOOR_REJECTS
+					.load(Ordering::Relaxed)
+					- before;
+				core::assert!(
+					floor >= calls,
+					"{threads}T: {floor} of {calls} small decisions came from the floor"
+				);
+			});
+		}
+	}
+
 	/// Small `triangular_solve` calls (`n <= 96` across all four dtypes, plus `(128, 1)` and
 	/// strided `(160, 1)` above `NANO_GEMM_THRESHOLD` for `f32`/`f64`/`c32`, plus `(32, 20)`,
 	/// `(12, 80)`, and empty RHS) on a multi-thread team narrow to `Par::Seq` without entering
