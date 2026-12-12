@@ -744,6 +744,15 @@ fn check_schur_and_evd_paths<T>(
 			"{label} schur_cplx ({mode}, n={n}): Q orthogonality err \
 			 {q_orth:.3e} > {bound:.3e}"
 		);
+		for j in 0..n {
+			let wj = c64::new(w[j].re.into(), w[j].im.into());
+			let dw = (wj.re - t64[(j, j)].re).hypot(wj.im - t64[(j, j)].im);
+			assert!(
+				dw <= bound,
+				"{label} schur_cplx ({mode}, n={n}): |w[{j}] - T[{j},{j}]| = \
+				 {dw:.3e} > {bound:.3e}"
+			);
+		}
 	}
 
 	// 2. Direct `evd_cplx` (both left & right eigenvectors) with
@@ -798,6 +807,20 @@ fn check_schur_and_evd_paths<T>(
 			"{label} evd_cplx left ({mode}, n={n}): residual {residual_l:.3e} \
 			 > {bound:.3e}"
 		);
+		for j in 0..n {
+			let norm_r: f64 = ur.col(j).norm_l2().into();
+			assert!(
+				(norm_r - 1.0).abs() <= bound,
+				"{label} evd_cplx right ({mode}, n={n}): col {j} norm \
+				 {norm_r} deviates from 1 by more than {bound:.3e}"
+			);
+			let norm_l: f64 = ul.col(j).norm_l2().into();
+			assert!(
+				(norm_l - 1.0).abs() <= bound,
+				"{label} evd_cplx left ({mode}, n={n}): col {j} norm {norm_l} \
+				 deviates from 1 by more than {bound:.3e}"
+			);
+		}
 	}
 }
 
@@ -1038,8 +1061,8 @@ mod lapack_crosscheck {
 		let mut rwork = vec![0.0f64; 2 * n];
 		let mut work_query = [c64::ZERO; 1];
 		let mut info: i32 = 0;
-		let jobvl = b'N' as i8;
-		let jobvr = b'V' as i8;
+		let jobvl = b'N' as core::ffi::c_char;
+		let jobvr = b'V' as core::ffi::c_char;
 		let ldvl = 1i32;
 		let lwork_query = -1i32;
 
@@ -1102,8 +1125,8 @@ mod lapack_crosscheck {
 		let mut rwork = vec![0.0f32; 2 * n];
 		let mut work_query = [c32::ZERO; 1];
 		let mut info: i32 = 0;
-		let jobvl = b'N' as i8;
-		let jobvr = b'V' as i8;
+		let jobvl = b'N' as core::ffi::c_char;
+		let jobvr = b'V' as core::ffi::c_char;
 		let ldvl = 1i32;
 		let lwork_query = -1i32;
 
