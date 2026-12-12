@@ -26,6 +26,13 @@ tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
   the `?GEBAL` active range and map the vectors back. Defaults are `None` (and auto `None`), so no
   existing result moves; the Schur drivers accept `None` / `Permute`.
   [Decisions and limits](docs/worklogs/2026-12-11-evd-balance-active-range-345.md).
+- Run-time `Option<usize>` overrides for the Schur and QZ iteration on
+  `linalg::evd::SchurParams` (`shift_count`, `deflation_window`) and
+  `linalg::gevd::GeneralizedSchurParams` (`shift_count`, `deflation_window`,
+  `shift_chase_cost`): `Some(v)` uses `v`, `None` keeps the existing `extern "C"` callback.
+  `default_recommended_shift_count`, `default_recommended_deflation_window` and
+  `default_relative_cost_estimate_of_shift_chase_to_matmul` are public, so a caller can delegate.
+  No existing field is removed or renamed, and the FFI layout is unchanged (#134, #383).
 
 ## Performance
 

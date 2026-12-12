@@ -93,7 +93,10 @@ fn cplx_pencil(n: usize) -> (Mat<c64>, Mat<c64>) {
 	(a, b)
 }
 
-fn run_evd_real(a: &Mat<f64>, schur: SchurParams) {
+fn run_evd_real(
+	a: &Mat<f64>,
+	schur: SchurParams,
+) -> (Col<f64>, Col<f64>, Mat<f64>) {
 	let n = a.nrows();
 	let mut evd_params: EvdParams = auto!(f64);
 	evd_params.schur = schur;
@@ -124,9 +127,10 @@ fn run_evd_real(a: &Mat<f64>, schur: SchurParams) {
 		(0..n).all(|i| s_re[i].is_finite() && s_im[i].is_finite()),
 		"evd_real produced non-finite eigenvalues",
 	);
+	(s_re, s_im, u)
 }
 
-fn run_evd_cplx(a: &Mat<c64>, schur: SchurParams) {
+fn run_evd_cplx(a: &Mat<c64>, schur: SchurParams) -> (Col<c64>, Mat<c64>) {
 	let n = a.nrows();
 	let mut evd_params: EvdParams = auto!(c64);
 	evd_params.schur = schur;
@@ -155,9 +159,24 @@ fn run_evd_cplx(a: &Mat<c64>, schur: SchurParams) {
 		(0..n).all(|i| s[i].re.is_finite() && s[i].im.is_finite()),
 		"evd_cplx produced non-finite eigenvalues",
 	);
+	(s, u)
 }
 
-fn run_qz_real(a0: &Mat<f64>, b0: &Mat<f64>, params: GeneralizedSchurParams) {
+type QzRealOutput = (
+	Mat<f64>,
+	Mat<f64>,
+	Mat<f64>,
+	Mat<f64>,
+	Col<f64>,
+	Col<f64>,
+	Col<f64>,
+);
+
+fn run_qz_real(
+	a0: &Mat<f64>,
+	b0: &Mat<f64>,
+	params: GeneralizedSchurParams,
+) -> QzRealOutput {
 	let n = a0.nrows();
 	let mut a = a0.clone();
 	let mut b = b0.clone();
@@ -194,9 +213,17 @@ fn run_qz_real(a0: &Mat<f64>, b0: &Mat<f64>, params: GeneralizedSchurParams) {
 			.all(|i| ar[i].is_finite() && ai[i].is_finite() && beta[i] != 0.0),
 		"real QZ produced invalid eigenvalues",
 	);
+	(a, b, q, z, ar, ai, beta)
 }
 
-fn run_qz_cplx(a0: &Mat<c64>, b0: &Mat<c64>, params: GeneralizedSchurParams) {
+type QzCplxOutput =
+	(Mat<c64>, Mat<c64>, Mat<c64>, Mat<c64>, Col<c64>, Col<c64>);
+
+fn run_qz_cplx(
+	a0: &Mat<c64>,
+	b0: &Mat<c64>,
+	params: GeneralizedSchurParams,
+) -> QzCplxOutput {
 	let n = a0.nrows();
 	let mut a = a0.clone();
 	let mut b = b0.clone();
@@ -234,6 +261,69 @@ fn run_qz_cplx(a0: &Mat<c64>, b0: &Mat<c64>, params: GeneralizedSchurParams) {
 		}),
 		"complex QZ produced invalid eigenvalues",
 	);
+	(a, b, q, z, alpha, beta)
+}
+
+fn assert_f64_mat_bits_eq(lhs: &Mat<f64>, rhs: &Mat<f64>, what: &str) {
+	assert_eq!(
+		(lhs.nrows(), lhs.ncols()),
+		(rhs.nrows(), rhs.ncols()),
+		"{what}: shape"
+	);
+	for j in 0..lhs.ncols() {
+		for i in 0..lhs.nrows() {
+			assert_eq!(
+				lhs[(i, j)].to_bits(),
+				rhs[(i, j)].to_bits(),
+				"{what}: entry ({i}, {j})"
+			);
+		}
+	}
+}
+
+fn assert_c64_mat_bits_eq(lhs: &Mat<c64>, rhs: &Mat<c64>, what: &str) {
+	assert_eq!(
+		(lhs.nrows(), lhs.ncols()),
+		(rhs.nrows(), rhs.ncols()),
+		"{what}: shape"
+	);
+	for j in 0..lhs.ncols() {
+		for i in 0..lhs.nrows() {
+			assert_eq!(
+				lhs[(i, j)].re.to_bits(),
+				rhs[(i, j)].re.to_bits(),
+				"{what}: entry ({i}, {j}) real part"
+			);
+			assert_eq!(
+				lhs[(i, j)].im.to_bits(),
+				rhs[(i, j)].im.to_bits(),
+				"{what}: entry ({i}, {j}) imaginary part"
+			);
+		}
+	}
+}
+
+fn assert_f64_col_bits_eq(lhs: &Col<f64>, rhs: &Col<f64>, what: &str) {
+	assert_eq!(lhs.nrows(), rhs.nrows(), "{what}: length");
+	for i in 0..lhs.nrows() {
+		assert_eq!(lhs[i].to_bits(), rhs[i].to_bits(), "{what}: entry {i}");
+	}
+}
+
+fn assert_c64_col_bits_eq(lhs: &Col<c64>, rhs: &Col<c64>, what: &str) {
+	assert_eq!(lhs.nrows(), rhs.nrows(), "{what}: length");
+	for i in 0..lhs.nrows() {
+		assert_eq!(
+			lhs[i].re.to_bits(),
+			rhs[i].re.to_bits(),
+			"{what}: entry {i} real part"
+		);
+		assert_eq!(
+			lhs[i].im.to_bits(),
+			rhs[i].im.to_bits(),
+			"{what}: entry {i} imaginary part"
+		);
+	}
 }
 
 #[test]
@@ -283,6 +373,140 @@ fn public_defaults_are_callable_and_match_auto() {
 		delegated_shifts(40, 40),
 		default_recommended_shift_count(40, 40)
 	);
+}
+
+#[test]
+fn none_overrides_reproduce_the_default_and_callback_paths_bit_for_bit() {
+	let n = 54;
+	let a_real = real_matrix(n);
+	let a_cplx = cplx_matrix(n);
+
+	// `auto!` and an explicit `None` are the same default path.
+	let auto_schur: SchurParams = auto!(f64);
+	let mut none_schur = auto_schur;
+	none_schur.shift_count = None;
+	none_schur.deflation_window = None;
+	assert_eq!(none_schur.shift_count, None);
+	assert_eq!(none_schur.deflation_window, None);
+
+	let (ar0, ai0, u0) = run_evd_real(&a_real, auto_schur);
+	let (ar1, ai1, u1) = run_evd_real(&a_real, none_schur);
+	assert_f64_col_bits_eq(&ar0, &ar1, "real EVD eigenvalues (real)");
+	assert_f64_col_bits_eq(&ai0, &ai1, "real EVD eigenvalues (imag)");
+	assert_f64_mat_bits_eq(&u0, &u1, "real EVD eigenvectors");
+
+	let (s0, v0) = run_evd_cplx(&a_cplx, auto_schur);
+	let (s1, v1) = run_evd_cplx(&a_cplx, none_schur);
+	assert_c64_col_bits_eq(&s0, &s1, "complex EVD eigenvalues");
+	assert_c64_mat_bits_eq(&v0, &v1, "complex EVD eigenvectors");
+
+	// `Some(v)` and the fn-pointer path agree bit for bit when the callback
+	// returns the same value for every call, including recursive subproblems.
+	extern "C" fn fixed_shift(_: usize, _: usize) -> usize {
+		4
+	}
+	extern "C" fn fixed_window(_: usize, _: usize) -> usize {
+		6
+	}
+
+	let mut via_fn = auto_schur;
+	via_fn.blocking_threshold = 15;
+	via_fn.recommended_shift_count = fixed_shift;
+	via_fn.recommended_deflation_window = fixed_window;
+	let mut via_override = via_fn;
+	via_override.shift_count = Some(4);
+	via_override.deflation_window = Some(6);
+	assert_eq!(via_override.shift_count, Some(4));
+	assert_eq!(via_override.deflation_window, Some(6));
+
+	let (ar0, ai0, u0) = run_evd_real(&a_real, via_fn);
+	let (ar1, ai1, u1) = run_evd_real(&a_real, via_override);
+	assert_f64_col_bits_eq(
+		&ar0,
+		&ar1,
+		"real EVD overridden eigenvalues (real)",
+	);
+	assert_f64_col_bits_eq(
+		&ai0,
+		&ai1,
+		"real EVD overridden eigenvalues (imag)",
+	);
+	assert_f64_mat_bits_eq(&u0, &u1, "real EVD overridden eigenvectors");
+
+	let (s0, v0) = run_evd_cplx(&a_cplx, via_fn);
+	let (s1, v1) = run_evd_cplx(&a_cplx, via_override);
+	assert_c64_col_bits_eq(&s0, &s1, "complex EVD overridden eigenvalues");
+	assert_c64_mat_bits_eq(&v0, &v1, "complex EVD overridden eigenvectors");
+
+	// QZ: explicit `None` equals the default heuristic, and each `Some(v)`
+	// equals the fn-pointer path returning the same constant.
+	let (qr_a, qr_b) = real_pencil(n);
+	let (qc_a, qc_b) = cplx_pencil(n);
+	let auto_qz: GeneralizedSchurParams = auto!(f64);
+	let mut none_qz = auto_qz;
+	none_qz.shift_chase_cost = None;
+	none_qz.shift_count = None;
+	none_qz.deflation_window = None;
+	assert_eq!(none_qz.shift_chase_cost, None);
+	assert_eq!(none_qz.shift_count, None);
+	assert_eq!(none_qz.deflation_window, None);
+
+	let (a0, b0, q0, z0, ar0, ai0, beta0) = run_qz_real(&qr_a, &qr_b, auto_qz);
+	let (a1, b1, q1, z1, ar1, ai1, beta1) = run_qz_real(&qr_a, &qr_b, none_qz);
+	assert_f64_mat_bits_eq(&a0, &a1, "real QZ A");
+	assert_f64_mat_bits_eq(&b0, &b1, "real QZ B");
+	assert_f64_mat_bits_eq(&q0, &q1, "real QZ Q");
+	assert_f64_mat_bits_eq(&z0, &z1, "real QZ Z");
+	assert_f64_col_bits_eq(&ar0, &ar1, "real QZ alphar");
+	assert_f64_col_bits_eq(&ai0, &ai1, "real QZ alphai");
+	assert_f64_col_bits_eq(&beta0, &beta1, "real QZ beta");
+
+	let (a0, b0, q0, z0, alpha0, beta0) = run_qz_cplx(&qc_a, &qc_b, auto_qz);
+	let (a1, b1, q1, z1, alpha1, beta1) = run_qz_cplx(&qc_a, &qc_b, none_qz);
+	assert_c64_mat_bits_eq(&a0, &a1, "complex QZ A");
+	assert_c64_mat_bits_eq(&b0, &b1, "complex QZ B");
+	assert_c64_mat_bits_eq(&q0, &q1, "complex QZ Q");
+	assert_c64_mat_bits_eq(&z0, &z1, "complex QZ Z");
+	assert_c64_col_bits_eq(&alpha0, &alpha1, "complex QZ alpha");
+	assert_c64_col_bits_eq(&beta0, &beta1, "complex QZ beta");
+
+	extern "C" fn fixed_cost(_: usize, _: usize) -> usize {
+		25
+	}
+
+	let mut qz_fn = auto_qz;
+	qz_fn.blocking_threshold = 15;
+	qz_fn.recommended_shift_count = fixed_shift;
+	qz_fn.recommended_deflation_window = fixed_window;
+	qz_fn.relative_cost_estimate_of_shift_chase_to_matmul = fixed_cost;
+	let mut qz_override = qz_fn;
+	qz_override.shift_count = Some(4);
+	qz_override.deflation_window = Some(6);
+	qz_override.shift_chase_cost = Some(25);
+	assert_eq!(qz_override.shift_count, Some(4));
+	assert_eq!(qz_override.deflation_window, Some(6));
+	assert_eq!(qz_override.shift_chase_cost, Some(25));
+
+	let (a0, b0, q0, z0, ar0, ai0, beta0) = run_qz_real(&qr_a, &qr_b, qz_fn);
+	let (a1, b1, q1, z1, ar1, ai1, beta1) =
+		run_qz_real(&qr_a, &qr_b, qz_override);
+	assert_f64_mat_bits_eq(&a0, &a1, "real QZ overridden A");
+	assert_f64_mat_bits_eq(&b0, &b1, "real QZ overridden B");
+	assert_f64_mat_bits_eq(&q0, &q1, "real QZ overridden Q");
+	assert_f64_mat_bits_eq(&z0, &z1, "real QZ overridden Z");
+	assert_f64_col_bits_eq(&ar0, &ar1, "real QZ overridden alphar");
+	assert_f64_col_bits_eq(&ai0, &ai1, "real QZ overridden alphai");
+	assert_f64_col_bits_eq(&beta0, &beta1, "real QZ overridden beta");
+
+	let (a0, b0, q0, z0, alpha0, beta0) = run_qz_cplx(&qc_a, &qc_b, qz_fn);
+	let (a1, b1, q1, z1, alpha1, beta1) =
+		run_qz_cplx(&qc_a, &qc_b, qz_override);
+	assert_c64_mat_bits_eq(&a0, &a1, "complex QZ overridden A");
+	assert_c64_mat_bits_eq(&b0, &b1, "complex QZ overridden B");
+	assert_c64_mat_bits_eq(&q0, &q1, "complex QZ overridden Q");
+	assert_c64_mat_bits_eq(&z0, &z1, "complex QZ overridden Z");
+	assert_c64_col_bits_eq(&alpha0, &alpha1, "complex QZ overridden alpha");
+	assert_c64_col_bits_eq(&beta0, &beta1, "complex QZ overridden beta");
 }
 
 #[test]
