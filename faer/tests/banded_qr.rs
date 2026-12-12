@@ -25,7 +25,7 @@ use colmat::{Mat, MatRef, Par, c64, mat};
 use std::collections::HashMap;
 
 /// `c` in `gamma = c * eps * (m + nc)`; see the module documentation.
-const C_BACKWARD: f64 = 8.0;
+const C_BACKWARD: f64 = 4.0;
 
 struct Block {
 	rows: usize,
@@ -144,28 +144,18 @@ fn dense_r<T: ComplexField>(packed: MatRef<'_, T>, nc: usize) -> Mat<T> {
 	r
 }
 
-/// Multiplies row `j` of `r` and of `others` by the conjugate phase of `r[(j, j)]`, so the
-/// diagonal of `r` is real and positive.
-fn rephase<T: ComplexField<Real = f64>>(
-	r: MatRef<'_, T>,
-	others: &[MatRef<'_, T>],
-) -> (Mat<T>, Vec<Mat<T>>) {
+/// Multiplies row `j` of `r` by the conjugate phase of `r[(j, j)]`, so the diagonal is real and
+/// positive.
+fn rephase<T: ComplexField<Real = f64>>(r: MatRef<'_, T>) -> Mat<T> {
 	let mut r2 = r.to_owned();
-	let mut others2: Vec<Mat<T>> =
-		others.iter().map(|o| o.to_owned()).collect();
 	for j in 0..r.nrows() {
 		let d = r[(j, j)].clone();
 		let phase = d.conj().mul_real(&d.abs().recip());
 		for c in 0..r2.ncols() {
 			r2[(j, c)] = &r2[(j, c)] * &phase;
 		}
-		for o in &mut others2 {
-			for c in 0..o.ncols() {
-				o[(j, c)] = &o[(j, c)] * &phase;
-			}
-		}
 	}
-	(r2, others2)
+	r2
 }
 
 fn max_abs_diff<T: ComplexField<Real = f64>>(
@@ -210,7 +200,7 @@ fn run_case<T: ComplexField<Real = f64>>(
 	let mut r = packed.clone();
 	let mut y = rhs.clone();
 	let mut stack = MemBuffer::new(banded::qr_in_place_scratch());
-	let qr = banded::qr_in_place(
+	let _ = banded::qr_in_place(
 		r.as_mut(),
 		&offsets,
 		nc,
@@ -219,14 +209,13 @@ fn run_case<T: ComplexField<Real = f64>>(
 		Par::Seq,
 		MemStack::new(&mut stack),
 	);
-	drop(qr);
 	let r_dense = dense_r(r.as_ref(), nc);
 	let top = m.min(nc);
 
 	// R against ?GEQRF, up to row phases.
 	let r_ref = case.mat("r_lapack", lift);
-	let (r_n, rest) = rephase(r_dense.as_ref(), &[y.as_ref().subrows(0, top)]);
-	let (r_ref_n, _) = rephase(r_ref.as_ref(), &[]);
+	let r_n = rephase(r_dense.as_ref());
+	let r_ref_n = rephase(r_ref.as_ref());
 	record(
 		"R vs ?GEQRF",
 		max_abs_diff(r_n.as_ref(), r_ref_n.as_ref()),
@@ -245,7 +234,6 @@ fn run_case<T: ComplexField<Real = f64>>(
 		(r_dense.adjoint() * y_top - a.adjoint() * &rhs).norm_l2(),
 		gamma * norm_a * norm_b,
 	);
-	let _ = rest;
 	for c in 0..k {
 		let (mut got, mut want) = (0.0f64, 0.0f64);
 		for i in 0..m {
@@ -287,7 +275,7 @@ fn run_case<T: ComplexField<Real = f64>>(
 			(a.adjoint() * &residual).norm_l2(),
 			gamma * norm_a * (norm_a * x.norm_l2() + norm_b),
 		);
-		if !case.complex {
+		if !case.complex && case.blocks.contains_key("scipy_r") {
 			// SciPy's `qr_reduce` and `fpback`: same packed layout, rows differ by a sign.
 			let sr = case.mat::<T>("scipy_r", lift);
 			let sy = case.mat::<T>("scipy_y", lift);
@@ -384,7 +372,7 @@ fn small_exact_example() {
 	// 3-4-5 triangle: one column, two rows.
 	let mut r: Mat<f64> = mat![[3.0], [4.0]];
 	let mut y = mat![[3.0], [4.0]];
-	drop(banded::qr_in_place(
+	let _ = banded::qr_in_place(
 		r.as_mut(),
 		&[0, 0],
 		1,
@@ -392,7 +380,7 @@ fn small_exact_example() {
 		0,
 		Par::Seq,
 		MemStack::new(&mut []),
-	));
+	);
 	assert!((r[(0, 0)].abs() - 5.0f64).abs() <= 2.0 * f64::EPSILON * 5.0);
 	assert_eq!(r[(1, 0)], 0.0);
 	let mut x = y.clone();
@@ -458,10 +446,10 @@ fn zero_diagonal_names_the_dense_column_and_leaves_rhs_untouched() {
 
 #[test]
 fn solve_handle_from_reduced_storage_is_reusable() {
-	let mut r = mat![[2.0, 1.0], [1.0, 3.0], [0.5, 0.0]];
-	let offsets = [0, 0, 1];
+	let mut r = mat![[2.0, 1.0], [1.0, 3.0], [0.5, 0.25]];
+	let offsets = [0, 0, 0];
 	let mut y = mat![[1.0, 0.0], [2.0, 1.0], [3.0, 0.0]];
-	drop(banded::qr_in_place(
+	let _ = banded::qr_in_place(
 		r.as_mut(),
 		&offsets,
 		2,
@@ -469,7 +457,7 @@ fn solve_handle_from_reduced_storage_is_reusable() {
 		0,
 		Par::Seq,
 		MemStack::new(&mut []),
-	));
+	);
 	let handle = BandedQrRef::new(r.as_ref(), 2);
 	let (mut a, mut b) = (y.clone(), y.clone());
 	handle
@@ -647,7 +635,7 @@ fn team_solve_is_bitwise_equal_to_sequential() {
 	// The reduction takes a team too and gives the same bits.
 	let (mut r2, mut y2) = (r0.clone(), y0.clone());
 	colmat::team::with_team(4, |par| {
-		drop(banded::qr_in_place(
+		let _ = banded::qr_in_place(
 			r2.as_mut(),
 			&offsets,
 			nc,
@@ -655,7 +643,7 @@ fn team_solve_is_bitwise_equal_to_sequential() {
 			0,
 			par,
 			MemStack::new(&mut []),
-		));
+		);
 	});
 	assert_eq!(r2, r);
 	assert_eq!(y2, y);

@@ -4,15 +4,16 @@ use crate::linalg::solvers::SolveLstsq;
 /// `c` in the backward error bound `gamma = c * eps * (m + nc)` of a Givens QR (Higham,
 /// *Accuracy and Stability of Numerical Algorithms*, 2nd ed., Thm 19.10); see the public contract
 /// test `faer/tests/banded_qr.rs` for how each comparison uses it.
-const C_BACKWARD: f64 = 8.0;
+const C_BACKWARD: f64 = 4.0;
 
 fn f<T: ComplexField>(x: f64) -> T {
 	from_f64::<T>(x)
 }
 
 fn hash(i: usize, j: usize, salt: u64) -> f64 {
-	let mut x =
-		(i as u64 + 7).wrapping_mul(0x9E3779B97F4A7C15) ^ (j as u64 + 19) ^ salt;
+	let mut x = (i as u64 + 7).wrapping_mul(0x9E3779B97F4A7C15)
+		^ (j as u64 + 19)
+		^ salt;
 	x ^= x >> 30;
 	x = x.wrapping_mul(0xBF58476D1CE4E5B9);
 	x ^= x >> 27;
@@ -75,9 +76,13 @@ fn problem<T: ComplexField>(
 	k: usize,
 	seed: u64,
 ) -> Problem<T> {
-	let offsets = offsets_for(m, nz, nc, seed, nz.min(3).max(1));
+	let offsets = offsets_for(m, nz, nc, seed, nz.clamp(1, 3));
 	let packed = Mat::from_fn(m, nz, |i, l| {
-		let boost = if i < nc && i == offsets[i] + l { 1.5 } else { 0.0 };
+		let boost = if i < nc && i == offsets[i] + l {
+			1.5
+		} else {
+			0.0
+		};
 		sample::<T>(i, l, seed) + f::<T>(boost)
 	});
 	let b = Mat::from_fn(m, k, |i, c| sample::<T>(i, c + 1000, seed ^ 0xB));
@@ -131,7 +136,7 @@ fn reduce<T: ComplexField>(
 ) {
 	// The empty stack is the exact-scratch check: any scratch use would panic.
 	core::assert_eq!(qr_in_place_scratch(), StackReq::EMPTY);
-	drop(qr_in_place(
+	let _ = qr_in_place(
 		r.as_mut(),
 		&p.offsets,
 		p.nc,
@@ -139,7 +144,7 @@ fn reduce<T: ComplexField>(
 		start_row,
 		Par::Seq,
 		MemStack::new(&mut []),
-	));
+	);
 }
 
 fn solve<T: ComplexField>(
@@ -159,7 +164,7 @@ fn solve<T: ComplexField>(
 fn rephase<T: ComplexField>(r: &mut Mat<T>, others: &mut [&mut Mat<T>]) {
 	for j in 0..r.nrows() {
 		let d = r[(j, j)].clone();
-		let phase = d.conj().mul_real(&d.abs().recip());
+		let phase = d.conj().mul_real(d.abs().recip());
 		for c in 0..r.ncols() {
 			r[(j, c)] = &r[(j, c)] * &phase;
 		}
@@ -284,7 +289,9 @@ fn check_case<R: RealField, T: ComplexField<Real = R>>(
 	for c in 0..k {
 		record(
 			"residual rows vs dense QR",
-			(col_norm(y.as_ref(), c, top..m) - col_norm(yd.as_ref(), c, top..m)).abs(),
+			(col_norm(y.as_ref(), c, top..m)
+				- col_norm(yd.as_ref(), c, top..m))
+			.abs(),
 			&gamma * &kappa * &norm_b + &gamma * &norm_a,
 		);
 	}
@@ -305,7 +312,9 @@ fn check_case<R: RealField, T: ComplexField<Real = R>>(
 		record(
 			"A (x - x_dense)",
 			eq,
-			&gamma * &kappa * (&norm_a * x_dense.norm_l2() + &kappa * residual.norm_l2()),
+			&gamma
+				* &kappa * (&norm_a * x_dense.norm_l2()
+				+ &kappa * residual.norm_l2()),
 		);
 	}
 	worst
@@ -367,7 +376,7 @@ fn append_matches_one_shot<R: RealField, T: ComplexField<Real = R>>() {
 		for m1 in splits {
 			let (mut r, mut y) = (p.packed.clone(), p.b.clone());
 			// Stage one sees only the first m1 rows.
-			drop(qr_in_place(
+			let _ = qr_in_place(
 				r.as_mut().submatrix_mut(0, 0, m1, nz),
 				&p.offsets[..m1],
 				nc,
@@ -375,7 +384,7 @@ fn append_matches_one_shot<R: RealField, T: ComplexField<Real = R>>() {
 				0,
 				Par::Seq,
 				MemStack::new(&mut []),
-			));
+			);
 			// Stage two appends the rest.
 			reduce(&p, m1, &mut r, &mut y);
 			core::assert!(r == r_full, "R differs for split {m1} (m={m})");
@@ -383,7 +392,10 @@ fn append_matches_one_shot<R: RealField, T: ComplexField<Real = R>>() {
 		}
 	}
 }
-per_type!(appending_rows_equals_one_shot_reduction, append_matches_one_shot);
+per_type!(
+	appending_rows_equals_one_shot_reduction,
+	append_matches_one_shot
+);
 
 fn rank_restored<R: RealField, T: ComplexField<Real = R>>() {
 	// A = [[1,1,0],[0,0,0],[0,1,1],[0,1,2]]: the zero second row leaves R[1,1] = 0 after the
@@ -399,7 +411,7 @@ fn rank_restored<R: RealField, T: ComplexField<Real = R>>() {
 	let b = Mat::from_fn(4, 1, |i, _| f::<T>(1.0 + i as f64));
 	let (mut r, mut y) = (packed.clone(), b.clone());
 	let first = |r: &mut Mat<T>, y: &mut Mat<T>| {
-		drop(qr_in_place(
+		let _ = qr_in_place(
 			r.as_mut().submatrix_mut(0, 0, 2, 2),
 			&offsets[..2],
 			3,
@@ -407,7 +419,7 @@ fn rank_restored<R: RealField, T: ComplexField<Real = R>>() {
 			0,
 			Par::Seq,
 			MemStack::new(&mut []),
-		));
+		);
 	};
 	first(&mut r, &mut y);
 	let mut head = y.as_ref().subrows(0, 2).to_owned();
@@ -432,12 +444,18 @@ per_type!(appended_rows_restore_lost_rank, rank_restored);
 
 fn zero_diagonal<R: RealField, T: ComplexField<Real = R>>() {
 	// (packed rows, offsets, nc, expected dense column)
-	let cases: [(&[[f64; 2]], &[usize], usize, usize); 5] = [
-		// zero row in the middle: R[1, 1] = 0
-		(&[[2.0, 1.0], [0.0, 0.0], [1.0, 3.0], [1.0, 1.0]], &[0, 1, 1, 2], 4, 1),
-		// two zero diagonals: the first one is reported
+	type Case = (&'static [[f64; 2]], &'static [usize], usize, usize);
+	let cases: [Case; 5] = [
+		// a zero row that no later row reaches: R[1, 1] = 0
 		(
-			&[[1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0]],
+			&[[2.0, 1.0], [0.0, 0.0], [3.0, 1.0], [1.0, 1.0]],
+			&[0, 1, 2, 2],
+			4,
+			1,
+		),
+		// zero diagonals in columns 1, 3 and 4: the first one is reported
+		(
+			&[[1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [0.0, 0.0]],
 			&[0, 1, 2, 3, 3],
 			5,
 			1,
@@ -466,7 +484,10 @@ fn zero_diagonal<R: RealField, T: ComplexField<Real = R>>() {
 		core::assert!(y == before, "rhs was modified on error");
 	}
 }
-per_type!(zero_diagonal_reports_dense_column_and_keeps_rhs, zero_diagonal);
+per_type!(
+	zero_diagonal_reports_dense_column_and_keeps_rhs,
+	zero_diagonal
+);
 
 fn columns_independent<R: RealField, T: ComplexField<Real = R>>() {
 	let (m, nz, nc, k) = (25, 3, 9, 5);
@@ -483,7 +504,7 @@ fn columns_independent<R: RealField, T: ComplexField<Real = R>>() {
 			"column {c} depends on the other right-hand sides"
 		);
 	}
-	// A row-major right-hand side with reversed columns, through the view API.
+	// The same columns in reverse order, stored row-major and viewed back in order.
 	let mut t = Mat::from_fn(k, m, |c, i| y[(i, k - 1 - c)].clone());
 	BandedQrRef::new(r.as_ref(), nc)
 		.solve_in_place(
@@ -492,19 +513,14 @@ fn columns_independent<R: RealField, T: ComplexField<Real = R>>() {
 			MemStack::new(&mut []),
 		)
 		.unwrap();
-	// transposed storage solves the columns of y reversed twice: same columns as `all`
-	let mut want = Mat::zeros(m, k);
-	for c in 0..k {
-		for i in 0..m {
-			want[(i, c)] = all[(i, c)].clone();
-		}
-	}
-	let got = Mat::from_fn(m, k, |i, c| t[(c, i)].clone());
-	let got = Mat::from_fn(m, k, |i, c| got[(i, k - 1 - c)].clone());
-	let tol = f::<R>(8.0) * eps::<R>() * (want.norm_l2() + one::<R>());
-	core::assert!((&got - &want).norm_l2() <= tol);
+	let got = Mat::from_fn(m, k, |i, c| t[(k - 1 - c, i)].clone());
+	let tol = f::<R>(8.0) * eps::<R>() * (all.norm_l2() + one::<R>());
+	core::assert!((&got - &all).norm_l2() <= tol);
 }
-per_type!(solve_treats_columns_independently_on_any_view, columns_independent);
+per_type!(
+	solve_treats_columns_independently_on_any_view,
+	columns_independent
+);
 
 fn row_major_storage<R: RealField, T: ComplexField<Real = R>>() {
 	let (m, nz, nc, k) = (22, 4, 9, 2);
@@ -514,7 +530,7 @@ fn row_major_storage<R: RealField, T: ComplexField<Real = R>>() {
 	// The same packed matrix stored row-major.
 	let mut rt = Mat::from_fn(nz, m, |l, i| p.packed[(i, l)].clone());
 	let mut yt = Mat::from_fn(k, m, |c, i| p.b[(i, c)].clone());
-	drop(qr_in_place(
+	let _ = qr_in_place(
 		rt.as_mut().transpose_mut(),
 		&p.offsets,
 		nc,
@@ -522,16 +538,19 @@ fn row_major_storage<R: RealField, T: ComplexField<Real = R>>() {
 		0,
 		Par::Seq,
 		MemStack::new(&mut []),
-	));
-	core::assert!(
-		Mat::from_fn(m, nz, |i, l| rt[(l, i)].clone()) == r,
-		"row-major R differs from column-major R"
 	);
+	// Contiguous rows take the SIMD rotation and strided rows the scalar one, which may differ
+	// in the last bit (fused multiply-add), so this is a tolerance, not a bitwise, comparison.
+	let r2 = Mat::from_fn(m, nz, |i, l| rt[(l, i)].clone());
+	let tol = f::<R>(8.0) * eps::<R>() * f::<R>((m + nc) as f64);
+	core::assert!((&r2 - &r).norm_l2() <= &tol * (r.norm_l2() + one::<R>()));
 	let y2 = Mat::from_fn(m, k, |i, c| yt[(c, i)].clone());
-	let tol = f::<R>(8.0) * eps::<R>() * (y.norm_l2() + one::<R>());
-	core::assert!((&y2 - &y).norm_l2() <= tol);
+	core::assert!((&y2 - &y).norm_l2() <= &tol * (y.norm_l2() + one::<R>()));
 }
-per_type!(row_major_storage_gives_the_same_reduction, row_major_storage);
+per_type!(
+	row_major_storage_gives_the_same_reduction,
+	row_major_storage
+);
 
 #[cfg(feature = "threadteam")]
 fn team_matches_seq<R: RealField, T: ComplexField<Real = R>>() {
@@ -543,7 +562,7 @@ fn team_matches_seq<R: RealField, T: ComplexField<Real = R>>() {
 	solve(&r, nc, &mut seq).unwrap();
 	let (r2, y2, team) = crate::utils::team::with_team(4, |mut par| {
 		let (mut r2, mut y2) = (p.packed.clone(), p.b.clone());
-		drop(qr_in_place(
+		let _ = qr_in_place(
 			r2.as_mut(),
 			&p.offsets,
 			nc,
@@ -551,7 +570,7 @@ fn team_matches_seq<R: RealField, T: ComplexField<Real = R>>() {
 			0,
 			par.reborrow(),
 			MemStack::new(&mut []),
-		));
+		);
 		let mut x = y2.clone();
 		BandedQrRef::new(r2.as_ref(), nc)
 			.solve_in_place(x.as_mut(), par, MemStack::new(&mut []))
@@ -595,11 +614,13 @@ fn range_limits<R: RealField, T: ComplexField<Real = R>>() {
 		let yb = Mat::from_fn(m, k, |i, c| y[(i, c)].mul_real(&pow.recip()));
 		let tol = f::<R>(8.0) * eps::<R>() * f::<R>((m + nc) as f64);
 		core::assert!(
-			max_diff(back.as_ref(), r0.as_ref()) <= &tol * (r0.norm_l2() + one::<R>()),
+			max_diff(back.as_ref(), r0.as_ref())
+				<= &tol * (r0.norm_l2() + one::<R>()),
 			"scale {pow:?}: R"
 		);
 		core::assert!(
-			max_diff(yb.as_ref(), y0.as_ref()) <= &tol * (y0.norm_l2() + one::<R>()),
+			max_diff(yb.as_ref(), y0.as_ref())
+				<= &tol * (y0.norm_l2() + one::<R>()),
 			"scale {pow:?}: Q^H B"
 		);
 	}

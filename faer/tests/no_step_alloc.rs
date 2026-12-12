@@ -197,6 +197,46 @@ fn parallel_regions_allocate_nothing() {
 					parallel > 0,
 					"banded Cholesky solve did not dispatch to the held team"
 				);
+
+				use colmat::linalg::qr::banded as banded_qr;
+				let offsets: Vec<usize> =
+					(0..n).map(|i| (i / 2).min(n / 2 - 3)).collect();
+				let original = Mat::from_fn(n, 3, |i, l| {
+					if i / 2 == offsets[i] + l {
+						4.0f64
+					} else {
+						1.0 + (i % 5) as f64 * 0.1
+					}
+				});
+				let mut packed = original.clone();
+				let mut qr_mem =
+					MemBuffer::new(banded_qr::qr_in_place_scratch());
+				let mut solve_mem =
+					MemBuffer::new(banded_qr::solve_in_place_scratch());
+				let (allocations, parallel) = counted(|| {
+					packed.copy_from(&original);
+					rhs.copy_from(&b);
+					let qr = banded_qr::qr_in_place(
+						packed.as_mut(),
+						&offsets,
+						n / 2,
+						rhs.as_mut(),
+						0,
+						par.reborrow(),
+						MemStack::new(&mut qr_mem),
+					);
+					qr.solve_in_place(
+						rhs.as_mut(),
+						par.reborrow(),
+						MemStack::new(&mut solve_mem),
+					)
+					.unwrap();
+				});
+				assert_eq!(allocations, 0, "banded QR or solve allocated");
+				assert!(
+					parallel > 0,
+					"banded QR solve did not dispatch to the held team"
+				);
 			}
 			// Identity-seeded thin Q on a held team: output and scratch are reused.
 			if width <= 8 {
