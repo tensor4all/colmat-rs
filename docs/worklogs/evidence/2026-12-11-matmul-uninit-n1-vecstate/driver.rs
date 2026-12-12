@@ -1,5 +1,6 @@
-//! Which one-column `matmul_with_conj_uninit` form leaves XSTATE_BV's upper bits dirty,
-//! and what does the next SSE2 loop cost? A CPUID/XGETBV version of tenferro-rs#3042.
+//! Which `matmul_with_conj_uninit` shapes leave XSTATE_BV's upper bits dirty,
+//! and what does the next SSE2 loop cost? A CPUID/XGETBV version of tenferro-rs#3042,
+//! isolating the `t4a-private-gemm-x86` 0.1.30 -> 0.1.31 bump (with routing unchanged).
 //!
 //! Argument 1 is the team width (1 -> `Par::Seq`); the team is entered once, outside the
 //! timed region, so the `product` column is the product and not the team setup.
@@ -65,9 +66,11 @@ fn run_all(mut par: Par<'_>, width: usize) {
     let o = Mat::<f64>::from_fn(c, s, |i, j| ((i * 3 + j) % 7) as f64 * 0.1);
     let x = Mat::<f64>::from_fn(c, 1, |i, _| (i % 13) as f64 * 0.1);
     let y = Mat::<f64>::from_fn(s, 1, |j, _| (j % 11) as f64 * 0.1);
+    let a = Mat::<f64>::from_fn(64, 64, |i, j| ((i + 3 * j) % 13) as f64 * 0.01);
+    let b = Mat::<f64>::from_fn(64, 64, |i, j| ((2 * i + j) % 11) as f64 * 0.01);
     let xs: Vec<f64> = (0..10_000).map(|k| (k % 7) as f64).collect();
 
-    let cases: [(&str, MatRef<'_, f64>, MatRef<'_, f64>, usize, usize); 3] = [
+    let cases: [(&str, MatRef<'_, f64>, MatRef<'_, f64>, usize, usize); 4] = [
         ("O y  (column-major n==1)", o.as_ref(), y.as_ref(), c, 1),
         (
             "O^T x (row-major-lhs n==1)",
@@ -77,16 +80,16 @@ fn run_all(mut par: Par<'_>, width: usize) {
             1,
         ),
         ("x^T O (m==1)", x.as_ref().transpose(), o.as_ref(), 1, s),
+        ("A B  (packed 2D 64x64x64)", a.as_ref(), b.as_ref(), 64, 64),
     ];
-    let run = |par: Par<'_>,
+    let run = |buf: &mut [MaybeUninit<f64>],
+               par: Par<'_>,
                lhs: MatRef<'_, f64>,
                rhs: MatRef<'_, f64>,
                rows: usize,
                cols: usize| {
-        let n = rows * cols;
-        let mut buf = vec![MaybeUninit::<f64>::uninit(); n];
-        matmul_with_conj_uninit(
-            MatUninitMut::from_column_major_slice_mut(&mut buf, rows, cols),
+        let dst = matmul_with_conj_uninit(
+            MatUninitMut::from_column_major_slice_mut(buf, rows, cols),
             lhs,
             Conj::No,
             rhs,
@@ -94,6 +97,7 @@ fn run_all(mut par: Par<'_>, width: usize) {
             1.0,
             par,
         );
+        black_box(dst[(0, 0)]);
     };
     println!(
         "width {width} avx512f {} | host {}",
@@ -101,23 +105,24 @@ fn run_all(mut par: Par<'_>, width: usize) {
         std::env::var("HOSTNAME").unwrap_or_default()
     );
     for &(name, lhs, rhs, rows, cols) in &cases {
-        run(par.reborrow(), lhs, rhs, rows, cols); // warm
+        let mut buf = vec![MaybeUninit::<f64>::uninit(); rows * cols];
+        run(&mut buf, par.reborrow(), lhs, rhs, rows, cols); // warm
         let mut product = Vec::new();
         let mut plain = Vec::new();
         let mut cleared = Vec::new();
         for _ in 0..21 {
             vzeroupper();
             let t = Instant::now();
-            run(par.reborrow(), lhs, rhs, rows, cols);
+            run(&mut buf, par.reborrow(), lhs, rhs, rows, cols);
             product.push(t.elapsed().as_secs_f64() * 1e3);
             plain.push(time_sse(&xs));
             vzeroupper();
-            run(par.reborrow(), lhs, rhs, rows, cols);
+            run(&mut buf, par.reborrow(), lhs, rhs, rows, cols);
             vzeroupper();
             cleared.push(time_sse(&xs));
         }
         vzeroupper();
-        run(par.reborrow(), lhs, rhs, rows, cols);
+        run(&mut buf, par.reborrow(), lhs, rhs, rows, cols);
         let dirty = xinuse() & UPPER;
         println!(
             "{name:30} product {:8.2} us | XSTATE_BV upper {dirty:#04x} | SSE loop after op {:6.2} ms | after op + vzeroupper {:6.2} ms",

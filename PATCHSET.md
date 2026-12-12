@@ -3,15 +3,17 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
-## Pending: private-gemm 0.1.31 and the one-column matvec route
+## Pending: private-gemm 0.1.31 (clean upper vector state)
 
-- **EXPERIMENT (dependency + routing)**: `t4a-private-gemm-x86` is pinned at `=0.1.31`, which
-  clears the upper vector state at every Rust-to-assembly call boundary (#32), and
-  `matmul_uninit_imp` routes column-major `n == 1` to the same `matvec_*` path as `m == 1`,
-  reversing the tensor4all/faer#200 exception. Zen 5 spot check at `[47, 8] x [8, 1]`: the following
-  SSE2 loop went 5.51 / 6.50 / 6.49 ms at 1T / 4T / 8T with `XSTATE_BV upper 0x44` to
-  1.81 / 1.15 / 1.15 ms with `0x00`; the packed-product cost of the route change at 1T was 0-13 %
-  on the smaller shapes and within run-to-run noise at 4T. Tests pin the route and its bit-identity.
+- **EXPERIMENT (dependency)**: `t4a-private-gemm-x86` is bumped from `"0.1.30"` to `"0.1.31"`
+  (caret in `faer/Cargo.toml`, locked to `0.1.31` in `Cargo.lock`), which clears the upper vector
+  state (`vzeroupper`) at every Rust-to-assembly call boundary (`t4a-private-gemm-x86#32`,
+  `tensor4all/tenferro-rs#3042`). `matmul_uninit_imp` routing is unchanged (column-major `n == 1`
+  stays on `t4a-private-gemm-x86` per `tensor4all/faer#200`). Zen 5 spot check isolating `0.1.30`
+  vs `0.1.31`: `O y` (`[47, 8] x [8, 1]`) moved from `XSTATE_BV upper 0x44` (following SSE2 loop
+  `10.78 / 6.57 / 3.51 ms` at 1T / 4T / 8T) to `0x00` (`1.81 / 1.26 / 1.17 ms`), and packed 2D
+  `64x64x64` at 1T moved from `0x44` (`5.51 ms`) to `0x00` (`1.81 ms`). Guarded by
+  `matmul_with_conj_uninit_leaves_clean_upper_vector_state`.
   [Evidence, limits](docs/worklogs/2026-12-11-matmul-uninit-n1-vecstate.md).
 
 ## Pending EVD experiment
