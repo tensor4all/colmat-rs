@@ -52,7 +52,8 @@ pub struct LltParams {
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
 }
-/// Blocking of the `f64`/`c64` LLT (tensor4all/colmat-rs#192): `LLT_BLOCK_SIZE`-wide steps of the
+/// Zen 5 tuned blocking of the `f64`/`c64` LLT (evo2; tensor4all/colmat-rs#192/#199):
+/// `LLT_BLOCK_SIZE`-wide steps of the
 /// right-looking recursion and `LLT_RECURSION_THRESHOLD`-wide SIMD leaves, against the 128/64 the
 /// LDLT defaults give. Each step's diagonal block is factored before its panel solve and its
 /// trailing update can start, so it is the serial part of a team call: at n = 512 on 8 threads the
@@ -75,9 +76,11 @@ pub struct LltParams {
 ///
 /// A different blocking is a different summation order: the factor differs from the 128/64 one by
 /// rounding, and it is the same at every team width. LDLT and `f32`/`c32` keep the LDLT defaults:
-/// they were not scanned.
+/// they were not scanned. These 64/32 values are not universal host optima: #257 reports
+/// about 19% lower time with a 32-wide block on small-L2 AVX2 Skylake (1T, n = 1024,
+/// `f64` column-major). See the [module docs](super) for timings and a `Spec` override.
 const LLT_BLOCK_SIZE: usize = 64;
-/// See [`LLT_BLOCK_SIZE`].
+/// Zen 5 tuned recursion threshold (evo2; #192/#199); see [`LLT_BLOCK_SIZE`].
 const LLT_RECURSION_THRESHOLD: usize = 32;
 impl<T: ComplexField> Auto<T> for LltParams {
 	#[inline]
