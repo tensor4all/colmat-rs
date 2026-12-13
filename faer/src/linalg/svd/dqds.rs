@@ -167,7 +167,8 @@ pub(crate) fn singular_values<T: RealField>(
 
 /// What one sweep reports besides its factors.
 struct Sweep<T> {
-	/// The smallest factor it produced, or the first non-positive one when it failed.
+	/// The smallest factor it produced; the bottom factor when only that one failed. After an
+	/// interior failure it is not read.
 	dmin: T,
 	/// Whether every factor before the last one was positive: a failure at the last factor alone
 	/// says the shift overshot the bottom eigenvalue by about `-dmin`.
@@ -243,7 +244,11 @@ fn block<T: RealField>(
 			if bb <= tol2.clone() * eig
 				|| bb <= tol2.clone() * cur_a[live - 3].clone()
 			{
-				dmin_cached = None;
+				if dmin_cached.as_ref().is_some_and(|d| {
+					*d == cur_a[live - 1] || *d == cur_a[live - 2]
+				}) {
+					dmin_cached = None;
+				}
 				let (small, big) = two_by_two(
 					cur_a[live - 2].clone(),
 					cur_b[live - 2].clone(),
@@ -395,12 +400,15 @@ fn block<T: RealField>(
 
 /// One dqds sweep from `(a, b)` into `(a2, b2)`.
 ///
-/// Because `b[i] >= 0`, `ahat_i = delta_i + b[i] >= delta_i`, and if any `delta_i <= 0` with
-/// positive `ahat_k` thereafter then `delta_k <= 0` persists to the bottom (`delta_{k+1} =
-/// delta_k * t_k - tau <= 0`). Tracking `dmin1 = min(delta_0..delta_{n-2})` branchlessly inside
-/// the recurrence and validating `dmin1 > 0 && dn > 0` (plus finiteness) once after the loop is
-/// therefore equivalent to checking every `ahat_i > 0` in the hot loop, while removing the
-/// per-entry validity branches and slice bounds checks from the division dependency chain (#259).
+/// The result is the one of the per-entry loop that stops at the first factor `ahat_i` that is
+/// not positive and finite: the same factors on success, the same `dmin` (the smallest factor
+/// produced, `ahat_0..ahat_{n-2}` and the bottom `delta_{n-1}`) and the same classification of a
+/// failure. The loop does not stop early: the validity of the interior factors is accumulated
+/// branchlessly and checked once after the loop, which removes the per-entry branches and slice
+/// bounds checks from the division dependency chain (#259). After an interior failure the factors
+/// written past it are meaningless; the caller does not read them, as before.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+// a negated ordered comparison is the unordered-aware test the code wants; swapping it changes NaN behaviour
 fn sweep<T: RealField>(
 	a: &[T],
 	b: &[T],
@@ -410,7 +418,6 @@ fn sweep<T: RealField>(
 ) -> Sweep<T> {
 	let n = a.len();
 	core::debug_assert!(n >= 2);
-	let m = n - 2;
 	let a_next = &a[1..n];
 	let b = &b[..n - 1];
 	let (a2_head, a2_last) = a2.split_at_mut(n - 1);
@@ -418,54 +425,46 @@ fn sweep<T: RealField>(
 	let neg_tau = -tau.clone();
 
 	let mut delta = a[0].clone() - tau;
-	let mut dmin = delta.clone();
-	for i in 0..m {
+	let mut dmin = delta.clone() + b[0].clone();
+	// whether every interior factor `ahat_0..ahat_{n-2}` so far is positive and finite; `&` on
+	// the comparisons, not `&&`, keeps it free of branches
+	let mut interior_ok = true;
+	for i in 0..n - 1 {
 		let bi = b[i].clone();
 		let ahat = delta.clone() + bi.clone();
+		interior_ok &= (ahat > zero()) & ahat.is_finite();
+		if ahat < dmin {
+			dmin = ahat.clone();
+		}
 		let t = a_next[i].clone() / ahat.clone();
 		b2[i] = bi * t.clone();
 		a2_head[i] = ahat;
 		delta = delta.mul_add_impl(t, neg_tau.clone());
-		if delta < dmin {
-			dmin = delta.clone();
-		}
-	}
-	let dmin1 = dmin.clone();
-	// Last step `i = n - 2`: produces the bottom factor `delta_{n-1}` without
-	// folding it into `dmin1`, so a last-factor-only overshoot is distinguished
-	// from an interior failure.
-	{
-		let bi = b[m].clone();
-		let ahat = delta.clone() + bi.clone();
-		let t = a_next[m].clone() / ahat.clone();
-		b2[m] = bi * t.clone();
-		a2_head[m] = ahat;
-		delta = delta.mul_add_impl(t, neg_tau);
 	}
 	let dn = delta;
-	if dn < dmin {
-		dmin = dn.clone();
-	}
 	a2_last[0] = dn.clone();
 
-	let interior_ok = dmin1 > zero() && dmin1.is_finite();
-	if interior_ok && dn > zero() && dn.is_finite() {
+	if !interior_ok {
+		// the caller cuts the shift without reading `dmin`
 		Sweep {
 			dmin,
-			all_but_last_positive: true,
-			ok: true,
+			all_but_last_positive: false,
+			ok: false,
 		}
-	} else if interior_ok && dn.is_finite() {
+	} else if !(dn > zero()) || !dn.is_finite() {
 		Sweep {
 			dmin: dn,
 			all_but_last_positive: true,
 			ok: false,
 		}
 	} else {
+		if dn < dmin {
+			dmin = dn;
+		}
 		Sweep {
-			dmin: dmin1,
-			all_but_last_positive: false,
-			ok: false,
+			dmin,
+			all_but_last_positive: true,
+			ok: true,
 		}
 	}
 }
@@ -793,5 +792,103 @@ mod tests {
 		// Large shift exceeding `a[0]`: fails at the first factor (interior).
 		let interior = sweep(&a, &b, 5.0, &mut a2, &mut b2);
 		core::assert!(!interior.ok && !interior.all_but_last_positive);
+	}
+
+	/// `sweep` reports what the per-entry loop it replaced (#259) reported: `dmin` is the
+	/// smallest produced factor (`ahat`, then the bottom `delta`), not the smallest `delta`,
+	/// and a failure is interior exactly when some `ahat_i` before the bottom is not positive.
+	/// The reference below is that loop, verbatim in arithmetic; results are compared bitwise.
+	#[test]
+	fn sweep_matches_per_entry_loop() {
+		#[allow(clippy::neg_cmp_op_on_partial_ord)]
+		fn reference(
+			a: &[f64],
+			b: &[f64],
+			tau: f64,
+			a2: &mut [f64],
+			b2: &mut [f64],
+		) -> (f64, bool, bool) {
+			let n = a.len();
+			let mut delta = a[0] - tau;
+			let mut dmin = delta + b[0];
+			for i in 0..n - 1 {
+				let ahat = delta + b[i];
+				if !(ahat > 0.0) || !ahat.is_finite() {
+					return (ahat, false, false);
+				}
+				if ahat < dmin {
+					dmin = ahat;
+				}
+				let t = a[i + 1] / ahat;
+				b2[i] = b[i] * t;
+				a2[i] = ahat;
+				delta = delta.mul_add_impl(t, -tau);
+			}
+			if !(delta > 0.0) || !delta.is_finite() {
+				return (delta, true, false);
+			}
+			if delta < dmin {
+				dmin = delta;
+			}
+			a2[n - 1] = delta;
+			(dmin, true, true)
+		}
+		fn check(a: &[f64], b: &[f64], tau: f64) -> Sweep<f64> {
+			let n = a.len();
+			let (mut a2, mut b2) = (vec![0.0; n], vec![0.0; n - 1]);
+			let (mut r2, mut s2) = (vec![0.0; n], vec![0.0; n - 1]);
+			let got = sweep(a, b, tau, &mut a2, &mut b2);
+			let (dmin, all_but_last, ok) =
+				reference(a, b, tau, &mut r2, &mut s2);
+			core::assert_eq!(got.ok, ok);
+			core::assert_eq!(got.all_but_last_positive, all_but_last);
+			if all_but_last {
+				// the caller reads `dmin` after a success or a bottom-only failure
+				core::assert_eq!(got.dmin.to_bits(), dmin.to_bits());
+			}
+			if ok {
+				core::assert!(
+					a2.iter().zip(&r2).all(|(x, y)| x.to_bits() == y.to_bits())
+				);
+				core::assert!(
+					b2.iter().zip(&s2).all(|(x, y)| x.to_bits() == y.to_bits())
+				);
+			}
+			got
+		}
+
+		// interior `delta_1 = -1/3 <= 0` while every `ahat` stays positive: a bottom-only
+		// failure at `delta_2 = -1.2`, not an interior one
+		let s = check(&[3.0, 1.0, 1.0], &[1.0, 2.0], 1.0);
+		core::assert!(!s.ok && s.all_but_last_positive);
+		core::assert!((s.dmin + 1.2).abs() <= 4.0 * f64::EPSILON);
+
+		// accepted sweep whose smallest `delta` (`1.0`) is below its smallest factor
+		// (`ahat_1 = 1.1`): `dmin` is the factor
+		let s = check(&[1.0, 4.0, 4.0], &[3.0, 0.1], 0.0);
+		core::assert!(s.ok && s.dmin == 1.0 + 0.1);
+
+		// fixed pseudo-random positive factors over a range of shifts, every outcome
+		let mut state = 259u64;
+		let mut next = || {
+			state = state
+				.wrapping_mul(6364136223846793005)
+				.wrapping_add(1442695040888963407);
+			((state >> 11) as f64) / ((1u64 << 53) as f64)
+		};
+		for n in 2..12 {
+			for _ in 0..50 {
+				let a: Vec<f64> = (0..n).map(|_| 0.05 + next()).collect();
+				let b: Vec<f64> = (0..n - 1).map(|_| next()).collect();
+				for tau in [0.0, 0.01, 0.05, 0.1, 0.3, 0.6, 1.0, 2.0] {
+					check(&a, &b, tau);
+				}
+			}
+		}
+		// zero, NaN and infinite entries
+		check(&[1.0, 0.0, 1.0], &[0.0, 0.5], 0.0);
+		check(&[1.0, f64::NAN, 1.0], &[0.5, 0.5], 0.0);
+		check(&[1.0, 1.0, 1.0], &[f64::INFINITY, 0.5], 0.0);
+		check(&[f64::NAN, 1.0, 1.0], &[0.5, 0.5], 0.0);
 	}
 }
