@@ -95,6 +95,21 @@ fn rescale_swork_upper<R: RealField>(
 /// $Y = [[y_{00}, y_{01}], [y_{01}, y_{11}]]$ and symmetric
 /// $R = [[r_{00}, r_{01}], [r_{01}, r_{11}]]$ via the exact $3 \times 3$ system
 /// with complete pivoting, `smin` perturbation and overflow scaling.
+///
+/// `r00`, `r01` and `r11` are the *halved* right-hand sides, i.e. the
+/// $3 \times 3$ system is the original $T Y + Y T^T = R$ with every row
+/// divided by two:
+/// ```text
+///      t00 * y00 +      t01 * y01              = r00
+/// (t10/2) * y00 + ((t00+t11)/2) * y01 + (t01/2) * y11 = r01
+///      t10 * y01 +      t11 * y11              = r11
+/// ```
+/// Halving the rows (and their right-hand sides) is the same equation, but
+/// no coefficient is ever formed as `2*t` and no accumulated right-hand side
+/// is doubled, so the construction cannot overflow for a finite `t`/`r`.
+/// The whole system is further scaled by a power of two so that the largest
+/// entry stays below `bignum/32`; scaling both sides leaves `Y` unchanged and
+/// keeps the elimination free of intermediate overflow.
 #[allow(clippy::needless_range_loop)]
 fn solve_sym_2x2<T: RealField>(
 	t: MatRef<'_, T>,
@@ -103,27 +118,53 @@ fn solve_sym_2x2<T: RealField>(
 	r11: T,
 ) -> ([T; 3], T, bool) {
 	let one = one::<T>();
+	let half = from_f64::<T>(0.5);
 	let zero = zero::<T>();
-	let two = from_f64::<T>(2.0);
 	let eight = from_f64::<T>(8.0);
 	let eps = eps::<T>();
 	let smlnum = min_positive::<T>() / &eps;
+	let bignum = &one / &smlnum;
 
 	let t00 = t[(0, 0)].copy();
 	let t01 = t[(0, 1)].copy();
 	let t10 = t[(1, 0)].copy();
 	let t11 = t[(1, 1)].copy();
-	let tmax = t00.abs().fmax(t01.abs()).fmax(t10.abs()).fmax(t11.abs());
-	let smin = (&eps * &tmax).fmax(smlnum.copy());
+	let tmax0 = t00.abs().fmax(t01.abs()).fmax(t10.abs()).fmax(t11.abs());
 
-	// 3x3 system for [y00, y01, y11]:
-	//   2*t00 * y00 + 2*t01 * y01 +       0 * y11 = r00
-	//     t10 * y00 + (t00+t11)*y01 +   t01 * y11 = r01
-	//       0 * y00 + 2*t10 * y01 + 2*t11 * y11 = r11
+	// Pre-scale `T` and `R` together by a power of two. `(s*T) Y + Y (s*T)^T =
+	// s*R` is the same equation, so `Y` is unchanged; only the intermediates
+	// shrink. The largest entry is kept at `bignum/32`, which leaves a factor
+	// of at least 16 for the elimination's growth (the multipliers are <= 1
+	// under complete pivoting).
+	let cap = &bignum * &from_f64::<T>(1.0 / 32.0);
+	let mx = tmax0.fmax(r00.abs()).fmax(r01.abs()).fmax(r11.abs());
+	let mut s = one.copy();
+	if mx.is_finite() {
+		while &mx * &s > cap {
+			s = &s * &half;
+		}
+	}
+	let t00 = &t00 * &s;
+	let t01 = &t01 * &s;
+	let t10 = &t10 * &s;
+	let t11 = &t11 * &s;
+	let r00 = &r00 * &s;
+	let r01 = &r01 * &s;
+	let r11 = &r11 * &s;
+
+	// `smin` is the perturbation floor of the unscaled system, carried through
+	// the same `s/2` scaling as the system itself.
+	let tmax = t00.abs().fmax(t01.abs()).fmax(t10.abs()).fmax(t11.abs());
+	let smin = (&(&eps * &tmax) * &half).fmax(&(&s * &smlnum) * &half);
+
 	let mut m = [
-		[&two * &t00, &two * &t01, zero.copy()],
-		[t10.copy(), &t00 + &t11, t01.copy()],
-		[zero.copy(), &two * &t10, &two * &t11],
+		[t00.copy(), t01.copy(), zero.copy()],
+		[
+			&t10 * &half,
+			&(&t00 * &half) + &(&t11 * &half),
+			&t01 * &half,
+		],
+		[zero.copy(), t10, t11],
 	];
 	let mut btmp = [r00, r01, r11];
 	let mut jpiv = [0usize; 3];
@@ -222,22 +263,26 @@ pub(super) fn lyap_real<T: RealField>(
 			if k1 == l1 {
 				// diagonal block: solve symmetrically in the upper triangle
 				if nk == 1 {
+					let half = from_f64::<T>(0.5);
 					let mut sum = zero::<T>();
 					for p in k1 + 1..n {
 						sum = &sum + &t[(k1, p)] * &c[(k1, p)];
 					}
-					let rhs = &c[(k1, k1)] - (&sum + &sum);
-					let mut a11 = &t[(k1, k1)] + &t[(k1, k1)];
+					// Solve the halved equation `t*y = c/2 - sum`; forming
+					// `2*t` or `2*sum` can overflow even when `y` is
+					// representable (e.g. `t = -1e308`, `c = 1e308`).
+					let rhs = &c[(k1, k1)] * &half - &sum;
+					let mut a11 = t[(k1, k1)].copy();
 					let mut da11 = a11.abs();
-					if da11 <= smin {
-						a11 = smin.copy();
-						da11 = smin.copy();
+					if da11 <= &half * &smin {
+						a11 = &half * &smin;
+						da11 = &half * &smin;
 						near_common = true;
 					}
 					let db = rhs.abs();
 					let mut scaloc = one.copy();
-					if da11 < one && db > one && db > &bignum * &da11 {
-						scaloc = &one / &db;
+					if da11 < half && db > half && db > &bignum * &da11 {
+						scaloc = &half / &db;
 					}
 					let x = (&rhs * &scaloc) / &a11;
 					if scaloc != one {
@@ -260,9 +305,14 @@ pub(super) fn lyap_real<T: RealField>(
 						s[1][0] = &s[1][0] + t1 * c0;
 						s[1][1] = &s[1][1] + t1 * c1;
 					}
-					let r00 = &c[(k1, k1)] - (&s[0][0] + &s[0][0]);
-					let r01 = &c[(k1, k2)] - (&s[0][1] + &s[1][0]);
-					let r11 = &c[(k2, k2)] - (&s[1][1] + &s[1][1]);
+					// Halved right-hand sides; see `solve_sym_2x2`. The
+					// sums are halved term by term so `s01 + s10` cannot
+					// overflow before the division.
+					let half = from_f64::<T>(0.5);
+					let r00 = &c[(k1, k1)] * &half - &s[0][0];
+					let r01 = &c[(k1, k2)] * &half
+						- &s[0][1] * &half - &s[1][0] * &half;
+					let r11 = &c[(k2, k2)] * &half - &s[1][1];
 					let ([y00, y01, y11], scaloc, perturbed) =
 						solve_sym_2x2(t.submatrix(k1, k1, 2, 2), r00, r01, r11);
 					near_common |= perturbed;
@@ -420,23 +470,25 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 		// diagonal entry (l, l): 2 Re(t_{ll}) y_{ll} = Re(c_{ll}) - 2 Re(sum_{p
 		// > l} t_{lp} conj(y_{lp}))
 		{
+			let half = from_f64::<T::Real>(0.5);
 			let mut sum = zero::<T::Real>();
 			for p in l + 1..n {
 				let prod = &t[(l, p)] * &conj(&c[(l, p)]);
 				sum = &sum + &real(&prod);
 			}
-			let rhs = real(&c[(l, l)]) - (&sum + &sum);
-			let mut a11 = real(&t[(l, l)]) + real(&t[(l, l)]);
+			// Halved equation: no `2*Re(t)` and no `2*sum` overflow.
+			let rhs = &real(&c[(l, l)]) * &half - &sum;
+			let mut a11 = real(&t[(l, l)]);
 			let mut da11 = a11.abs();
-			if da11 <= smin {
-				a11 = smin.copy();
-				da11 = smin.copy();
+			if da11 <= &half * &smin {
+				a11 = &half * &smin;
+				da11 = &half * &smin;
 				near_common = true;
 			}
 			let db = rhs.abs();
 			let mut scaloc = one.copy();
-			if da11 < one && db > one && db > &bignum * &da11 {
-				scaloc = &one / &db;
+			if da11 < half && db > half && db > &bignum * &da11 {
+				scaloc = &half / &db;
 			}
 			let x = (&rhs * &scaloc) / &a11;
 			if scaloc != one {
@@ -459,18 +511,24 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 			for q in l + 1..n {
 				sumr = &sumr + &c[(k, q)] * &conj(&t[(l, q)]);
 			}
-			let vec = &c[(k, l)] - (suml + sumr);
-			let mut a11 = &t[(k, k)] + &conj(&t[(l, l)]);
+			// Halved equation: neither the coefficient sum `t_kk +
+			// conj(t_ll)` nor `suml + sumr` is formed before the division.
+			let half = from_f64::<T::Real>(0.5);
+			let vec = mul_real(&c[(k, l)], &half)
+				- mul_real(&suml, &half)
+				- mul_real(&sumr, &half);
+			let mut a11 = mul_real(&t[(k, k)], &half)
+				+ mul_real(&conj(&t[(l, l)]), &half);
 			let mut da11 = abs1(&a11);
-			if da11 <= smin {
-				a11 = from_real::<T>(&smin);
-				da11 = smin.copy();
+			if da11 <= &half * &smin {
+				a11 = from_real::<T>(&(&half * &smin));
+				da11 = &half * &smin;
 				near_common = true;
 			}
 			let db = abs1(&vec);
 			let mut scaloc = one.copy();
-			if da11 < one && db > one && db > &bignum * &da11 {
-				scaloc = &one / &db;
+			if da11 < half && db > half && db > &bignum * &da11 {
+				scaloc = &half / &db;
 			}
 			let x = zladiv(&mul_real(&vec, &scaloc), &a11);
 			if scaloc != one {
@@ -1135,9 +1193,17 @@ mod tests {
 		for j in 0..n {
 			for i in 0..n {
 				let diff = r[(i, j)] - *scale * c[(i, j)];
-				res = res.max(diff.abs().to_f64_approx());
-				ynorm = ynorm.max(y[(i, j)].abs().to_f64_approx());
-				tnorm = tnorm.max(t[(i, j)].abs().to_f64_approx());
+				let d = diff.abs().to_f64_approx();
+				let yn = y[(i, j)].abs().to_f64_approx();
+				let tn = t[(i, j)].abs().to_f64_approx();
+				if !d.is_finite() || !yn.is_finite() || !tn.is_finite() {
+					panic!(
+						"non-finite residual data at ({i}, {j}): diff={d:e}, |y|={yn:e}, |t|={tn:e}"
+					);
+				}
+				res = res.max(d);
+				ynorm = ynorm.max(yn);
+				tnorm = tnorm.max(tn);
 			}
 		}
 		res / (2.0 * tnorm * ynorm + 1.0).max(1.0)
@@ -1214,9 +1280,17 @@ mod tests {
 		for j in 0..n {
 			for i in 0..n {
 				let diff = r[(i, j)] - mul_real(&c[(i, j)], scale);
-				res = res.max(abs(&diff).to_f64_approx());
-				ynorm = ynorm.max(abs(&y[(i, j)]).to_f64_approx());
-				tnorm = tnorm.max(abs(&t[(i, j)]).to_f64_approx());
+				let d = abs(&diff).to_f64_approx();
+				let yn = abs(&y[(i, j)]).to_f64_approx();
+				let tn = abs(&t[(i, j)]).to_f64_approx();
+				if !d.is_finite() || !yn.is_finite() || !tn.is_finite() {
+					panic!(
+						"non-finite residual data at ({i}, {j}): diff={d:e}, |y|={yn:e}, |t|={tn:e}"
+					);
+				}
+				res = res.max(d);
+				ynorm = ynorm.max(yn);
+				tnorm = tnorm.max(tn);
 			}
 		}
 		res / (2.0 * tnorm * ynorm + 1.0).max(1.0)
@@ -1244,11 +1318,13 @@ mod tests {
 		let t2 = Mat::from_fn(2, 2, |i, j| {
 			from_f64::<T>([[-1.0, 2.0], [-2.0, -1.0]][i][j])
 		});
+		// `solve_sym_2x2` takes the halved right-hand side: `T I + I T^T =
+		// R` with `R = -2 I` is passed as `-I`.
 		let ([y00, y01, y11], sc, pert) = solve_sym_2x2(
 			t2.as_ref(),
-			from_f64::<T>(-2.0),
+			from_f64::<T>(-1.0),
 			from_f64::<T>(0.0),
-			from_f64::<T>(-2.0),
+			from_f64::<T>(-1.0),
 		);
 		assert_eq!(sc, one::<T>());
 		assert!(!pert);
@@ -1262,9 +1338,9 @@ mod tests {
 		});
 		let ([p00, p01, p11], sc_i, pert_i) = solve_sym_2x2(
 			t_imag.as_ref(),
-			from_f64::<T>(1.0),
 			from_f64::<T>(0.5),
-			from_f64::<T>(-1.0),
+			from_f64::<T>(0.25),
+			from_f64::<T>(-0.5),
 		);
 		assert!(pert_i, "purely imaginary 2x2 block must set perturbed");
 		assert!(sc_i > zero::<T>());

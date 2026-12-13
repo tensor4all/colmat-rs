@@ -1756,6 +1756,91 @@ fn p26<T: Scalar>() {
 		),
 		Err(SylvesterError::NoConvergence)
 	);
+
+	// Regression for the `2*t` coefficient overflow (#325 review): a
+	// diagonal `t` above `MAX/2` used to form `2*t = inf` and return 0
+	// instead of `c/(2t) = -1/2`.
+	let t_big = -0.75 * T::MAX;
+	let q_half = 0.75 * T::MAX;
+	let a = embed::<T>(&[&[t_big]]);
+	let q = embed::<T>(&[&[q_half]]);
+	let mut x = Mat::<T>::zeros(1, 1);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert!(
+		(x[(0, 0)].parts().0 + 0.5).abs() <= 8.0 * T::EPS,
+		"2*t overflow 1x1: got {:?}, want -0.5",
+		x[(0, 0)].parts()
+	);
+
+	// Regression for the doubled accumulated RHS (#325 review):
+	// `t01*y01 + y01*t10 = 2*q01` used to overflow when `2*q01 > MAX`,
+	// although `X = [[-q01, -q01/2], [-q01/2, 0]]` is representable.
+	let qbig = 0.75 * T::MAX;
+	let a = embed::<T>(&[&[-1.0, 2.0], &[0.0, -1.0]]);
+	let q = embed::<T>(&[&[0.0, qbig], &[qbig, 0.0]]);
+	let mut x = Mat::<T>::zeros(2, 2);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	let tol = 16.0 * T::EPS * qbig.abs();
+	for (got, want) in [
+		(x[(0, 0)].parts().0, -qbig),
+		(x[(0, 1)].parts().0, -0.5 * qbig),
+		(x[(1, 0)].parts().0, -0.5 * qbig),
+		(x[(1, 1)].parts().0, 0.0),
+	] {
+		assert!(
+			(got - want).abs() <= tol,
+			"doubled RHS 2x2: got {got:e}, want {want:e}"
+		);
+	}
+
+	// Regression for the elimination overflow (#325 review): the third
+	// pivot update used to reach about 1.33*q before the post-hoc scaling.
+	// `X = -q/2 I` is representable for a `t` with the 2x2 block
+	// `[[-1, 1], [-1, -1]]`.
+	let qdiag = 0.9 * T::MAX;
+	let a = embed::<T>(&[&[-1.0, 1.0], &[-1.0, -1.0]]);
+	let q = embed::<T>(&[&[qdiag, 0.0], &[0.0, qdiag]]);
+	let mut x = Mat::<T>::zeros(2, 2);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	let want = -0.5 * qdiag;
+	let tol = 32.0 * T::EPS * qdiag.abs();
+	for i in 0..2 {
+		for j in 0..2 {
+			let got = x[(i, j)].parts().0;
+			let target = if i == j { want } else { 0.0 };
+			assert!(
+				(got - target).abs() <= tol,
+				"elimination overflow 2x2: X[{i},{j}] = {got:e}, want {target:e}"
+			);
+		}
+	}
 }
 #[test]
 fn p26_lyapunov_hermitian_error_and_scaling_contract() {
