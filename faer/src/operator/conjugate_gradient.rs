@@ -656,14 +656,9 @@ mod tests {
 			}
 		});
 		let rhs = Mat::<T>::from_fn(2, 1, |_, _| one);
-		let precond =
-			Mat::<T>::from_fn(
-				2,
-				2,
-				|i, j| {
-					if i == j { neg_one } else { zero() }
-				},
-			);
+		let precond = Mat::<T>::from_fn(2, 2, |i, j| {
+			if i == j { neg_one } else { zero() }
+		});
 		let precond = precond.as_ref();
 		let params = CgParams {
 			initial_guess: InitialGuessStatus::Zero,
@@ -693,14 +688,9 @@ mod tests {
 
 	fn operator_check_is_operator_error<T: ComplexField + Copy>() {
 		let minus_one = -from_f64::<T>(1.0);
-		let A =
-			Mat::<T>::from_fn(
-				2,
-				2,
-				|i, j| {
-					if i == j { minus_one } else { zero() }
-				},
-			);
+		let A = Mat::<T>::from_fn(2, 2, |i, j| {
+			if i == j { minus_one } else { zero() }
+		});
 		let rhs = Mat::<T>::from_fn(2, 1, |_, _| from_f64::<T>(1.0));
 		let precond = IdentityPrecond { dim: 2 };
 		let params = CgParams {

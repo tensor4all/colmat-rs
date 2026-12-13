@@ -866,7 +866,8 @@ fn lookahead_group<T: ComplexField>(
 		} else {
 			panel_1 / a as f64
 				+ panel as f64
-					* PANEL_SYNC_NS * 1e-9
+					* PANEL_SYNC_NS
+					* 1e-9
 					* (1 + a.trailing_zeros()) as f64
 		}
 	};
@@ -1067,7 +1068,8 @@ fn lu_in_place_recursion_imp<I: Index, T: ComplexField>(
 			// raised the leaf threshold)
 			let group = if panel == 0
 				|| lookahead_off
-				|| in_panel || p < LOOKAHEAD_MIN_WIDTH
+				|| in_panel
+				|| p < LOOKAHEAD_MIN_WIDTH
 			{
 				None
 			} else {

@@ -16,11 +16,7 @@ use crate::ParShape;
 	target_arch = "x86_64",
 	not(feature = "std"),
 	not(feature = "assume-target-is-the-build-host"),
-	any(
-		target_feature = "avx2",
-		target_feature = "fma",
-		target_feature = "avx512f"
-	)
+	any(target_feature = "avx2", target_feature = "fma", target_feature = "avx512f")
 ))]
 compile_error!(
 	"colmat without the `std` feature decides the ISA at BUILD time (no run time detection), \
@@ -1366,10 +1362,7 @@ mod tests {
 	fn matvec_rate_bounds_gemm_mac_on_every_host_class() {
 		for class in super::HostClass::ALL {
 			let r = super::Rates::for_class(class);
-			assert!(
-				r.matvec.of::<f32>() >= r.gemm_single.real,
-				"{class:?} f32"
-			);
+			assert!(r.matvec.of::<f32>() >= r.gemm_single.real, "{class:?} f32");
 			assert!(r.matvec.of::<f64>() >= r.gemm_mac.real, "{class:?} f64");
 			assert!(
 				r.matvec.of::<crate::c32>() >= r.gemm_single.cplx,

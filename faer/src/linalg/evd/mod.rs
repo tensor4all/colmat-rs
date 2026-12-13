@@ -771,22 +771,14 @@ pub fn self_adjoint_evd_in_place<T: ComplexField>(
 				// `temp_mat_uninit` initializes a drop-owning scalar with NaNs
 				// and returns a drop-aware owner, so indexing is safe here and
 				// every element is dropped at the end of the branch.
-				let (mut h_owner, stack) =
-					unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
+				let (mut h_owner, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
 				let mut h = h_owner.as_mat_mut();
 				for j in 0..n {
 					for i in j..n {
 						h[(i, j)] = a[(j, i)].conj();
 					}
 				}
-				self_adjoint_evd(
-					h.rb(),
-					s,
-					Some(u.rb_mut()),
-					par,
-					stack,
-					params,
-				)?;
+				self_adjoint_evd(h.rb(), s, Some(u.rb_mut()), par, stack, params)?;
 			} else {
 				// A scalar without drop glue can use the raw write-only view;
 				// indexing one would form a `&mut T` before initialization.
@@ -803,13 +795,7 @@ pub fn self_adjoint_evd_in_place<T: ComplexField>(
 				// SAFETY: the lower triangle was initialized above; the upper
 				// triangle is never read by `self_adjoint_evd`.
 				let h = unsafe {
-					MatRef::from_raw_parts(
-						h_ptr as *const T,
-						n,
-						n,
-						1,
-						n as isize,
-					)
+					MatRef::from_raw_parts(h_ptr as *const T, n, n, 1, n as isize)
 				};
 				self_adjoint_evd(h, s, Some(u.rb_mut()), par, stack, params)?;
 			}

@@ -516,8 +516,7 @@ fn llt_trailing_update<T: ComplexField>(
 ) -> usize {
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	if const { T::IS_NATIVE_F64 } && l.nrows() >= packed_syrk::MIN_ROWS {
-		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow())
-		{
+		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow()) {
 			return blocks;
 		}
 	}

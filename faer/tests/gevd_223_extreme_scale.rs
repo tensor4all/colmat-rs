@@ -34,7 +34,11 @@ fn check_vectors<T: ComplexField>(
 	}
 }
 
-fn check_real<T: RealField>(up: impl Fn(&T) -> c64, s11: f64, tol: f64) {
+fn check_real<T: RealField>(
+	up: impl Fn(&T) -> c64,
+	s11: f64,
+	tol: f64,
+) {
 	let s = Mat::<T>::from_fn(2, 2, |r, c| match (r, c) {
 		(0, 0) | (0, 1) => one::<T>(),
 		(1, 1) => from_f64::<T>(s11),
