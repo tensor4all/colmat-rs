@@ -2611,7 +2611,8 @@ mod tests {
 				1.0,
 				Par::Seq,
 			);
-			let mut mat_first_buf = alloc::vec![MaybeUninit::<f64>::uninit(); s];
+			let mut mat_first_buf =
+				alloc::vec![MaybeUninit::<f64>::uninit(); s];
 			let mat_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut mat_first_buf,
@@ -2625,7 +2626,8 @@ mod tests {
 				1.0,
 				Par::Seq,
 			);
-			let mut vec_first_buf = alloc::vec![MaybeUninit::<f64>::uninit(); s];
+			let mut vec_first_buf =
+				alloc::vec![MaybeUninit::<f64>::uninit(); s];
 			let vec_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut vec_first_buf,
@@ -2707,8 +2709,10 @@ mod tests {
 		}
 		for &(c, s) in &[(141usize, 73usize), (64, 37)] {
 			let o = Mat::<f32>::from_fn(c, s, |i, j| val_f64(i, j) as f32);
-			let x = Mat::<f32>::from_fn(c, 1, |i, _| val_f64(i + 17, 31) as f32);
-			let mut mat_first_buf = alloc::vec![MaybeUninit::<f32>::uninit(); s];
+			let x =
+				Mat::<f32>::from_fn(c, 1, |i, _| val_f64(i + 17, 31) as f32);
+			let mut mat_first_buf =
+				alloc::vec![MaybeUninit::<f32>::uninit(); s];
 			let mat_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut mat_first_buf,
@@ -2722,7 +2726,8 @@ mod tests {
 				1.0f32,
 				Par::Seq,
 			);
-			let mut vec_first_buf = alloc::vec![MaybeUninit::<f32>::uninit(); s];
+			let mut vec_first_buf =
+				alloc::vec![MaybeUninit::<f32>::uninit(); s];
 			let vec_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut vec_first_buf,
@@ -2809,7 +2814,8 @@ mod tests {
 				let v = val_c64(i + 17, 31);
 				c32::new(v.re as f32, v.im as f32)
 			});
-			let mut mat_first_buf = alloc::vec![MaybeUninit::<c32>::uninit(); s];
+			let mut mat_first_buf =
+				alloc::vec![MaybeUninit::<c32>::uninit(); s];
 			let mat_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut mat_first_buf,
@@ -2823,7 +2829,8 @@ mod tests {
 				c32::new(1.0, 0.0),
 				Par::Seq,
 			);
-			let mut vec_first_buf = alloc::vec![MaybeUninit::<c32>::uninit(); s];
+			let mut vec_first_buf =
+				alloc::vec![MaybeUninit::<c32>::uninit(); s];
 			let vec_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut vec_first_buf,
@@ -2857,7 +2864,11 @@ mod tests {
 	/// `private_gemm_x86` product and the row-major-lhs `O^T x` does not. The gate sits above the
 	/// `Par` match, so pinning the branch on a team pins the sequential call as well
 	/// (tensor4all/tenferro-rs#3039, colmat-rs#388).
-	#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
+	#[cfg(all(
+		target_arch = "x86_64",
+		feature = "std",
+		feature = "threadteam"
+	))]
 	#[test]
 	fn rowmajor_matvec_uninit_leaves_the_packed_gemm_kernel_alone() {
 		use crate::utils::team::{kernel, stats};
@@ -2967,7 +2978,8 @@ mod tests {
 				// SAFETY: `xgetbv1` was checked above.
 				let before = unsafe { in_use() } & UPPER;
 				::core::assert_eq!(
-					before, 0,
+					before,
+					0,
 					"{label}: upper vector state not clean before call ({before:#04x})"
 				);
 				let dst = matmul_with_conj_uninit(
@@ -2983,13 +2995,15 @@ mod tests {
 				let after = unsafe { in_use() } & UPPER;
 				core::hint::black_box(&dst);
 				::core::assert_eq!(
-					after, 0,
+					after,
+					0,
 					"{label}: upper vector state dirty after call ({after:#04x})"
 				);
 			};
 
 		// Column-major n == 1 (`O y`, shape of tensor4all/tenferro-rs#3042)
-		let o = Mat::<f64>::from_fn(47, 8, |i, j| ((i * 3 + j) % 7) as f64 * 0.1);
+		let o =
+			Mat::<f64>::from_fn(47, 8, |i, j| ((i * 3 + j) % 7) as f64 * 0.1);
 		let y = Mat::<f64>::from_fn(8, 1, |j, _| (j % 11) as f64 * 0.1);
 		check("O y (47x8x1)", o.as_ref(), y.as_ref());
 

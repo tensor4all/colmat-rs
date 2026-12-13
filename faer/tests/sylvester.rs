@@ -457,8 +457,7 @@ fn p3<T: Scalar>() {
 		let x = sylv(&a, &b, &c);
 		let d = dfro(x.as_ref(), x_star.as_ref());
 		let bound = tol::<T>(m.max(n)) * (fro(a.as_ref()) + fro(b.as_ref()))
-			/ sep
-			* fro(x_star.as_ref());
+			/ sep * fro(x_star.as_ref());
 		assert!(d <= bound, "{m}x{n}: |X - X*| = {d:e}, bound {bound:e}");
 	}
 }

@@ -1283,14 +1283,8 @@ mod team_dispatch {
 				// `extra_k1_sizes` adds `(128, 1)` and `(160, 1)` for `f32`/`f64`/`c32`, where
 				// `(160, 1)` has `80 * 80 * 1 = 6400 > NANO_GEMM_THRESHOLD` so strided layout `2`
 				// would enter `gemm_team` (`gemm_below_floor > 0`) without `narrow_par`.
-				let base_shapes = [
-					(32, 1),
-					(64, 1),
-					(96, 1),
-					(32, 20),
-					(12, 80),
-					(32, 0),
-				];
+				let base_shapes =
+					[(32, 1), (64, 1), (96, 1), (32, 20), (12, 80), (32, 0)];
 				for (n, k) in base_shapes
 					.into_iter()
 					.chain(extra_k1_sizes.iter().map(|&n| (n, 1)))
@@ -1304,7 +1298,8 @@ mod team_dispatch {
 							//      `matvec`; hits `nano_gemm` for `n <= 128` where `m * p <= 4096`
 							//      and exercises the strided `gemm_team` path for `n = 160` where
 							//      `80 * 80 * 1 = 6400 > NANO_GEMM_THRESHOLD`).
-							let layouts: &[u8] = if k == 1 { &[0, 1, 2] } else { &[0, 1] };
+							let layouts: &[u8] =
+								if k == 1 { &[0, 1, 2] } else { &[0, 1] };
 							for &layout in layouts {
 								let (a, b) = make_system(
 									n, k, upper, unit, 0x315_001, &mk,
@@ -1362,8 +1357,8 @@ mod team_dispatch {
 								let s = stats::take();
 								let regions = s.run[2..].iter().sum::<usize>()
 									+ s.split[2..].iter().sum::<usize>()
-									+ s.gemm_tiled
-									+ s.gemm_team_kernel;
+									+ s.gemm_tiled + s
+									.gemm_team_kernel;
 								core::assert_eq!(
 									regions,
 									0,
@@ -1418,7 +1413,10 @@ mod team_dispatch {
 			.team(|t| {
 				let par = Par::Team(t);
 				core::assert_eq!(par.degree(), 1);
-				core::assert!(matches!(narrow_par::<f64>(par, 2048, 1), Par::Seq));
+				core::assert!(matches!(
+					narrow_par::<f64>(par, 2048, 1),
+					Par::Seq
+				));
 			})
 			.expect("a team token for an idle team");
 
@@ -1650,8 +1648,7 @@ mod team_dispatch {
 				let s = stats::take();
 				let regions = s.run[2..].iter().sum::<usize>()
 					+ s.split[2..].iter().sum::<usize>()
-					+ s.gemm_tiled
-					+ s.gemm_team_kernel;
+					+ s.gemm_tiled + s.gemm_team_kernel;
 				core::assert!(
 					regions > 0,
 					"n={n} k={k} upper={upper} unit={unit} row_major={row_major}: stayed sequential ({s:?})"

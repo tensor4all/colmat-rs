@@ -758,7 +758,16 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 			match fork {
 				Some(fork) => job_tables(m, n, |tables| match tables {
 					Some(tables) => {
-						go!(gemm_with_scratch, dst, lhs, rhs, m, n, fork, tables)
+						go!(
+							gemm_with_scratch,
+							dst,
+							lhs,
+							rhs,
+							m,
+							n,
+							fork,
+							tables
+						)
 					},
 					None => go!(gemm_with, dst, lhs, rhs, m, n, fork),
 				}),
@@ -775,8 +784,8 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 		//
 		// The tile's destination and operands are the caller's, at the strides given to
 		// [`gemm_team`].
-		let seq = |d: *mut E, l: *const E, r: *const E, m: usize, n: usize| {
-			unsafe { go!(gemm, d, l, r, m, n, 1) }
+		let seq = |d: *mut E, l: *const E, r: *const E, m: usize, n: usize| unsafe {
+			go!(gemm, d, l, r, m, n, 1)
 		};
 		let estimate = crate::utils::cost::serial_time(
 			m.saturating_mul(n).saturating_mul(k),
@@ -792,8 +801,8 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 				// SAFETY: `m`, `n` and the strides are the ones of this call.
 				unsafe {
 					run_tiles(
-						team, m, n, grid, dst, dst_cs, dst_rs, lhs, lhs_rs, rhs,
-						rhs_cs, &seq,
+						team, m, n, grid, dst, dst_cs, dst_rs, lhs, lhs_rs,
+						rhs, rhs_cs, &seq,
 					)
 				};
 				return;
@@ -886,8 +895,8 @@ pub(crate) unsafe fn gemm_tiled<E: 'static + Copy + Send + Sync>(
 		// SAFETY: `m`, `n` and the strides are the ones of this call.
 		Some(grid) => unsafe {
 			run_tiles(
-				team, m, n, grid, dst, dst_cs, dst_rs, lhs, lhs_rs, rhs, rhs_cs,
-				&seq,
+				team, m, n, grid, dst, dst_cs, dst_rs, lhs, lhs_rs, rhs,
+				rhs_cs, &seq,
 			)
 		},
 		None => {
@@ -931,8 +940,7 @@ fn tile_split(
 			estimate,
 			1,
 			team.dispatch_cost(core::num::NonZeroUsize::new(pm * pn).unwrap()),
-		)
-	{
+		) {
 		return None;
 	}
 	if pm * pn < team.size().get() {
@@ -976,9 +984,9 @@ unsafe fn run_tiles<E: Copy + Send + Sync>(
 			let (i0, i1) = grain_range(m, pm, ti, ROW_GRAIN);
 			let (j0, j1) = grain_range(n, pn, tj, COL_GRAIN);
 			if i1 > i0 && j1 > j0 {
-				let d = dst
-					.get()
-					.wrapping_offset(i0 as isize * dst_rs + j0 as isize * dst_cs);
+				let d = dst.get().wrapping_offset(
+					i0 as isize * dst_rs + j0 as isize * dst_cs,
+				);
 				let l =
 					lhs.get().wrapping_offset(i0 as isize * lhs_rs) as *const E;
 				let r =
@@ -3578,8 +3586,7 @@ mod tests {
 			// kernel's grid is covered for the cheap (f32) and the expensive (c64) MAC too
 			let rate = crate::utils::cost::gemm_ns_per_mac::<T>();
 			let side = (1.5e9 * TILED_CEILING.as_secs_f64() / rate).cbrt()
-				as usize
-				+ 8;
+				as usize + 8;
 			// `333 x 287 x 211` must stay below the ceiling for every dtype, or the
 			// tile route this case asserts is not the one that runs
 			assert!(
@@ -3598,8 +3605,7 @@ mod tests {
 						x = x
 							.wrapping_mul(6364136223846793005)
 							.wrapping_add(1442695040888963407);
-						let u =
-							(x >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+						let u = (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
 						from(u, 0.25 - u)
 					})
 				};
@@ -3629,10 +3635,7 @@ mod tests {
 					let mut d = 0.0f64;
 					for j in 0..n {
 						for i in 0..m {
-							d = max_finite(
-								d,
-								err(want[(i, j)], got[(i, j)]),
-							);
+							d = max_finite(d, err(want[(i, j)], got[(i, j)]));
 						}
 					}
 					assert!(d < 1e-3, "{beta:?} {m}x{k}x{n}: {d}");
@@ -3640,10 +3643,7 @@ mod tests {
 						assert_eq!(st.gemm_team_kernel, 1, "{st:?}");
 						assert_eq!(st.gemm_tiled, 0, "{st:?}");
 					} else {
-						assert_eq!(
-							st.gemm_tiled, 1,
-							"{m}x{k}x{n}: {st:?}"
-						);
+						assert_eq!(st.gemm_tiled, 1, "{m}x{k}x{n}: {st:?}");
 						assert_eq!(st.gemm_team_kernel, 0, "{st:?}");
 					}
 				}
