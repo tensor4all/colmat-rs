@@ -1903,6 +1903,173 @@ fn p26<T: Scalar>() {
 			);
 		}
 	}
+
+	// Regression for pre-guard product overflow (#409 review):
+	// `A = [[-2, 8], [0, -2]]`, `Q = [[0, 1e308], [1e308, 0]]` (scaled for
+	// f32/c32) has exact `X[0,1] = -0.25*q`, `X[0,0] = -q`; `8 * X[0,1]`
+	// overflows unless scaled before the multiplication/accumulation.
+	let q_prod = if T::MAX > 1e100 { 1.0e308 } else { 2.0e38 };
+	let a = embed::<T>(&[&[-2.0, 8.0], &[0.0, -2.0]]);
+	let q = embed::<T>(&[&[0.0, q_prod], &[q_prod, 0.0]]);
+	let mut x = Mat::<T>::zeros(2, 2);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert_bit_hermitian(x.as_ref(), "product overflow 2x2");
+	let tol = 16.0 * T::EPS * q_prod;
+	for (got, want) in [
+		(x[(0, 0)].parts(), -q_prod),
+		(x[(0, 1)].parts(), -0.25 * q_prod),
+		(x[(1, 0)].parts(), -0.25 * q_prod),
+		(x[(1, 1)].parts(), 0.0),
+	] {
+		assert!(
+			(got.0 - want).abs() <= tol && got.1.abs() <= tol,
+			"product overflow 2x2: got ({:e}, {:e}), want {want:e}",
+			got.0,
+			got.1
+		);
+	}
+
+	// Regression for pre-guard product overflow into a 2x2 real Schur block:
+	// `16 * X[0,2] = -3.2*q_prod` overflows before summing, while `X` is
+	// representable (`X[0,0] = -q_prod`, `X[0,1] = 0.6*q_prod`,
+	// `X[1,1] = -0.6*q_prod`, `X[0,2] = -0.2*q_prod`, `X[1,2] = 0.1*q_prod`).
+	let a3 = embed::<T>(&[
+		&[-2.0, 2.0, 16.0],
+		&[-2.0, -2.0, 0.0],
+		&[0.0, 0.0, -2.0],
+	]);
+	let q3 = embed::<T>(&[
+		&[0.0, 0.0, q_prod],
+		&[0.0, 0.0, 0.0],
+		&[q_prod, 0.0, 0.0],
+	]);
+	let mut x3 = Mat::<T>::zeros(3, 3);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a3.as_ref(),
+			q3.as_ref(),
+			x3.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert_bit_hermitian(x3.as_ref(), "product overflow 3x3 2x2-block");
+	let want3 = [
+		[-q_prod, 0.6 * q_prod, -0.2 * q_prod],
+		[0.6 * q_prod, -0.6 * q_prod, 0.1 * q_prod],
+		[-0.2 * q_prod, 0.1 * q_prod, 0.0],
+	];
+	let tol3 = 64.0 * T::EPS * q_prod;
+	for i in 0..3 {
+		for j in 0..3 {
+			let (re, im) = x3[(i, j)].parts();
+			assert!(
+				(re - want3[i][j]).abs() <= tol3 && im.abs() <= tol3,
+				"product overflow 3x3 at ({i},{j}): got ({re:e}, {im:e}), \
+				 want {:e}",
+				want3[i][j]
+			);
+		}
+	}
+
+	// Regression for subnormal RHS preservation (#409 review):
+	// For f64/c64: `A = [[-2^-500]]`, `Q = [[2^-1074]]` -> exact
+	// `X = [[-2^-575]]` (unconditional `c * 0.5` would flush `Q` to 0).
+	// Also covers 2x2 real Schur diagonal and 2x2 off-diagonal subnormal RHS.
+	let (a_sub, q_sub, want_sub) = if T::MAX > 1e100 {
+		(-2.0f64.powi(-500), f64::from_bits(1), -2.0f64.powi(-575))
+	} else {
+		(
+			-2.0f64.powi(-60),
+			f32::from_bits(1) as f64,
+			-2.0f64.powi(-90),
+		)
+	};
+	let tol_sub = 8.0 * T::EPS * want_sub.abs();
+
+	let a_s1 = embed::<T>(&[&[a_sub]]);
+	let q_s1 = embed::<T>(&[&[q_sub]]);
+	let mut x_s1 = Mat::<T>::zeros(1, 1);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a_s1.as_ref(),
+			q_s1.as_ref(),
+			x_s1.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert_bit_hermitian(x_s1.as_ref(), "subnormal RHS 1x1");
+	let (re, im) = x_s1[(0, 0)].parts();
+	assert!(
+		(re - want_sub).abs() <= tol_sub && im == 0.0,
+		"subnormal RHS 1x1: got ({re:e}, {im:e}), want {want_sub:e}"
+	);
+
+	if T::IS_REAL {
+		let a_s2 = embed::<T>(&[&[a_sub, -a_sub], &[a_sub, a_sub]]);
+		let q_s2 = embed::<T>(&[&[q_sub, 0.0], &[0.0, q_sub]]);
+		let mut x_s2 = Mat::<T>::zeros(2, 2);
+		assert_eq!(
+			run_lyapunov_hermitian::<T>(
+				a_s2.as_ref(),
+				q_s2.as_ref(),
+				x_s2.as_mut(),
+				Par::Seq,
+				auto_params::<T>(),
+			),
+			Ok(())
+		);
+		assert_bit_hermitian(x_s2.as_ref(), "subnormal RHS 2x2 Schur");
+		for i in 0..2 {
+			for j in 0..2 {
+				let (re, im) = x_s2[(i, j)].parts();
+				let target = if i == j { want_sub } else { 0.0 };
+				assert!(
+					(re - target).abs() <= tol_sub && im.abs() <= tol_sub,
+					"subnormal RHS 2x2 Schur at ({i},{j}): got ({re:e}, \
+					 {im:e}), want {target:e}"
+				);
+			}
+		}
+	}
+
+	let a_so = embed::<T>(&[&[a_sub, 0.0], &[0.0, a_sub]]);
+	let q_so = embed::<T>(&[&[0.0, q_sub], &[q_sub, 0.0]]);
+	let mut x_so = Mat::<T>::zeros(2, 2);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a_so.as_ref(),
+			q_so.as_ref(),
+			x_so.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert_bit_hermitian(x_so.as_ref(), "subnormal RHS 2x2 offdiag");
+	for i in 0..2 {
+		for j in 0..2 {
+			let (re, im) = x_so[(i, j)].parts();
+			let target = if i != j { want_sub } else { 0.0 };
+			assert!(
+				(re - target).abs() <= tol_sub && im.abs() <= tol_sub,
+				"subnormal RHS 2x2 offdiag at ({i},{j}): got ({re:e}, {im:e}), \
+				 want {target:e}"
+			);
+		}
+	}
 }
 #[test]
 fn p26_lyapunov_hermitian_error_and_scaling_contract() {

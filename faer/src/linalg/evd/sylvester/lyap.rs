@@ -247,6 +247,67 @@ fn solve_sym_2x2<T: RealField>(
 	(tmp, scale, perturbed)
 }
 
+/// Returns `max(|re|, |im|)` of a complex scalar (always finite for finite
+/// inputs, unlike `|re| + |im|`).
+fn max_comp<T: ComplexField>(x: &T) -> T::Real {
+	real(x).abs().fmax(imag(x).abs())
+}
+
+/// Returns a power-of-two scale factor `s` in `(0, 1]` such that
+/// `n_terms * tmax * (s * cmax) <= safe_sum` without overflowing any
+/// intermediate product. Returns `1` when no overflow is possible.
+fn mul_sum_scale<R: RealField>(
+	tmax: &R,
+	cmax: &R,
+	n_terms: usize,
+	safe_sum: &R,
+) -> R {
+	let one = one::<R>();
+	let zero = zero::<R>();
+	if n_terms == 0
+		|| *tmax == zero
+		|| *cmax == zero
+		|| !tmax.is_finite()
+		|| !cmax.is_finite()
+	{
+		return one;
+	}
+	let half = from_f64::<R>(0.5);
+	let lim = safe_sum / &from_f64::<R>(n_terms as f64);
+	if *tmax <= one {
+		let mut prod = tmax * cmax;
+		if prod <= lim {
+			return one;
+		}
+		let mut s = one;
+		while prod > lim {
+			let next_s = &s * &half;
+			if next_s == zero {
+				break;
+			}
+			s = next_s;
+			prod = &prod * &half;
+		}
+		s
+	} else {
+		let lim_c = &lim / tmax;
+		if *cmax <= lim_c {
+			return one;
+		}
+		let mut s = one;
+		let mut sc = cmax.copy();
+		while sc > lim_c {
+			let next_s = &s * &half;
+			if next_s == zero {
+				break;
+			}
+			s = next_s;
+			sc = &sc * &half;
+		}
+		s
+	}
+}
+
 /// unblocked one-triangle real quasi-triangular symmetric Lyapunov solver:
 /// solves $T Y + Y T^T = \mathrm{scale} \cdot C$ reading only the upper
 /// triangle of `c` (and the upper quasi-triangle of `t`) and mirroring the
@@ -264,11 +325,15 @@ pub(super) fn lyap_real<T: RealField>(
 		return TrsylReport { scale, near_common };
 	}
 
+	let two = from_f64::<T>(2.0);
+	let four = from_f64::<T>(4.0);
 	let half = from_f64::<T>(0.5);
 	let quarter = from_f64::<T>(0.25);
 	let eps = eps::<T>();
-	let smlnum = min_positive::<T>() * from_f64::<T>((n * n) as f64) / &eps;
+	let min_pos = min_positive::<T>();
+	let smlnum = &min_pos * &from_f64::<T>((n * n) as f64) / &eps;
 	let bignum = &one / &smlnum;
+	let safe_sum = &one / (&four * &min_pos);
 	let smin = smlnum.fmax(&eps * quasi_triangle_max_norm(t));
 
 	for (l1, l2) in Blocks::new(t, n, false) {
@@ -277,28 +342,52 @@ pub(super) fn lyap_real<T: RealField>(
 			if k1 == l1 {
 				// diagonal block: solve symmetrically in the upper triangle
 				if nk == 1 {
+					let mut tmax = zero::<T>();
+					let mut cmax = zero::<T>();
+					for p in k1 + 1..n {
+						tmax = tmax.fmax(t[(k1, p)].abs());
+						cmax = cmax.fmax(c[(k1, p)].abs());
+					}
+					let mul_scale =
+						mul_sum_scale(&tmax, &cmax, n - (k1 + 1), &safe_sum);
+					if mul_scale != one {
+						scale_upper(c.rb_mut(), &mul_scale);
+						scale = &scale * &mul_scale;
+					}
 					let mut sum = zero::<T>();
 					for p in k1 + 1..n {
 						sum = &sum + &t[(k1, p)] * &c[(k1, p)];
 					}
-					// Solve the halved equation `t*y = c/2 - sum`; forming
-					// `2*t` or `2*sum` can overflow even when `y` is
-					// representable (e.g. `t = -1e308`, `c = 1e308`).
-					let half_c = &c[(k1, k1)] * &half;
-					let mut rhs = &half_c - &sum;
-					let mut scaloc_pre = one.copy();
-					if !rhs.is_finite()
-						&& c[(k1, k1)].is_finite()
-						&& sum.is_finite()
+					// Prefer the unhalved equation `2*t*y = c - 2*sum` so a
+					// subnormal RHS is never flushed to zero; fall back to the
+					// halved equation `t*y = c/2 - sum` only when doubling `t`
+					// or `sum`, or forming the unhalved RHS, overflows.
+					let two_t = &two * &t[(k1, k1)];
+					let two_sum = &two * &sum;
+					let rhs_unhalved = &c[(k1, k1)] - &two_sum;
+					let (mut a11, rhs, eff_smin, scaloc_pre) = if two_t
+						.is_finite()
+						&& two_sum.is_finite()
+						&& rhs_unhalved.is_finite()
 					{
-						scaloc_pre = half.copy();
-						rhs = &half * &half_c - &half * &sum;
-					}
-					let mut a11 = t[(k1, k1)].copy();
+						(two_t, rhs_unhalved, smin.copy(), one.copy())
+					} else {
+						let half_c = &c[(k1, k1)] * &half;
+						let mut r = &half_c - &sum;
+						let mut sp = one.copy();
+						if !r.is_finite()
+							&& c[(k1, k1)].is_finite()
+							&& sum.is_finite()
+						{
+							sp = half.copy();
+							r = &half * &half_c - &half * &sum;
+						}
+						(t[(k1, k1)].copy(), r, &half * &smin, sp)
+					};
 					let mut da11 = a11.abs();
-					if da11 <= &half * &smin {
-						a11 = &half * &smin;
-						da11 = &half * &smin;
+					if da11 <= eff_smin {
+						a11 = eff_smin.copy();
+						da11 = eff_smin;
 						near_common = true;
 					}
 					let db = rhs.abs();
@@ -314,6 +403,20 @@ pub(super) fn lyap_real<T: RealField>(
 					}
 					c[(k1, k1)] = x;
 				} else {
+					let mut tmax = zero::<T>();
+					let mut cmax = zero::<T>();
+					for p in k2 + 1..n {
+						tmax =
+							tmax.fmax(t[(k1, p)].abs()).fmax(t[(k2, p)].abs());
+						cmax =
+							cmax.fmax(c[(k1, p)].abs()).fmax(c[(k2, p)].abs());
+					}
+					let mul_scale =
+						mul_sum_scale(&tmax, &cmax, n - (k2 + 1), &safe_sum);
+					if mul_scale != one {
+						scale_upper(c.rb_mut(), &mul_scale);
+						scale = &scale * &mul_scale;
+					}
 					let mut s = [
 						[zero::<T>(), zero::<T>()],
 						[zero::<T>(), zero::<T>()],
@@ -328,31 +431,67 @@ pub(super) fn lyap_real<T: RealField>(
 						s[1][0] = &s[1][0] + t1 * c0;
 						s[1][1] = &s[1][1] + t1 * c1;
 					}
-					// Halved right-hand sides; see `solve_sym_2x2`. The
-					// sums are halved term by term so `s01 + s10` cannot
-					// overflow before the division.
-					let mut r00 = &c[(k1, k1)] * &half - &s[0][0];
-					let mut r01 = &c[(k1, k2)] * &half
-						- &s[0][1] * &half - &s[1][0] * &half;
-					let mut r11 = &c[(k2, k2)] * &half - &s[1][1];
-					let mut scaloc_pre = one.copy();
-					if !(r00.is_finite() && r01.is_finite() && r11.is_finite())
-						&& c[(k1, k1)].is_finite()
-						&& c[(k1, k2)].is_finite()
-						&& c[(k2, k2)].is_finite()
-						&& s[0][0].is_finite()
-						&& s[0][1].is_finite()
-						&& s[1][0].is_finite()
-						&& s[1][1].is_finite()
-					{
-						scaloc_pre = half.copy();
-						r00 = &quarter * &c[(k1, k1)] - &half * &s[0][0];
-						r01 = &quarter * &c[(k1, k2)]
-							- (&quarter * &s[0][1] + &quarter * &s[1][0]);
-						r11 = &quarter * &c[(k2, k2)] - &half * &s[1][1];
-					}
-					let ([y00, y01, y11], scaloc, perturbed) =
+					let rhs_max = c[(k1, k1)]
+						.abs()
+						.fmax(c[(k1, k2)].abs())
+						.fmax(c[(k2, k2)].abs())
+						.fmax(s[0][0].abs())
+						.fmax(s[0][1].abs())
+						.fmax(s[1][0].abs())
+						.fmax(s[1][1].abs());
+					let tiny_thresh = &min_pos / &eps;
+					let tiny_rhs = rhs_max <= tiny_thresh;
+					let inv_eps = &one / &eps;
+					let tiny_up = &inv_eps * &inv_eps;
+					let (r00, r01, r11, scaloc_pre) = if tiny_rhs {
+						// Lift subnormal / tiny RHS into the normal range
+						// without halving so neither `c * 0.5` nor the
+						// elimination multipliers inside `solve_sym_2x2` can
+						// flush it to zero; `solve_sym_2x2` solves the halved
+						// 3x3 system, so we undo `2 * tiny_up` below.
+						let r00 = &c[(k1, k1)] * &tiny_up
+							- (&s[0][0] * &tiny_up + &s[0][0] * &tiny_up);
+						let r01 = (&c[(k1, k2)] * &tiny_up
+							- &s[0][1] * &tiny_up)
+							- &s[1][0] * &tiny_up;
+						let r11 = &c[(k2, k2)] * &tiny_up
+							- (&s[1][1] * &tiny_up + &s[1][1] * &tiny_up);
+						(r00, r01, r11, one.copy())
+					} else {
+						// Halved right-hand sides; see `solve_sym_2x2`. The
+						// sums are halved term by term so `s01 + s10` cannot
+						// overflow before the division.
+						let mut r00 = &c[(k1, k1)] * &half - &s[0][0];
+						let mut r01 = &c[(k1, k2)] * &half
+							- &s[0][1] * &half - &s[1][0] * &half;
+						let mut r11 = &c[(k2, k2)] * &half - &s[1][1];
+						let mut sp = one.copy();
+						if !(r00.is_finite()
+							&& r01.is_finite() && r11.is_finite())
+							&& c[(k1, k1)].is_finite()
+							&& c[(k1, k2)].is_finite()
+							&& c[(k2, k2)].is_finite()
+							&& s[0][0].is_finite()
+							&& s[0][1].is_finite()
+							&& s[1][0].is_finite()
+							&& s[1][1].is_finite()
+						{
+							sp = half.copy();
+							r00 = &quarter * &c[(k1, k1)] - &half * &s[0][0];
+							r01 = &quarter * &c[(k1, k2)]
+								- (&quarter * &s[0][1] + &quarter * &s[1][0]);
+							r11 = &quarter * &c[(k2, k2)] - &half * &s[1][1];
+						}
+						(r00, r01, r11, sp)
+					};
+					let ([mut y00, mut y01, mut y11], scaloc, perturbed) =
 						solve_sym_2x2(t.submatrix(k1, k1, 2, 2), r00, r01, r11);
+					if tiny_rhs {
+						let tiny_down = &half * (&eps * &eps);
+						y00 = &y00 * &tiny_down;
+						y01 = &y01 * &tiny_down;
+						y11 = &y11 * &tiny_down;
+					}
 					near_common |= perturbed;
 					let scaloc_total = &scaloc_pre * &scaloc;
 					if scaloc_total != one {
@@ -368,6 +507,31 @@ pub(super) fn lyap_real<T: RealField>(
 
 			// strictly upper-triangular block (`k2 < l1`): read Y from upper
 			// triangle only
+			let mut tmax = zero::<T>();
+			let mut cmax = zero::<T>();
+			for i in 0..nk {
+				for j in 0..nl {
+					let (kr, lc) = (k1 + i, l1 + j);
+					for p in k2 + 1..=lc {
+						tmax = tmax.fmax(t[(kr, p)].abs());
+						cmax = cmax.fmax(c[(p, lc)].abs());
+					}
+					for p in lc + 1..n {
+						tmax = tmax.fmax(t[(kr, p)].abs());
+						cmax = cmax.fmax(c[(lc, p)].abs());
+					}
+					for q in l2 + 1..n {
+						cmax = cmax.fmax(c[(kr, q)].abs());
+						tmax = tmax.fmax(t[(lc, q)].abs());
+					}
+				}
+			}
+			let n_terms = (n - (k2 + 1)) + (n - (l2 + 1));
+			let mul_scale = mul_sum_scale(&tmax, &cmax, n_terms, &safe_sum);
+			if mul_scale != one {
+				scale_upper(c.rb_mut(), &mul_scale);
+				scale = &scale * &mul_scale;
+			}
 			let mut vec =
 				[[zero::<T>(), zero::<T>()], [zero::<T>(), zero::<T>()]];
 			let mut sl_arr =
@@ -538,35 +702,65 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 	let quarter = from_f64::<T::Real>(0.25);
 	let eighth = from_f64::<T::Real>(0.125);
 	let two = from_f64::<T::Real>(2.0);
+	let four = from_f64::<T::Real>(4.0);
 	let eps = eps::<T::Real>();
-	let smlnum =
-		min_positive::<T::Real>() * from_f64::<T::Real>((n * n) as f64) / &eps;
+	let min_pos = min_positive::<T::Real>();
+	let smlnum = &min_pos * &from_f64::<T::Real>((n * n) as f64) / &eps;
 	let bignum = &one / &smlnum;
+	let safe_sum = &one / (&four * &min_pos);
 	let smin = smlnum.fmax(&eps * triangle_max_norm(t));
 
 	for l in (0..n).rev() {
 		// diagonal entry (l, l): 2 Re(t_{ll}) y_{ll} = Re(c_{ll}) - 2 Re(sum_{p
 		// > l} t_{lp} conj(y_{lp}))
 		{
+			let mut tmax = zero::<T::Real>();
+			let mut cmax = zero::<T::Real>();
+			for p in l + 1..n {
+				tmax = tmax.fmax(max_comp(&t[(l, p)]));
+				cmax = cmax.fmax(max_comp(&c[(l, p)]));
+			}
+			// `abs1(z * w) <= 4 * max_comp(z) * max_comp(w)`, and each
+			// real product stays within `max_comp(z) * max_comp(w)`.
+			let mul_scale =
+				mul_sum_scale(&tmax, &cmax, 4 * (n - (l + 1)), &safe_sum);
+			if mul_scale != one {
+				scale_upper(c.rb_mut(), &mul_scale);
+				scale = &scale * &mul_scale;
+			}
 			let mut sum = zero::<T::Real>();
 			for p in l + 1..n {
 				let prod = &t[(l, p)] * &conj(&c[(l, p)]);
 				sum = &sum + &real(&prod);
 			}
-			// Halved equation: no `2*Re(t)` and no `2*sum` overflow.
+			// Prefer the unhalved equation `2*Re(t)*y = Re(c) - 2*sum` so a
+			// subnormal RHS is never flushed to zero; fall back to the halved
+			// equation only when doubling `Re(t)` or `sum`, or forming the
+			// unhalved RHS, overflows.
 			let re_c = real(&c[(l, l)]);
-			let half_c = &re_c * &half;
-			let mut rhs = &half_c - &sum;
-			let mut scaloc_pre = one.copy();
-			if !rhs.is_finite() && re_c.is_finite() && sum.is_finite() {
-				scaloc_pre = half.copy();
-				rhs = &half * &half_c - &half * &sum;
-			}
-			let mut a11 = real(&t[(l, l)]);
+			let re_t = real(&t[(l, l)]);
+			let two_t = &two * &re_t;
+			let two_sum = &two * &sum;
+			let rhs_unhalved = &re_c - &two_sum;
+			let (mut a11, rhs, eff_smin, scaloc_pre) = if two_t.is_finite()
+				&& two_sum.is_finite()
+				&& rhs_unhalved.is_finite()
+			{
+				(two_t, rhs_unhalved, smin.copy(), one.copy())
+			} else {
+				let half_c = &re_c * &half;
+				let mut r = &half_c - &sum;
+				let mut sp = one.copy();
+				if !r.is_finite() && re_c.is_finite() && sum.is_finite() {
+					sp = half.copy();
+					r = &half * &half_c - &half * &sum;
+				}
+				(re_t, r, &half * &smin, sp)
+			};
 			let mut da11 = a11.abs();
-			if da11 <= &half * &smin {
-				a11 = &half * &smin;
-				da11 = &half * &smin;
+			if da11 <= eff_smin {
+				a11 = eff_smin.copy();
+				da11 = eff_smin;
 				near_common = true;
 			}
 			let db = rhs.abs();
@@ -585,6 +779,26 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 
 		// strictly upper entries (k, l) for k < l
 		for k in (0..l).rev() {
+			let mut tmax = zero::<T::Real>();
+			let mut cmax = zero::<T::Real>();
+			for p in k + 1..=l {
+				tmax = tmax.fmax(max_comp(&t[(k, p)]));
+				cmax = cmax.fmax(max_comp(&c[(p, l)]));
+			}
+			for p in l + 1..n {
+				tmax = tmax.fmax(max_comp(&t[(k, p)]));
+				cmax = cmax.fmax(max_comp(&c[(l, p)]));
+			}
+			for q in l + 1..n {
+				cmax = cmax.fmax(max_comp(&c[(k, q)]));
+				tmax = tmax.fmax(max_comp(&t[(l, q)]));
+			}
+			let n_terms = 4 * ((n - (k + 1)) + (n - (l + 1)));
+			let mul_scale = mul_sum_scale(&tmax, &cmax, n_terms, &safe_sum);
+			if mul_scale != one {
+				scale_upper(c.rb_mut(), &mul_scale);
+				scale = &scale * &mul_scale;
+			}
 			let mut suml = zero::<T>();
 			for p in k + 1..=l {
 				suml = &suml + &t[(k, p)] * &c[(p, l)];
@@ -596,30 +810,36 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 			for q in l + 1..n {
 				sumr = &sumr + &c[(k, q)] * &conj(&t[(l, q)]);
 			}
-			// Halved equation: neither the coefficient sum `t_kk +
-			// conj(t_ll)` nor `suml + sumr` is formed before the division.
-			let mut vec = mul_real(&c[(k, l)], &half)
-				- mul_real(&suml, &half)
-				- mul_real(&sumr, &half);
+			// Prefer the unhalved equation `(t_kk + conj(t_ll))*y = c - suml
+			// - sumr` so a subnormal RHS is never flushed to zero; scale only
+			// when the RHS or coefficient sum overflows.
+			let mut vec = (&c[(k, l)] - &suml) - &sumr;
 			let mut rhs_scale = one.copy();
 			if (!vec.is_finite() || !abs1(&vec).is_finite())
 				&& c[(k, l)].is_finite()
 				&& suml.is_finite()
 				&& sumr.is_finite()
 			{
-				rhs_scale = quarter.copy();
+				rhs_scale = eighth.copy();
 				vec = (mul_real(&c[(k, l)], &eighth)
 					- mul_real(&suml, &eighth))
 					- mul_real(&sumr, &eighth);
 			}
-			let mut a11 = mul_real(&t[(k, k)], &half)
-				+ mul_real(&conj(&t[(l, l)]), &half);
-			let mut eff_smin = &half * &smin;
+			let mut a11 = &t[(k, k)] + &conj(&t[(l, l)]);
+			let mut eff_smin = smin.copy();
 			if !a11.is_finite() || !abs1(&a11).is_finite() {
-				a11 = mul_real(&t[(k, k)], &quarter)
-					+ mul_real(&conj(&t[(l, l)]), &quarter);
-				vec = mul_real(&vec, &half);
-				eff_smin = &quarter * &smin;
+				let a11_half = mul_real(&t[(k, k)], &half)
+					+ mul_real(&conj(&t[(l, l)]), &half);
+				if a11_half.is_finite() && abs1(&a11_half).is_finite() {
+					a11 = a11_half;
+					vec = mul_real(&vec, &half);
+					eff_smin = &half * &smin;
+				} else {
+					a11 = mul_real(&t[(k, k)], &quarter)
+						+ mul_real(&conj(&t[(l, l)]), &quarter);
+					vec = mul_real(&vec, &quarter);
+					eff_smin = &quarter * &smin;
+				}
 			}
 			let mut da11 = abs1(&a11);
 			if da11 <= eff_smin {
