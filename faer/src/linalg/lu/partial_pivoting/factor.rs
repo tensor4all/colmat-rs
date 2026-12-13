@@ -550,11 +550,10 @@ use crate::utils::thread::with_width;
 pub use crate::utils::cost::ParThreshold;
 
 /// The width the trailing update (`b` row swaps over `cols` columns, `b x cols` solve,
-/// `rows x cols x b` product) of a level runs
-/// at (1: sequential). [`ParThreshold::Derived`] is the widest width of `par` that pays for the
-/// serial time; [`Fixed`](ParThreshold::Fixed) is an explicit floor in `f64` elements of the
-/// updated block, counted in flops (a complex element carries four times the arithmetic), and
-/// takes the whole degree above it.
+/// `rows x cols x b` product) of a level runs at (1: sequential). [`ParThreshold::Derived`] is
+/// the paying width of `par` with the lowest predicted parallel cost; [`Fixed`](ParThreshold::Fixed)
+/// is an explicit floor in `f64` elements of the updated block, counted in flops (a complex element
+/// carries four times the arithmetic), and takes the whole degree above it.
 fn trailing_update_width<T: ComplexField>(
 	par: &Par,
 	par_threshold: ParThreshold,
@@ -1543,7 +1542,7 @@ mod tests {
 	use super::*;
 	use crate::stats::prelude::*;
 	use crate::utils::approx::*;
-	use crate::utils::cost::{pays_at, rate, serial_time};
+	use crate::utils::cost::{rate, serial_time};
 	use crate::{Mat, assert, c32, c64};
 	use dyn_stack::MemBuffer;
 	/// How the panel speed-up behind [`PANEL_SYNC_NS`] was measured (tensor4all/colmat-rs#330): the
@@ -1684,7 +1683,6 @@ mod tests {
 	#[cfg(feature = "rayon")]
 	#[test]
 	fn region_rules_follow_the_serial_time() {
-		use core::num::NonZeroUsize;
 		let seq = Par::Seq;
 		// sequential never goes wider than one, whatever the size
 		assert_eq!(
@@ -1803,26 +1801,21 @@ mod tests {
 			);
 		});
 		// the swap stage of a 64 x 1024 matrix (64 swaps over 960 columns, every column on one
-		// side: one section) takes the widest width at which the rule holds on the tables of the
-		// host class, for both dtypes; the same region counted as the two sided split (four
-		// sections) is what kept it serial. The verdict depends on the class, so the test states
-		// the rule.
+		// side: one section) takes the paying width with the lowest predicted parallel cost on the
+		// tables of the host class, for both dtypes; the same region counted as the two sided split
+		// (four sections) is what kept it serial. The verdict depends on the class, so the test
+		// states the rule.
 		for w in [4, 8] {
 			crate::team::with_team(w, |par| {
 				let shape = par.shape();
 				let rule = |ns: f64| {
-					(2..=w)
-						.rev()
-						.find(|&k| {
-							pays_at(
-								serial_time(64 * 960, ns),
-								SWAP_ONE_SIDE_SECTIONS,
-								shape.dispatch_cost(
-									NonZeroUsize::new(k).unwrap(),
-								),
-							)
-						})
-						.unwrap_or(1)
+					crate::utils::cost::par_width_by(
+						serial_time(64 * 960, ns),
+						SWAP_ONE_SIDE_SECTIONS,
+						w,
+						shape.min_dispatch_cost().as_nanos() as f64,
+						|k| shape.dispatch_cost(k),
+					)
 				};
 				assert_eq!(
 					swap_stage_width::<f64>(

@@ -583,12 +583,13 @@ pub(crate) mod kernel {
 
 	/// The width at which `team` runs a product of serial time `estimate` through the kernel, or
 	/// `None` (run sequentially on the caller) when no width pays. The kernel forks twice per
-	/// call (packing, then compute): the widest width at which two sections pay.
+	/// call (packing, then compute): the paying width with the lowest predicted parallel cost for
+	/// two sections.
 	pub(crate) fn kernel_width(
 		team: &TeamExec<'_>,
 		estimate: Duration,
 	) -> Option<usize> {
-		// the widest width that pays, the rule of every region (`cost::par_width_time`)
+		// the paying width with the lowest predicted parallel cost (`cost::par_width_team`)
 		match crate::utils::cost::par_width_team(team, estimate, 2, usize::MAX)
 		{
 			1 => {
@@ -903,8 +904,9 @@ pub(crate) unsafe fn gemm_tiled<E: 'static + Copy + Send + Sync>(
 /// the width.
 ///
 /// The floor is time, not a count: the serial time of the product (its MACs at the dtype's rate)
-/// against `PAYS` times the cost of one section, at the widest width that pays. A complex MAC is
-/// 4.5 real ones, so the floor of a complex product is that much lower in MACs.
+/// against `PAYS` times the cost of one section, picking the paying width with the lowest
+/// predicted parallel cost. A complex MAC is 4.5 real ones, so the floor of a complex product is
+/// that much lower in MACs.
 ///
 /// A decline records [`stats::GEMM_ONE_TILE`] only: the caller decides what a product that no
 /// grid splits is, because [`gemm_team`] can still hand it to the kernel's own grid.
@@ -1340,28 +1342,34 @@ mod tests {
 		exec.team(|team| f(Par::Team(team))).expect("a team token")
 	}
 
-	/// The width of a region is the widest that pays, every width considered: on a row that
-	/// rises past 4 the region stops at 4, on a row that falls it takes a width past one that
-	/// does not pay, and a cap below the degree searches inside the cap.
+	/// The width of a region minimises the predicted parallel cost over the widths that pay, every
+	/// width considered: on a row that rises past 4 a region that only pays up to 4 stays within
+	/// `2..=4` and prefers a narrower width when predicted cost is lower; on a row that falls it
+	/// still finds a paying width past one that does not pay; and a cap below the degree searches
+	/// inside the cap.
 	#[test]
-	fn par_width_takes_the_widest_width_that_pays() {
+	fn par_width_minimises_predicted_cost_over_paying_widths() {
 		use crate::utils::cost::{par_width_time, par_width_time_upto};
 		let us = StdDuration::from_micros;
-		// 1 us at 2 and 4, 100 us at 8: 6 us of work pays for one section at 4 (3 * 2 us) but not
-		// at 5 to 8 (interpolated 26.5 us and up)
+		// 1 us at 2, 2 us at 4, 100 us at 8: 6 us of work pays at 2..=4 (not 5..=8), and width 2
+		// beats widths 3 and 4 on predicted cost (D(w) + 6/w + (w - 1) * per_task).
 		with_row(8, &[(2, us(1)), (4, us(2)), (8, us(100))], |par| {
-			assert_eq!(par_width_time(&par, us(6), 1), 4);
-			// 5 us pays at 3 (interpolated 1.5 us) but not at 4
-			assert_eq!(par_width_time(&par, us(5), 1), 3);
+			assert_eq!(par_width_time(&par, us(6), 1), 2);
+			assert_eq!(par_width_time(&par, us(5), 1), 2);
 			assert_eq!(par_width_time(&par, us(2), 1), 1);
+			// 350 us pays at 8 (3 * 100 <= 350), yet 4 is much faster than 8:
+			// at 4: 2 + 87.5 + 3 * per_task (~94 us) vs at 8: 100 + 43.75 + 7 * per_task (~154 us).
+			assert_eq!(par_width_time(&par, us(350), 1), 4);
+			// 2000 us: at 8 (100 + 250 + ~10.5 = ~360 us) beats 4 (2 + 500 + ~4.5 = ~506 us).
 			assert_eq!(par_width_time(&par, us(2000), 1), 8);
 		});
-		// a falling row: 9 us at 4, 1 us at 6 and 8; 3 us pays at 8 only, 9 us at 2 inside a cap of 5
+		// a falling row: 9 us at 4, 1 us at 6 and 8; 3 us pays at 6..=8 (best at 6 with per-task
+		// cost), 3 us inside a cap of 5 pays nowhere, and 9 us inside a cap of 5 pays at 2 only
 		with_row(
 			8,
 			&[(2, us(3)), (4, us(9)), (6, us(1)), (8, us(1))],
 			|par| {
-				assert_eq!(par_width_time(&par, us(3), 1), 8);
+				assert_eq!(par_width_time(&par, us(3), 1), 6);
 				assert_eq!(par_width_time_upto(&par, us(3), 1, 5), 1);
 				assert_eq!(par_width_time_upto(&par, us(9), 1, 5), 2);
 			},
@@ -1402,8 +1410,9 @@ mod tests {
 		});
 	}
 
-	/// Every converted family on a team of 8 whose row makes width 4 the widest that pays: the
-	/// regions narrow to 4 (counted) and the results equal the sequential ones.
+	/// Every converted family on a team of 8 whose row makes widths `2..=4` the only paying ones:
+	/// the regions narrow into `2..=4` (counted, never wider than 4) and the results equal the
+	/// sequential ones.
 	#[test]
 	fn the_families_narrow_their_regions_and_match_sequential() {
 		use crate::dyn_stack::{MemBuffer, MemStack};
@@ -1701,13 +1710,18 @@ mod tests {
 				stats::enable(false);
 				(got, stats::take())
 			});
-			// narrowed to 4 somewhere, and never wider than 4 in a split
-			assert!(s.width[4] > 0, "{name}: no region narrowed to 4 ({s:?})");
-			// and the family's own region (a split or a flat section, not only the GEMM kernel's
-			// fork) ran on 4
+			// narrowed into `2..=4` somewhere, and never wider than 4 in a split
 			assert!(
-				s.split[4] + s.run[4] > 0,
-				"{name}: no split or section of 4 ({s:?})"
+				s.width[2..=4].iter().sum::<usize>() > 0,
+				"{name}: no region narrowed into 2..=4 ({s:?})"
+			);
+			// and the family's own region (a split or a flat section, not only the GEMM kernel's
+			// fork) ran on a narrowed width in `2..=4`
+			assert!(
+				s.split[2..=4].iter().sum::<usize>()
+					+ s.run[2..=4].iter().sum::<usize>()
+					> 0,
+				"{name}: no split or section in 2..=4 ({s:?})"
 			);
 			assert!(
 				s.split.iter().skip(5).all(|&c| c == 0),
