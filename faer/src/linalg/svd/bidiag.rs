@@ -374,6 +374,18 @@ fn bidiag_blocked_panel<T: ComplexField>(
 		};
 		let tl_inv = &tl.recip();
 
+		// the values-only route on one thread streams the stored trailing block once per step
+		// instead of twice: `y = A^H u` and `x = A r^H` read the same `A[i.., i+1..]`, and the
+		// only part of `r` that depends on `y` is the `y` term of its own entry, so one pass
+		// forms `y_j`, finishes `w_j` with it and accumulates `A[.., j] conj(w_j)` while the
+		// column is in L1 (`bidiag_panel_fused_pass`). the reflector's scaling of `w` is applied
+		// to the accumulated product afterwards. the vectors route and the threaded products keep
+		// the two separate passes, so their results are unchanged (tensor4all/colmat-rs#259).
+		let fused = !scatter
+			&& par.degree() == 1
+			&& const { T::SIMD_CAPABILITIES.is_simd() }
+			&& A.row_stride() == 1;
+
 		// 3. Y[i+1.., i] = A_i[i.., i+1..]^H u_i / tl_i, with A_i expressed through the stored
 		//    A and the corrections:
 		//    A[i.., i+1..]^H u - Y[i+1.., ..i] (V[i.., ..i]^H u) - R[..i, i+1..]^H (X[i.., ..i]^H u)
@@ -384,14 +396,21 @@ fn bidiag_blocked_panel<T: ComplexField>(
 			let u = A.rb().col(i).get(i..);
 			let (y_prev, y_i) = Y.rb_mut().split_at_col_mut(i);
 			let (mut t, mut y) = y_i.col_mut(0).split_at_row_mut(i + 1);
-			matmul(
-				y.rb_mut(),
-				Accum::Replace,
-				A.rb().get(i.., i + 1..).adjoint(),
-				u,
-				one(),
-				par.reborrow(),
-			);
+			// fused: `y` starts as the corrections alone and the pass adds the product and scales
+			if fused {
+				if i == 0 {
+					y.fill(zero());
+				}
+			} else {
+				matmul(
+					y.rb_mut(),
+					Accum::Replace,
+					A.rb().get(i.., i + 1..).adjoint(),
+					u,
+					one(),
+					par.reborrow(),
+				);
+			}
 			if i > 0 {
 				let mut t = t.rb_mut().get_mut(..i);
 				matmul(
@@ -404,7 +423,7 @@ fn bidiag_blocked_panel<T: ComplexField>(
 				);
 				matmul(
 					y.rb_mut(),
-					Accum::Add,
+					if fused { Accum::Replace } else { Accum::Add },
 					y_prev.rb().get(i + 1.., ..),
 					t.rb(),
 					-one::<T>(),
@@ -427,25 +446,31 @@ fn bidiag_blocked_panel<T: ComplexField>(
 					Par::Seq,
 				);
 			}
-			z!(y.rb_mut()).for_each(|uz!(y)| *y = y.mul_real(tl_inv));
+			if !fused {
+				z!(y.rb_mut()).for_each(|uz!(y)| *y = y.mul_real(tl_inv));
+			}
 		}
 
 		// 4. row i, columns i+1.., after the left reflection of this step and the corrections
 		//    of the steps before it, computed on the contiguous gather `w = A[i, i+1..]^T`:
 		//    w -= conj(Y[i+1.., ..i+1]) V[i, ..i+1]^T + R[..i, i+1..]^T X[i, ..i]^T
-		let tr = {
-			let (_top, bot) = A.rb_mut().split_at_row_mut(i);
-			let (left, mut row) = bot.row_mut(0).split_at_col_mut(i + 1);
+		//    fused: the `conj(Y[i+1.., i])` term (`V[i, i]` is the unit head) is left to the pass,
+		//    which also forms `X[i.., i] = A[i.., i+2..] conj(w[1..])` before the reflector
+		let (tr, w_scale) = {
+			let (left, row) = A.rb().row(i).split_at_col(i + 1);
 			let mut w = w.rb_mut().get_mut(i + 1..);
-			w.copy_from(row.rb().transpose());
-			matmul(
-				w.rb_mut(),
-				Accum::Add,
-				Y.rb().get(i + 1.., ..i + 1).conjugate(),
-				left.rb().transpose(),
-				-one::<T>(),
-				Par::Seq,
-			);
+			w.copy_from(row.transpose());
+			let done = if fused { i } else { i + 1 };
+			if done > 0 {
+				matmul(
+					w.rb_mut(),
+					Accum::Add,
+					Y.rb().get(i + 1.., ..done).conjugate(),
+					left.get(..done).transpose(),
+					-one::<T>(),
+					Par::Seq,
+				);
+			}
 			if i > 0 {
 				matmul(
 					w.rb_mut(),
@@ -456,19 +481,43 @@ fn bidiag_blocked_panel<T: ComplexField>(
 					Par::Seq,
 				);
 			}
+			if fused {
+				bidiag_panel_fused_pass(
+					A.rb().get(i.., i + 1..),
+					A.rb().col(i).get(i..),
+					Y.rb_mut().col_mut(i).get_mut(i + 1..),
+					w.rb_mut(),
+					X.rb_mut().col_mut(i).get_mut(i..),
+					tl_inv,
+				);
+			}
 			// 5. right reflector, on the gather, then scattered back into the row
 			let (mut head, tail) = w.rb_mut().split_at_row_mut(1);
 			let head = &mut head[0];
-			let HouseholderInfo { tau: tr, .. } =
-				make_householder_in_place(head, tail);
+			let HouseholderInfo {
+				tau: tr,
+				head_with_beta_inv,
+				..
+			} = make_householder_in_place(head, tail);
 			de[(i, 1)] = head.copy();
 			*head = one();
 			Hr[i] = tr.to_cplx();
 			rows.rb_mut().col_mut(i).get_mut(i + 1..).copy_from(w.rb());
 			if scatter {
-				row.rb_mut().transpose_mut().copy_from(w.rb());
+				A.rb_mut()
+					.row_mut(i)
+					.get_mut(i + 1..)
+					.transpose_mut()
+					.copy_from(w.rb());
 			}
-			tr
+			// the factor the reflector applied to the tail of `w`: none for the identity
+			// reflector, which leaves the tail as it was
+			let w_scale = if tr == infinity() {
+				one::<T>()
+			} else {
+				head_with_beta_inv
+			};
+			(tr, w_scale)
 		};
 		let tr_inv = &tr.recip();
 
@@ -478,14 +527,22 @@ fn bidiag_blocked_panel<T: ComplexField>(
 			let r = w.rb().get(i + 1..).conjugate();
 			let (x_prev, x_i) = X.rb_mut().split_at_col_mut(i);
 			let (mut t, mut x) = x_i.col_mut(0).split_at_row_mut(i + 1);
-			matmul(
-				x.rb_mut(),
-				Accum::Replace,
-				A.rb().get(i + 1.., i + 1..),
-				r,
-				one(),
-				par.reborrow(),
-			);
+			if fused {
+				// `x` holds `A[i+1.., i+2..] conj(w[1..])` from before the reflector, which
+				// scaled `w[1..]` by `w_scale` and set `w[0]` to the unit head
+				let s = &w_scale.conj();
+				z!(x.rb_mut(), A.rb().col(i + 1).get(i + 1..))
+					.for_each(|uz!(x, a)| *x = s * &*x + a);
+			} else {
+				matmul(
+					x.rb_mut(),
+					Accum::Replace,
+					A.rb().get(i + 1.., i + 1..),
+					r,
+					one(),
+					par.reborrow(),
+				);
+			}
 			matmul(
 				t.rb_mut(),
 				Accum::Replace,
@@ -554,6 +611,105 @@ fn bidiag_blocked_panel<T: ComplexField>(
 		A[(i, i)] = de[(i, 0)].copy();
 		A[(i, i + 1)] = de[(i, 1)].copy();
 	}
+}
+
+/// one pass over the stored trailing block of a blocked panel step, for the values-only route
+/// on one thread (`bidiag_blocked_panel`). for each column `j` of `B = A[i.., i+1..]`:
+///
+/// `y_j = (y_j + B[.., j]^H u) * tl_inv`, `w_j -= conj(y_j)`, and for `j > 0`
+/// `acc += B[.., j] conj(w_j)`,
+///
+/// so that `B` is read from memory once for both products of the step. `acc` has `B`'s rows;
+/// its first entry is a by-product the caller overwrites.
+fn bidiag_panel_fused_pass<T: ComplexField>(
+	B: MatRef<'_, T>,
+	u: ColRef<'_, T>,
+	y: ColMut<'_, T>,
+	w: ColMut<'_, T>,
+	acc: ColMut<'_, T>,
+	tl_inv: &T::Real,
+) {
+	let mut acc = acc;
+	acc.fill(zero());
+	let (Some(B), Some(u), Some(y), Some(w), Some(acc)) = (
+		B.try_as_col_major(),
+		u.try_as_col_major(),
+		y.try_as_col_major_mut(),
+		w.try_as_col_major_mut(),
+		acc.try_as_col_major_mut(),
+	) else {
+		unreachable!("the fused pass is only taken on contiguous columns")
+	};
+	struct Impl<'a, 'M, 'N, T: ComplexField> {
+		B: MatRef<'a, T, Dim<'M>, Dim<'N>, ContiguousFwd>,
+		u: ColRef<'a, T, Dim<'M>, ContiguousFwd>,
+		y: ColMut<'a, T, Dim<'N>, ContiguousFwd>,
+		w: ColMut<'a, T, Dim<'N>, ContiguousFwd>,
+		acc: ColMut<'a, T, Dim<'M>, ContiguousFwd>,
+		tl_inv: &'a T::Real,
+	}
+	impl<'a, 'M, 'N, T: ComplexField> pulp::WithSimd for Impl<'a, 'M, 'N, T> {
+		type Output = ();
+
+		#[inline(always)]
+		fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
+			let Self {
+				B,
+				u,
+				mut y,
+				mut w,
+				mut acc,
+				tl_inv,
+			} = self;
+			let m = B.nrows();
+			let n = B.ncols();
+			let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), m);
+			let indices = simd.batch_indices::<4>();
+			for j in n.indices() {
+				let col = B.col(j);
+				let mut dot = [simd.zero(); 4];
+				simd_iter!(for (IDX, k) in [indices; 4] {
+					dot[IDX] = simd.conj_mul_add(
+						simd.read(col, k),
+						simd.read(u, k),
+						dot[IDX],
+					);
+				});
+				let dot0 = simd.add(dot[0], dot[1]);
+				let dot2 = simd.add(dot[2], dot[3]);
+				let yj = (&y[j] + simd.reduce_sum(simd.add(dot0, dot2)))
+					.mul_real(tl_inv);
+				let wj = &w[j] - yj.conj();
+				if *j > 0 {
+					let c = simd.splat(wj.conj());
+					simd_iter!(for (_, k) in [indices; 4] {
+						let a = simd.mul_add(
+							simd.read(col, k),
+							c,
+							simd.read(acc.rb(), k),
+						);
+						simd.write(acc.rb_mut(), k, a);
+					});
+				}
+				y[j] = yj;
+				w[j] = wj;
+			}
+		}
+	}
+	with_dim!(M, B.nrows());
+	with_dim!(N, B.ncols());
+	dispatch!(
+		Impl {
+			B: B.as_shape(M, N),
+			u: u.as_row_shape(M),
+			y: y.as_row_shape_mut(N),
+			w: w.as_row_shape_mut(N),
+			acc: acc.as_row_shape_mut(M),
+			tl_inv,
+		},
+		Impl,
+		T
+	)
 }
 
 /// the unblocked bidiagonalization of `A`, one reflector pair per step with the trailing update
@@ -1112,6 +1268,91 @@ mod tests {
 					br,
 				);
 			}
+		}
+	}
+	/// The values-only SVD (`compute_householder_factors = false`) on one thread takes the
+	/// fused one-pass panel products (#259); the thin route keeps the two passes. Their
+	/// singular values must agree to the backward error of the bidiagonalisation, including on
+	/// an input whose zero trailing columns produce identity reflectors inside the panels. The
+	/// bidiagonal entries themselves are not compared: deep in a panel they move by more than
+	/// the rounding of `A` while the singular values do not.
+	#[test]
+	fn values_only_panel_matches_two_pass() {
+		use crate::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+		fn singular_values<T: ComplexField<Real = f64>>(
+			a: &Mat<T>,
+			vectors: bool,
+		) -> Vec<f64> {
+			let (m, n) = a.shape();
+			let size = Ord::min(m, n);
+			let job = if vectors {
+				ComputeSvdVectors::Thin
+			} else {
+				ComputeSvdVectors::No
+			};
+			let mut s = crate::diag::Diag::<T>::zeros(size);
+			let mut u = Mat::<T>::zeros(m, size);
+			let mut v = Mat::<T>::zeros(n, size);
+			let mut mem = MemBuffer::new(svd_scratch::<T>(
+				m,
+				n,
+				job,
+				job,
+				Par::Seq.shape(),
+				Default::default(),
+			));
+			svd(
+				a.as_ref(),
+				s.as_mut(),
+				vectors.then(|| u.as_mut()),
+				vectors.then(|| v.as_mut()),
+				Par::Seq,
+				MemStack::new(&mut mem),
+				Default::default(),
+			)
+			.unwrap();
+			s.column_vector().iter().map(|x| x.real()).collect()
+		}
+		fn check<T: ComplexField<Real = f64>>(a: Mat<T>) {
+			let (m, n) = a.shape();
+			let fused = singular_values(&a, false);
+			let two_pass = singular_values(&a, true);
+			let tol = f64::EPSILON * (Ord::max(m, n) as f64) * two_pass[0];
+			assert!(two_pass[0] > 0.0);
+			for (x, y) in fused.iter().zip(&two_pass) {
+				assert!((x - y).abs() <= tol);
+			}
+		}
+		let rng = &mut StdRng::seed_from_u64(259);
+		// the last input keeps columns 150.. at zero: identity reflectors inside the panels
+		for (m, n, zero_from) in [
+			(300usize, 300usize, 300usize),
+			(400, 300, 300),
+			(300, 400, 400),
+			(300, 300, 150),
+		] {
+			let real = CwiseMatDistribution {
+				nrows: m,
+				ncols: n,
+				dist: StandardNormal,
+			}
+			.rand::<Mat<f64>>(rng);
+			check(Mat::from_fn(m, n, |i, j| {
+				if j < zero_from { real[(i, j)] } else { 0.0 }
+			}));
+			let cplx = CwiseMatDistribution {
+				nrows: m,
+				ncols: n,
+				dist: ComplexDistribution::new(StandardNormal, StandardNormal),
+			}
+			.rand::<Mat<c64>>(rng);
+			check(Mat::from_fn(m, n, |i, j| {
+				if j < zero_from {
+					cplx[(i, j)]
+				} else {
+					c64::new(0.0, 0.0)
+				}
+			}));
 		}
 	}
 	#[test]
