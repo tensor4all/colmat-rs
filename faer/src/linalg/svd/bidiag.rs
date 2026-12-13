@@ -459,12 +459,18 @@ fn bidiag_blocked_panel<T: ComplexField>(
 		let (tr, w_scale) = {
 			let (left, row) = A.rb().row(i).split_at_col(i + 1);
 			let mut w = w.rb_mut().get_mut(i + 1..);
-			w.copy_from(row.transpose());
+			if fused {
+				if i == 0 {
+					w.fill(zero());
+				}
+			} else {
+				w.copy_from(row.transpose());
+			}
 			let done = if fused { i } else { i + 1 };
 			if done > 0 {
 				matmul(
 					w.rb_mut(),
-					Accum::Add,
+					if fused { Accum::Replace } else { Accum::Add },
 					Y.rb().get(i + 1.., ..done).conjugate(),
 					left.get(..done).transpose(),
 					-one::<T>(),
@@ -616,11 +622,15 @@ fn bidiag_blocked_panel<T: ComplexField>(
 /// one pass over the stored trailing block of a blocked panel step, for the values-only route
 /// on one thread (`bidiag_blocked_panel`). for each column `j` of `B = A[i.., i+1..]`:
 ///
-/// `y_j = (y_j + B[.., j]^H u) * tl_inv`, `w_j -= conj(y_j)`, and for `j > 0`
+/// `y_j = (y_j + B[.., j]^H u) * tl_inv`, `w_j = (w_j + B[0, j]) - conj(y_j)`, and for `j > 0`
 /// `acc += B[.., j] conj(w_j)`,
 ///
-/// so that `B` is read from memory once for both products of the step. `acc` has `B`'s rows;
-/// its first entry is a by-product the caller overwrites.
+/// so that `B` is read from memory once for both products of the step and the strided row gather
+/// of `B[0, ..]` is absorbed into the same pass. Two columns are pipelined at a time: while the
+/// dot products of columns `(j, j + 1)` stream from L2/L3, the accumulation into `acc` runs on
+/// the previous pair `(j - 2, j - 1)` while those two columns stay hot in L1/L2, halving the
+/// passes over `u` and `acc` and overlapping L1 axpy work with L3 miss latency. `acc` has `B`'s
+/// rows; its first entry is a by-product the caller overwrites.
 fn bidiag_panel_fused_pass<T: ComplexField>(
 	B: MatRef<'_, T>,
 	u: ColRef<'_, T>,
@@ -631,6 +641,9 @@ fn bidiag_panel_fused_pass<T: ComplexField>(
 ) {
 	let mut acc = acc;
 	acc.fill(zero());
+	if B.ncols() == 0 || B.nrows() == 0 {
+		return;
+	}
 	let (Some(B), Some(u), Some(y), Some(w), Some(acc)) = (
 		B.try_as_col_major(),
 		u.try_as_col_major(),
@@ -640,15 +653,15 @@ fn bidiag_panel_fused_pass<T: ComplexField>(
 	) else {
 		unreachable!("the fused pass is only taken on contiguous columns")
 	};
-	struct Impl<'a, 'M, 'N, T: ComplexField> {
-		B: MatRef<'a, T, Dim<'M>, Dim<'N>, ContiguousFwd>,
+	struct Impl<'a, 'M, T: ComplexField> {
+		B: MatRef<'a, T, Dim<'M>, usize, ContiguousFwd>,
 		u: ColRef<'a, T, Dim<'M>, ContiguousFwd>,
-		y: ColMut<'a, T, Dim<'N>, ContiguousFwd>,
-		w: ColMut<'a, T, Dim<'N>, ContiguousFwd>,
+		y: ColMut<'a, T, usize, ContiguousFwd>,
+		w: ColMut<'a, T, usize, ContiguousFwd>,
 		acc: ColMut<'a, T, Dim<'M>, ContiguousFwd>,
 		tl_inv: &'a T::Real,
 	}
-	impl<'a, 'M, 'N, T: ComplexField> pulp::WithSimd for Impl<'a, 'M, 'N, T> {
+	impl<'a, 'M, T: ComplexField> pulp::WithSimd for Impl<'a, 'M, T> {
 		type Output = ();
 
 		#[inline(always)]
@@ -664,46 +677,170 @@ fn bidiag_panel_fused_pass<T: ComplexField>(
 			let m = B.nrows();
 			let n = B.ncols();
 			let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), m);
-			let indices = simd.batch_indices::<4>();
-			for j in n.indices() {
-				let col = B.col(j);
+			let idx4 = simd.batch_indices::<4>();
+			let idx2 = simd.batch_indices::<2>();
+			let zero_row = m.check(0);
+
+			// Column 0: dot product and row entry update only (not accumulated into `acc`).
+			{
+				let col = B.col(0);
 				let mut dot = [simd.zero(); 4];
-				simd_iter!(for (IDX, k) in [indices; 4] {
+				simd_iter!(for (IDX, k) in [idx4; 4] {
 					dot[IDX] = simd.conj_mul_add(
 						simd.read(col, k),
 						simd.read(u, k),
 						dot[IDX],
 					);
 				});
-				let dot0 = simd.add(dot[0], dot[1]);
-				let dot2 = simd.add(dot[2], dot[3]);
-				let yj = (&y[j] + simd.reduce_sum(simd.add(dot0, dot2)))
+				let d = simd
+					.add(simd.add(dot[0], dot[1]), simd.add(dot[2], dot[3]));
+				let y0 = (&y[0] + simd.reduce_sum(d)).mul_real(tl_inv);
+				let w0 = (&w[0] + &col[zero_row]) - y0.conj();
+				y[0] = y0;
+				w[0] = w0;
+			}
+			if n == 1 {
+				return;
+			}
+			if n == 2 {
+				let col = B.col(1);
+				let mut dot = [simd.zero(); 4];
+				simd_iter!(for (IDX, k) in [idx4; 4] {
+					dot[IDX] = simd.conj_mul_add(
+						simd.read(col, k),
+						simd.read(u, k),
+						dot[IDX],
+					);
+				});
+				let d = simd
+					.add(simd.add(dot[0], dot[1]), simd.add(dot[2], dot[3]));
+				let y1 = (&y[1] + simd.reduce_sum(d)).mul_real(tl_inv);
+				let w1 = (&w[1] + &col[zero_row]) - y1.conj();
+				let s1 = simd.splat(w1.conj());
+				y[1] = y1;
+				w[1] = w1;
+				simd_iter!(for (_, k) in [idx4; 4] {
+					let a = simd.mul_add(
+						simd.read(col, k),
+						s1,
+						simd.read(acc.rb(), k),
+					);
+					simd.write(acc.rb_mut(), k, a);
+				});
+				return;
+			}
+
+			// Prime the pipeline with columns 1 and 2 (dot products only).
+			let mut p0 = B.col(1);
+			let mut p1 = B.col(2);
+			let (mut s0, mut s1) = {
+				let mut d0 = [simd.zero(); 2];
+				let mut d1 = [simd.zero(); 2];
+				simd_iter!(for (IDX, k) in [idx2; 2] {
+					let uk = simd.read(u, k);
+					d0[IDX] = simd.conj_mul_add(simd.read(p0, k), uk, d0[IDX]);
+					d1[IDX] = simd.conj_mul_add(simd.read(p1, k), uk, d1[IDX]);
+				});
+				let y1 = (&y[1] + simd.reduce_sum(simd.add(d0[0], d0[1])))
 					.mul_real(tl_inv);
-				let wj = &w[j] - yj.conj();
-				if *j > 0 {
-					let c = simd.splat(wj.conj());
-					simd_iter!(for (_, k) in [indices; 4] {
-						let a = simd.mul_add(
-							simd.read(col, k),
-							c,
-							simd.read(acc.rb(), k),
-						);
-						simd.write(acc.rb_mut(), k, a);
-					});
-				}
-				y[j] = yj;
-				w[j] = wj;
+				let y2 = (&y[2] + simd.reduce_sum(simd.add(d1[0], d1[1])))
+					.mul_real(tl_inv);
+				let w1 = (&w[1] + &p0[zero_row]) - y1.conj();
+				let w2 = (&w[2] + &p1[zero_row]) - y2.conj();
+				let s = (simd.splat(w1.conj()), simd.splat(w2.conj()));
+				y[1] = y1;
+				y[2] = y2;
+				w[1] = w1;
+				w[2] = w2;
+				s
+			};
+
+			// Pipelined main loop: dot on (j, j + 1) overlapped with axpy on (p0, p1).
+			let mut j = 3usize;
+			while j + 2 <= n {
+				let c0 = B.col(j);
+				let c1 = B.col(j + 1);
+				let mut d0 = [simd.zero(); 2];
+				let mut d1 = [simd.zero(); 2];
+				simd_iter!(for (IDX, k) in [idx2; 2] {
+					let uk = simd.read(u, k);
+					d0[IDX] = simd.conj_mul_add(simd.read(c0, k), uk, d0[IDX]);
+					d1[IDX] = simd.conj_mul_add(simd.read(c1, k), uk, d1[IDX]);
+					let a = simd.mul_add(
+						simd.read(p0, k),
+						s0,
+						simd.read(acc.rb(), k),
+					);
+					let a = simd.mul_add(simd.read(p1, k), s1, a);
+					simd.write(acc.rb_mut(), k, a);
+				});
+				let yj0 = (&y[j] + simd.reduce_sum(simd.add(d0[0], d0[1])))
+					.mul_real(tl_inv);
+				let yj1 = (&y[j + 1] + simd.reduce_sum(simd.add(d1[0], d1[1])))
+					.mul_real(tl_inv);
+				let wj0 = (&w[j] + &c0[zero_row]) - yj0.conj();
+				let wj1 = (&w[j + 1] + &c1[zero_row]) - yj1.conj();
+				s0 = simd.splat(wj0.conj());
+				s1 = simd.splat(wj1.conj());
+				y[j] = yj0;
+				y[j + 1] = yj1;
+				w[j] = wj0;
+				w[j + 1] = wj1;
+				p0 = c0;
+				p1 = c1;
+				j += 2;
+			}
+
+			// Optional single tail column overlapped with draining (p0, p1), then drain tail.
+			if j < n {
+				let c0 = B.col(j);
+				let mut d0 = [simd.zero(); 2];
+				simd_iter!(for (IDX, k) in [idx2; 2] {
+					let uk = simd.read(u, k);
+					d0[IDX] = simd.conj_mul_add(simd.read(c0, k), uk, d0[IDX]);
+					let a = simd.mul_add(
+						simd.read(p0, k),
+						s0,
+						simd.read(acc.rb(), k),
+					);
+					let a = simd.mul_add(simd.read(p1, k), s1, a);
+					simd.write(acc.rb_mut(), k, a);
+				});
+				let yj0 = (&y[j] + simd.reduce_sum(simd.add(d0[0], d0[1])))
+					.mul_real(tl_inv);
+				let wj0 = (&w[j] + &c0[zero_row]) - yj0.conj();
+				let sj0 = simd.splat(wj0.conj());
+				y[j] = yj0;
+				w[j] = wj0;
+				simd_iter!(for (_, k) in [idx4; 4] {
+					let a = simd.mul_add(
+						simd.read(c0, k),
+						sj0,
+						simd.read(acc.rb(), k),
+					);
+					simd.write(acc.rb_mut(), k, a);
+				});
+			} else {
+				// Drain the last pair (p0, p1) into `acc`.
+				simd_iter!(for (_, k) in [idx2; 2] {
+					let a = simd.mul_add(
+						simd.read(p0, k),
+						s0,
+						simd.read(acc.rb(), k),
+					);
+					let a = simd.mul_add(simd.read(p1, k), s1, a);
+					simd.write(acc.rb_mut(), k, a);
+				});
 			}
 		}
 	}
 	with_dim!(M, B.nrows());
-	with_dim!(N, B.ncols());
 	dispatch!(
 		Impl {
-			B: B.as_shape(M, N),
+			B: B.as_row_shape(M),
 			u: u.as_row_shape(M),
-			y: y.as_row_shape_mut(N),
-			w: w.as_row_shape_mut(N),
+			y,
+			w,
 			acc: acc.as_row_shape_mut(M),
 			tl_inv,
 		},
@@ -1279,45 +1416,44 @@ mod tests {
 	#[test]
 	fn values_only_panel_matches_two_pass() {
 		use crate::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
-		fn singular_values<T: ComplexField<Real = f64>>(
-			a: &Mat<T>,
-			vectors: bool,
-		) -> Vec<f64> {
+		fn check<T: ComplexField>(a: Mat<T>, tol_scale: f64)
+		where
+			T::Real: Into<f64>,
+		{
 			let (m, n) = a.shape();
 			let size = Ord::min(m, n);
-			let job = if vectors {
-				ComputeSvdVectors::Thin
-			} else {
-				ComputeSvdVectors::No
+			let run = |vectors: bool| -> Vec<f64> {
+				let job = if vectors {
+					ComputeSvdVectors::Thin
+				} else {
+					ComputeSvdVectors::No
+				};
+				let mut s = crate::diag::Diag::<T>::zeros(size);
+				let mut u = Mat::<T>::zeros(m, size);
+				let mut v = Mat::<T>::zeros(n, size);
+				let mut mem = MemBuffer::new(svd_scratch::<T>(
+					m,
+					n,
+					job,
+					job,
+					Par::Seq.shape(),
+					Default::default(),
+				));
+				svd(
+					a.as_ref(),
+					s.as_mut(),
+					vectors.then(|| u.as_mut()),
+					vectors.then(|| v.as_mut()),
+					Par::Seq,
+					MemStack::new(&mut mem),
+					Default::default(),
+				)
+				.unwrap();
+				s.column_vector().iter().map(|x| x.real().into()).collect()
 			};
-			let mut s = crate::diag::Diag::<T>::zeros(size);
-			let mut u = Mat::<T>::zeros(m, size);
-			let mut v = Mat::<T>::zeros(n, size);
-			let mut mem = MemBuffer::new(svd_scratch::<T>(
-				m,
-				n,
-				job,
-				job,
-				Par::Seq.shape(),
-				Default::default(),
-			));
-			svd(
-				a.as_ref(),
-				s.as_mut(),
-				vectors.then(|| u.as_mut()),
-				vectors.then(|| v.as_mut()),
-				Par::Seq,
-				MemStack::new(&mut mem),
-				Default::default(),
-			)
-			.unwrap();
-			s.column_vector().iter().map(|x| x.real()).collect()
-		}
-		fn check<T: ComplexField<Real = f64>>(a: Mat<T>) {
-			let (m, n) = a.shape();
-			let fused = singular_values(&a, false);
-			let two_pass = singular_values(&a, true);
-			let tol = f64::EPSILON * (Ord::max(m, n) as f64) * two_pass[0];
+			let fused = run(false);
+			let two_pass = run(true);
+			let tol = tol_scale * (Ord::max(m, n) as f64) * two_pass[0];
 			assert!(two_pass[0] > 0.0);
 			for (x, y) in fused.iter().zip(&two_pass) {
 				assert!((x - y).abs() <= tol);
@@ -1337,22 +1473,148 @@ mod tests {
 				dist: StandardNormal,
 			}
 			.rand::<Mat<f64>>(rng);
-			check(Mat::from_fn(m, n, |i, j| {
-				if j < zero_from { real[(i, j)] } else { 0.0 }
-			}));
+			check(
+				Mat::from_fn(m, n, |i, j| {
+					if j < zero_from { real[(i, j)] } else { 0.0 }
+				}),
+				f64::EPSILON,
+			);
 			let cplx = CwiseMatDistribution {
 				nrows: m,
 				ncols: n,
 				dist: ComplexDistribution::new(StandardNormal, StandardNormal),
 			}
 			.rand::<Mat<c64>>(rng);
-			check(Mat::from_fn(m, n, |i, j| {
-				if j < zero_from {
-					cplx[(i, j)]
-				} else {
-					c64::new(0.0, 0.0)
+			check(
+				Mat::from_fn(m, n, |i, j| {
+					if j < zero_from {
+						cplx[(i, j)]
+					} else {
+						c64::new(0.0, 0.0)
+					}
+				}),
+				f64::EPSILON,
+			);
+		}
+		// single-precision real and complex across two blocked panels (161 > 128 + 2*16)
+		// with odd column count to exercise the pipeline's single-column tail
+		for (m, n) in [(161usize, 161usize), (165, 160)] {
+			let real32 = Mat::<f32>::from_fn(m, n, |i, j| {
+				(((i * 31 + j * 17) % 97) as f32 / 97.0) - 0.5
+			});
+			check(real32, (f32::EPSILON as f64) * 4.0);
+			let cplx32 = Mat::<c32>::from_fn(m, n, |i, j| {
+				c32::new(
+					(((i * 31 + j * 17) % 97) as f32 / 97.0) - 0.5,
+					(((i * 13 + j * 29) % 89) as f32 / 89.0) - 0.5,
+				)
+			});
+			check(cplx32, (f32::EPSILON as f64) * 4.0);
+		}
+	}
+
+	/// Direct unit test of `bidiag_panel_fused_pass` against scalar reference arithmetic
+	/// across all four SIMD dtypes (`f32`, `f64`, `c32`, `c64`), every pipeline edge case
+	/// (`ncols = 0..=8, 13`), and SIMD-lane tail row counts (`nrows = 1, 3, 5, 17, 32`).
+	#[test]
+	fn bidiag_panel_fused_pass_matches_direct() {
+		fn check<T: ComplexField>(
+			m: usize,
+			n: usize,
+			mk: impl Fn(usize, usize) -> T,
+			tl_inv: T::Real,
+			tol: f64,
+		) where
+			T::Real: Into<f64>,
+		{
+			let B = Mat::from_fn(m, n, |i, j| mk(i + 1, j + 1));
+			let u = Col::from_fn(m, |i| mk(i + 3, 7));
+			let y_init = Col::from_fn(n, |j| mk(11, j + 5));
+			let w_init = Col::from_fn(n, |j| mk(13, j + 2));
+
+			let mut y_got = y_init.clone();
+			let mut w_got = w_init.clone();
+			let mut acc_got = Col::<T>::from_fn(m, |_| mk(19, 23));
+			bidiag_panel_fused_pass(
+				B.as_ref(),
+				u.as_ref(),
+				y_got.as_mut(),
+				w_got.as_mut(),
+				acc_got.as_mut(),
+				&tl_inv,
+			);
+
+			let mut y_ref = y_init;
+			let mut w_ref = w_init;
+			let mut acc_ref = Col::<T>::zeros(m);
+			for j in 0..n {
+				let mut dot = zero::<T>();
+				for i in 0..m {
+					dot += B[(i, j)].conj() * &u[i];
 				}
-			}));
+				let yj = (&y_ref[j] + dot).mul_real(&tl_inv);
+				let wj = (&w_ref[j] + &B[(0, j)]) - yj.conj();
+				if j > 0 {
+					let c = wj.conj();
+					for i in 0..m {
+						acc_ref[i] += &B[(i, j)] * &c;
+					}
+				}
+				y_ref[j] = yj;
+				w_ref[j] = wj;
+			}
+			for j in 0..n {
+				let dy: f64 = (&y_got[j] - &y_ref[j]).abs().into();
+				let dw: f64 = (&w_got[j] - &w_ref[j]).abs().into();
+				assert!(dy <= tol);
+				assert!(dw <= tol);
+			}
+			for i in 0..m {
+				let da: f64 = (&acc_got[i] - &acc_ref[i]).abs().into();
+				assert!(da <= tol);
+			}
+		}
+		for m in [1usize, 3, 5, 17, 32] {
+			for n in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 13] {
+				check(
+					m,
+					n,
+					|a, b| (((a * 29 + b * 17) % 53) as f64 / 53.0) - 0.5,
+					0.37f64,
+					1e-12,
+				);
+				check(
+					m,
+					n,
+					|a, b| (((a * 29 + b * 17) % 53) as f32 / 53.0) - 0.5,
+					0.37f32,
+					1e-4,
+				);
+				check(
+					m,
+					n,
+					|a, b| {
+						c64::new(
+							(((a * 29 + b * 17) % 53) as f64 / 53.0) - 0.5,
+							(((a * 11 + b * 31) % 47) as f64 / 47.0) - 0.5,
+						)
+					},
+					0.37f64,
+					1e-12,
+				);
+				check(
+					m,
+					n,
+					|a, b| {
+						c32::new(
+							(((a * 29 + b * 17) % 53) as f32 / 53.0) - 0.5,
+							(((a * 11 + b * 31) % 47) as f32 / 47.0) - 0.5,
+						)
+					},
+					0.37f32,
+					1e-4,
+				);
+			}
 		}
 	}
 	#[test]
