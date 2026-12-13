@@ -243,11 +243,7 @@ fn block<T: RealField>(
 			if bb <= tol2.clone() * eig
 				|| bb <= tol2.clone() * cur_a[live - 3].clone()
 			{
-				if dmin_cached.as_ref().is_some_and(|d| {
-					*d == cur_a[live - 1] || *d == cur_a[live - 2]
-				}) {
-					dmin_cached = None;
-				}
+				dmin_cached = None;
 				let (small, big) = two_by_two(
 					cur_a[live - 2].clone(),
 					cur_b[live - 2].clone(),
@@ -397,9 +393,14 @@ fn block<T: RealField>(
 	Ok(())
 }
 
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
-// a negated ordered comparison is the unordered-aware test the code wants; swapping it changes NaN behaviour
 /// One dqds sweep from `(a, b)` into `(a2, b2)`.
+///
+/// Because `b[i] >= 0`, `ahat_i = delta_i + b[i] >= delta_i`, and if any `delta_i <= 0` with
+/// positive `ahat_k` thereafter then `delta_k <= 0` persists to the bottom (`delta_{k+1} =
+/// delta_k * t_k - tau <= 0`). Tracking `dmin1 = min(delta_0..delta_{n-2})` branchlessly inside
+/// the recurrence and validating `dmin1 > 0 && dn > 0` (plus finiteness) once after the loop is
+/// therefore equivalent to checking every `ahat_i > 0` in the hot loop, while removing the
+/// per-entry validity branches and slice bounds checks from the division dependency chain (#259).
 fn sweep<T: RealField>(
 	a: &[T],
 	b: &[T],
@@ -408,40 +409,64 @@ fn sweep<T: RealField>(
 	b2: &mut [T],
 ) -> Sweep<T> {
 	let n = a.len();
-	let mut delta = a[0].clone() - tau.clone();
-	let mut dmin = delta.clone() + b[0].clone();
-	for i in 0..n - 1 {
-		let ahat = delta.clone() + b[i].clone();
-		if !(ahat > zero()) || !ahat.is_finite() {
-			return Sweep {
-				dmin: ahat,
-				all_but_last_positive: false,
-				ok: false,
-			};
+	core::debug_assert!(n >= 2);
+	let m = n - 2;
+	let a_next = &a[1..n];
+	let b = &b[..n - 1];
+	let (a2_head, a2_last) = a2.split_at_mut(n - 1);
+	let b2 = &mut b2[..n - 1];
+	let neg_tau = -tau.clone();
+
+	let mut delta = a[0].clone() - tau;
+	let mut dmin = delta.clone();
+	for i in 0..m {
+		let bi = b[i].clone();
+		let ahat = delta.clone() + bi.clone();
+		let t = a_next[i].clone() / ahat.clone();
+		b2[i] = bi * t.clone();
+		a2_head[i] = ahat;
+		delta = delta.mul_add_impl(t, neg_tau.clone());
+		if delta < dmin {
+			dmin = delta.clone();
 		}
-		if ahat < dmin {
-			dmin = ahat.clone();
-		}
-		let t = a[i + 1].clone() / ahat.clone();
-		b2[i] = b[i].clone() * t.clone();
-		a2[i] = ahat;
-		delta = delta.mul_add_impl(t, -tau.clone());
 	}
-	if !(delta > zero()) || !delta.is_finite() {
-		return Sweep {
-			dmin: delta,
+	let dmin1 = dmin.clone();
+	// Last step `i = n - 2`: produces the bottom factor `delta_{n-1}` without
+	// folding it into `dmin1`, so a last-factor-only overshoot is distinguished
+	// from an interior failure.
+	{
+		let bi = b[m].clone();
+		let ahat = delta.clone() + bi.clone();
+		let t = a_next[m].clone() / ahat.clone();
+		b2[m] = bi * t.clone();
+		a2_head[m] = ahat;
+		delta = delta.mul_add_impl(t, neg_tau);
+	}
+	let dn = delta;
+	if dn < dmin {
+		dmin = dn.clone();
+	}
+	a2_last[0] = dn.clone();
+
+	let interior_ok = dmin1 > zero() && dmin1.is_finite();
+	if interior_ok && dn > zero() && dn.is_finite() {
+		Sweep {
+			dmin,
+			all_but_last_positive: true,
+			ok: true,
+		}
+	} else if interior_ok && dn.is_finite() {
+		Sweep {
+			dmin: dn,
 			all_but_last_positive: true,
 			ok: false,
-		};
-	}
-	if delta < dmin {
-		dmin = delta.clone();
-	}
-	a2[n - 1] = delta;
-	Sweep {
-		dmin,
-		all_but_last_positive: true,
-		ok: true,
+		}
+	} else {
+		Sweep {
+			dmin: dmin1,
+			all_but_last_positive: false,
+			ok: false,
+		}
 	}
 }
 
@@ -741,5 +766,32 @@ mod tests {
 				"f32: {got:e}"
 			);
 		}
+	}
+
+	/// Direct tests of `sweep`'s overshoot and interior-failure detection on fixed inputs:
+	/// a valid shift returns `ok`, an overshoot only at the last factor sets
+	/// `all_but_last_positive = true`, and an interior overshoot sets
+	/// `all_but_last_positive = false`.
+	#[test]
+	fn sweep_classifies_ok_last_and_interior_overshoot() {
+		let a = [4.0f64, 3.0, 2.0, 1.0];
+		let b = [0.5f64, 0.4, 0.3];
+		let mut a2 = [0.0f64; 4];
+		let mut b2 = [0.0f64; 3];
+
+		// Small shift: strictly positive throughout.
+		let ok = sweep(&a, &b, 0.1, &mut a2, &mut b2);
+		core::assert!(ok.ok && ok.all_but_last_positive && ok.dmin > 0.0);
+
+		// Shift between the smallest eigenvalue and the interior pivots:
+		// fails only at the bottom factor.
+		let last = sweep(&a, &b, 0.9, &mut a2, &mut b2);
+		core::assert!(
+			!last.ok && last.all_but_last_positive && last.dmin <= 0.0
+		);
+
+		// Large shift exceeding `a[0]`: fails at the first factor (interior).
+		let interior = sweep(&a, &b, 5.0, &mut a2, &mut b2);
+		core::assert!(!interior.ok && !interior.all_but_last_positive);
 	}
 }
