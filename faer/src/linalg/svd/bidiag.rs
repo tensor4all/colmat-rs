@@ -379,8 +379,9 @@ fn bidiag_blocked_panel<T: ComplexField>(
 		// only part of `r` that depends on `y` is the `y` term of its own entry, so one pass
 		// forms `y_j`, finishes `w_j` with it and accumulates `A[.., j] conj(w_j)` while the
 		// column is in L1 (`bidiag_panel_fused_pass`). the reflector's scaling of `w` is applied
-		// to the accumulated product afterwards. the vectors route and the threaded products keep
-		// the two separate passes, so their results are unchanged (tensor4all/colmat-rs#259).
+		// to the accumulated product afterwards, unless it amplifies rounding/underflow or the
+		// product overflowed: then recompute with the finished, normalized reflector. the vectors
+		// route and threaded products keep their two passes (tensor4all/colmat-rs#259).
 		let fused = !scatter
 			&& par.degree() == 1
 			&& const { T::SIMD_CAPABILITIES.is_simd() }
@@ -534,11 +535,12 @@ fn bidiag_blocked_panel<T: ComplexField>(
 			let (x_prev, x_i) = X.rb_mut().split_at_col_mut(i);
 			let (mut t, mut x) = x_i.col_mut(0).split_at_row_mut(i + 1);
 			if fused {
-				// `x` holds `A[i+1.., i+2..] conj(w[1..])` from before the reflector, which
-				// scaled `w[1..]` by `w_scale` and set `w[0]` to the unit head
-				let s = &w_scale.conj();
-				z!(x.rb_mut(), A.rb().col(i + 1).get(i + 1..))
-					.for_each(|uz!(x, a)| *x = s * &*x + a);
+				bidiag_panel_finish_product(
+					A.rb().get(i + 1.., i + 1..),
+					w.rb().get(i + 1..),
+					x.rb_mut(),
+					&w_scale,
+				);
 			} else {
 				matmul(
 					x.rb_mut(),
@@ -616,6 +618,30 @@ fn bidiag_blocked_panel<T: ComplexField>(
 	for i in 0..ib {
 		A[(i, i)] = de[(i, 0)].copy();
 		A[(i, i + 1)] = de[(i, 1)].copy();
+	}
+}
+
+/// Finish the speculative unnormalized product with this reflector's own scale. An
+/// amplifying scale can expose products already lost to underflow; a non-finite
+/// accumulator can have overflowed before normalization. Recompute those products
+/// from the finished reflector rather than trying to repair lost information.
+fn bidiag_panel_finish_product<T: ComplexField>(
+	B: MatRef<'_, T>,
+	w: ColRef<'_, T>,
+	mut x: ColMut<'_, T>,
+	w_scale: &T,
+) {
+	let mut recompute = w_scale.abs() > one::<T::Real>();
+	if !recompute {
+		let s = w_scale.conj();
+		z!(x.rb_mut(), B.col(0)).for_each(|uz!(x, a)| {
+			recompute |= !x.is_finite();
+			*x = &s * &*x + a;
+			recompute |= !x.is_finite();
+		});
+	}
+	if recompute {
+		matmul(x, Accum::Replace, B, w.conjugate(), one(), Par::Seq);
 	}
 }
 
@@ -1510,6 +1536,184 @@ mod tests {
 				)
 			});
 			check(cplx32, (f32::EPSILON as f64) * 4.0);
+		}
+	}
+
+	#[test]
+	fn fused_reflector_extreme_scale() {
+		let mut passed = true;
+		for scale in [1e200_f64, 1e-200, 1.0] {
+			let b = Mat::from_fn(2, 2, |_, _| scale);
+			let u = Col::<f64>::zeros(2);
+			let mut y = Col::<f64>::zeros(2);
+			let mut w = Col::<f64>::zeros(2);
+			let mut acc = Col::<f64>::zeros(2);
+			bidiag_panel_fused_pass(
+				b.as_ref(),
+				u.as_ref(),
+				y.as_mut(),
+				w.as_mut(),
+				acc.as_mut(),
+				&1.0,
+			);
+			let (mut head, tail) = w.as_mut().split_at_row_mut(1);
+			let info = make_householder_in_place(&mut head[0], tail);
+			head[0] = 1.0;
+			bidiag_panel_finish_product(
+				b.as_ref(),
+				w.as_ref(),
+				acc.as_mut(),
+				&info.head_with_beta_inv,
+			);
+			let fused = acc[1];
+			let two_pass = b[(1, 0)] + b[(1, 1)] * w[1];
+			let relative_error = ((fused - two_pass) / two_pass).abs();
+			eprintln!(
+				"scale={scale:e} fused={fused:e} two_pass={two_pass:e} relative_error={relative_error:e}"
+			);
+			passed &= relative_error <= 4.0 * f64::EPSILON;
+		}
+		assert!(passed);
+	}
+
+	#[test]
+	fn fused_reflector_normalization_dtypes() {
+		fn check<T: ComplexField>(value: T, tol: f64)
+		where
+			T::Real: Into<f64>,
+		{
+			for n in 1..=6 {
+				let b = Mat::from_fn(3, n, |_, _| value.copy());
+				let u = Col::<T>::zeros(3);
+				let mut y = Col::<T>::zeros(n);
+				let mut w = Col::<T>::zeros(n);
+				let mut acc = Col::<T>::zeros(3);
+				bidiag_panel_fused_pass(
+					b.as_ref(),
+					u.as_ref(),
+					y.as_mut(),
+					w.as_mut(),
+					acc.as_mut(),
+					&one::<T::Real>(),
+				);
+				let (mut head, tail) = w.as_mut().split_at_row_mut(1);
+				let info = make_householder_in_place(&mut head[0], tail);
+				head[0] = one();
+				let scale = if info.tau == infinity() {
+					one()
+				} else {
+					info.head_with_beta_inv
+				};
+				bidiag_panel_finish_product(
+					b.as_ref(),
+					w.as_ref(),
+					acc.as_mut(),
+					&scale,
+				);
+				let mut expected = Col::<T>::zeros(3);
+				matmul(
+					expected.as_mut(),
+					Accum::Replace,
+					b.as_ref(),
+					w.as_ref().conjugate(),
+					one(),
+					Par::Seq,
+				);
+				let magnitude: f64 = value.abs().into();
+				for i in 0..3 {
+					let error: f64 = (&acc[i] - &expected[i]).abs().into();
+					assert!(acc[i].is_finite());
+					assert!(error <= tol * magnitude);
+				}
+			}
+		}
+		for scale in [0.0, 1.0, 0.01, 1e200, 1e-200] {
+			check(scale, 32.0 * f64::EPSILON);
+			check(c64::new(scale, scale), 32.0 * f64::EPSILON);
+		}
+		for scale in [0.0_f32, 1.0, 0.01, 1e30, 1e-30] {
+			check(scale, 32.0 * f32::EPSILON as f64);
+			check(c32::new(scale, scale), 32.0 * f32::EPSILON as f64);
+		}
+	}
+
+	#[test]
+	fn values_only_uniform_extreme_scale() {
+		use crate::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+		let n = 200;
+		let rng = &mut StdRng::seed_from_u64(410);
+		let input = Mat::<f64>::from_fn(n, n, |_, _| {
+			rand::Rng::random::<f64>(rng) - 0.5
+		});
+		for scale in [1.0, 1e200, 1e-200] {
+			let run = |factors| {
+				let mut a = Mat::from_fn(n, n, |i, j| input[(i, j)] * scale);
+				let mut hl = Mat::<f64>::zeros(16, n);
+				let mut hr = Mat::<f64>::zeros(16, n - 1);
+				let mut params: BidiagParams = crate::Auto::<f64>::auto();
+				params.compute_householder_factors = factors;
+				bidiag_in_place(
+					a.as_mut(),
+					hl.as_mut(),
+					hr.as_mut(),
+					Par::Seq,
+					MemStack::new(&mut MemBuffer::new(
+						bidiag_in_place_scratch::<f64>(
+							n,
+							n,
+							ParShape::Seq,
+							params.into(),
+						),
+					)),
+					params.into(),
+				);
+				// Compare spectra, not individual bidiagonal entries: equivalent
+				// reductions can choose different reflector signs after rounding.
+				let b = Mat::from_fn(n, n, |i, j| {
+					if j == i || j == i + 1 {
+						a[(i, j)] / scale
+					} else {
+						0.0
+					}
+				});
+				assert!(
+					b.col_iter().all(|col| col.iter().all(|x| x.is_finite()))
+				);
+				let mut s = crate::diag::Diag::<f64>::zeros(n);
+				let mut u = Mat::<f64>::zeros(n, n);
+				let mut v = Mat::<f64>::zeros(n, n);
+				let job = ComputeSvdVectors::Thin;
+				svd(
+					b.as_ref(),
+					s.as_mut(),
+					Some(u.as_mut()),
+					Some(v.as_mut()),
+					Par::Seq,
+					MemStack::new(&mut MemBuffer::new(svd_scratch::<f64>(
+						n,
+						n,
+						job,
+						job,
+						Par::Seq.shape(),
+						Default::default(),
+					))),
+					Default::default(),
+				)
+				.unwrap();
+				s.column_vector().iter().copied().collect::<Vec<_>>()
+			};
+			let fused = run(false);
+			let two_pass = run(true);
+			let error = fused
+				.iter()
+				.zip(&two_pass)
+				.map(|(x, y)| (x - y).abs())
+				.fold(0.0_f64, f64::max)
+				/ two_pass[0];
+			eprintln!(
+				"uniform 200x200 scale={scale:e} spectral_relative_error={error:e}"
+			);
+			assert!(error <= 200.0 * f64::EPSILON);
 		}
 	}
 

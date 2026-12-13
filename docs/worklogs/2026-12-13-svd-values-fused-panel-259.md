@@ -3,7 +3,7 @@
 ## Decisions
 
 - **Fuse the two level-2 trailing-block products of `bidiag_blocked_panel` into one memory pass on the sequential values-only path.**
-  At `n = 1024`, `f64`, `Par::Seq`, `bidiag_in_place` was ~94% of values-only `svd` time (`332 ms` of `351 ms` on `main` `7f7b50ab`), because each panel step streamed the trailing block `A[i.., i+1..]` from L3 twice: once for `Y[i+1.., i] = A^H u / tl` and once for `X[i+1.., i] = A r^H / tr`. Because the right-reflector vector `w_j` only depends on `y_j` of the same column `j`, a single pass (`bidiag_panel_fused_pass`) computes `y_j`, finishes `w_j` (absorbing the strided row gather `A[i, i+1+j]` directly from `B[0, j]`), and accumulates `A[.., j] conj(w_j)` into `X` while the column is hot in L1/L2, then applies the right reflector's tail scaling `w_scale` afterwards. The vectors route (`compute_householder_factors = true`) and multi-threaded calls keep the existing two-pass path unchanged.
+  At `n = 1024`, `f64`, `Par::Seq`, `bidiag_in_place` was ~94% of values-only `svd` time (`332 ms` of `351 ms` on `main` `7f7b50ab`), because each panel step streamed the trailing block `A[i.., i+1..]` from L3 twice: once for `Y[i+1.., i] = A^H u / tl` and once for `X[i+1.., i] = A r^H / tr`. Because the right-reflector vector `w_j` only depends on `y_j` of the same column `j`, a single pass (`bidiag_panel_fused_pass`) computes `y_j`, finishes `w_j` (absorbing the strided row gather `A[i, i+1+j]` directly from `B[0, j]`), and accumulates `A[.., j] conj(w_j)` into `X` while the column is hot in L1/L2, then applies the right reflector's tail scaling `w_scale` afterwards when safe. Review found that this speculative product can overflow or underflow before that scaling. The correction uses each finished reflector's own normalization: if `abs(w_scale) > 1`, recompute the product with normalized `w` rather than amplify lost underflow; otherwise finalize the fused result, checking both the original accumulator and result for non-finite entries, and recompute if needed. This retains the fused path for non-amplifying finite products, introduces no global scale, and allocates no additional scratch. The vectors route (`compute_householder_factors = true`) and multi-threaded calls keep the existing two-pass path unchanged.
 - **Pipeline two columns at a time in `bidiag_panel_fused_pass`.**
   A stage breakdown of the 1-column fused pass (`9e81d1e`) at `n = 1024` showed `bidiag_panel_fused_pass` still took `188.3 ms` of `261.0 ms` (`15.2 GB/s`, against a `111.8 ms` single-pass dot-only L3 bandwidth floor), because each column reread `u`, read and wrote `acc`, and stalled between Pass 1 (L3-bound dot) and Pass 2 (L1-bound axpy). Pipelining two columns per iteration — running the dot products of `(j, j + 1)` in the same `SimdCtx` loop as the `acc` updates of `(j - 2, j - 1)` — halves `u` and `acc` traffic, overlaps the L1 axpy work with L3 miss latency, and keeps the working set inside 48 KiB L1d (`2 + 2` columns + `u` + `acc`) with zero AVX2 register spills across `f32`/`f64`/`c32`/`c64`. Absorbing `A[i, i+1..]` into the pass also eliminates the separate strided row gather (`row+corr` `3.31 -> 1.86 ms` at `n = 1024`).
 - **Remove per-entry validity branches and bounds checks from `dqds::sweep`, keeping its results.**
@@ -13,6 +13,38 @@
   - *Larger `BLOCK_SIZE` (`ib = 32` vs `16`):* at `n = 1024`, trailing GEMM (`53.5 ms`, `26.7 GFLOP/s` at 2.2 GHz) already sits at ~76% of AVX2 FMA peak while the short correction recurrences cost `16.1 ms`; doubling `ib` doubles the recurrences (+16 ms) for a smaller GEMM saving, matching the earlier `ib = 16` scan in `docs/worklogs/2026-10-23-blocked-bidiag.md`.
   - *4-column pipelined fused pass:* on the `n = 1024` probe, pipelined `k = 4` (`141.5 ms`, 80 KiB working set) was slower than pipelined `k = 2` (`139.0 ms`, 48 KiB working set); non-pipelined `k = 4` (`150.5 ms`) and `k = 8` (`155.5 ms`) were slower still.
   - *Aggressive dqds shifts (harmonic continued-fraction bound / `0.75-0.85 * dmin` interior shift):* cut accepted sweeps slightly (`3.39 -> 3.12/val`) at the cost of a 10x–20x jump in rejected sweeps (`0.11 -> 1.83–2.67/val`), making `dqds` slower (`20.2 -> 28.4–32.9 ms` at `n = 1024`). The existing `2x` second-order back-off shift stayed.
+
+## Scaling regression from review of b58add64
+
+The minimal original fixture is a 2x2 matrix filled with `scale`, zero `u`, `y`,
+and `w`, and `tl_inv = 1`. Run the fused helper, construct the right Householder,
+then compare its final product with the normalized two-pass expression.
+
+| scale | before | normalized reference | after | relative error after |
+| --- | --- | --- | --- | --- |
+| `1e200` | `inf` | `1.4142135623730949e200` | `1.414213562373095e200` | `1.201828084692953e-16` (1 ULP) |
+| `1e-200` | `1e-200` (29.29% error) | `1.414213562373095e-200` | `1.414213562373095e-200` | `0` |
+| `1` | not separately recorded | `1.4142135623730951` | `1.4142135623730951` | `0` |
+
+`fused_reflector_extreme_scale` failed before the source correction (exit 101).
+`fused_reflector_normalization_dtypes` covers real/complex single/double precision,
+identity reflectors, both recovery branches and the ordinary fused branch, with
+1–6 columns covering the pipeline drains. `values_only_uniform_extreme_scale`
+uses seed 410, a fixed 200x200 uniform(-0.5, 0.5) matrix, and raw
+`bidiag_in_place` at scales 1, 1e200 and 1e-200 (not the public SVD's input
+prescaling). It compares the normalized bidiagonal spectra against the unchanged
+factor-producing route at tolerance `200 * f64::EPSILON * s_max`.
+Correction gates on evo (explicit pinned toolchain, run from the worker directory;
+`cargo`/`rustfmt` invoked through `/home/shinaoka/.cargo/bin/`):
+
+- `cargo +1.96.0 test --manifest-path colmat-rs/Cargo.toml --profile ci -p colmat --lib fused_reflector -- --nocapture`: exit 0, both helper regressions passed.
+- `cargo +1.96.0 clippy --manifest-path colmat-rs/Cargo.toml --workspace --all-targets -- -D warnings`: exit 0.
+- `rustfmt +1.96.0 --check --edition 2024 --config-path colmat-rs/rustfmt.toml colmat-rs/faer/src/linalg/svd/bidiag.rs`: exit 0 (stable rustfmt warns about existing nightly-only config options); `git -C colmat-rs diff --check`: exit 0.
+- review: gpt-6.1-sol PASS (completed independent post-review; pre-review conditions covered). No blocking findings; extreme mixed-phase complex recovery is not isolated by the constant-phase fixtures.
+- `cargo +1.96.0 test --manifest-path colmat-rs/Cargo.toml --profile ci -p colmat`: exit 0; 1122 library tests passed, 207 ignored; all integration suites passed; 117 doctests passed. Includes the fixed-seed raw-bidiagonal regression.
+
+No timing was performed for this correction; the historical timings below do not
+establish the performance of the recovery checks or extra products.
 
 ## Verification conclusions and constraints
 
