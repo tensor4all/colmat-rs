@@ -3,6 +3,14 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Pending: split-complex GEMM without FCMA
+
+- **EXPERIMENT (not measured)**: native `c32`/`c64` GEMM on std AArch64 with
+  NEON but without FCMA uses four real GEMMs and bounded stack output tiles
+  ([#260](https://github.com/tensor4all/colmat-rs/issues/260)). Sequential and
+  team-tiled calls share the dispatch; FCMA, x86 and no-std routes remain unchanged.
+  [Design and verification limits](docs/worklogs/2026-12-14-split-complex-gemm.md).
+
 ## Pending: private-gemm 0.1.31 (clean upper vector state)
 
 - **EXPERIMENT (dependency)**: `t4a-private-gemm-x86` is bumped from `"0.1.30"` to `"0.1.31"`

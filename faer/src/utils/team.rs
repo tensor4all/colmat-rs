@@ -814,12 +814,11 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 }
 
 /// `dst := alpha * dst + beta * lhs * rhs` (the contract of `gemm::gemm`) with the output cut
-/// into the tile grid [`tile_split`] picks, one sequential `gemm::gemm` per member ([`run_tiles`]):
+/// into the tile grid [`tile_split`] picks, one sequential GEMM per member ([`run_tiles`]):
 /// the route of targets and dtypes without the x86 kernel, and of the small products the x86
-/// route splits. The depth `k` is never split, so no reduction and no partial buffer is needed.
-/// Each member's call blocks for the caches by itself (the `gemm` crate chooses `kc`, `mc` and
-/// `nc` from the cache sizes), so a tile is the unit of work of a member and the blocking inside
-/// it is unchanged.
+/// route splits. The depth `k` is never split across members, so no cross-member reduction is
+/// needed. Each member's call delegates cache blocking to `gemm`; complex products on NEON
+/// without FCMA additionally use bounded real output tiles for the four real products.
 ///
 /// Below the floor, or on a single participant, the whole product is one sequential call.
 ///
@@ -848,7 +847,8 @@ pub(crate) unsafe fn gemm_tiled<E: 'static + Copy + Send + Sync>(
 	conj_lhs: bool,
 	conj_rhs: bool,
 ) {
-	// The generic route: one `gemm::gemm` per member with `Parallelism::None`. On x86_64 with
+	// The generic route: one sequential GEMM per member (four real products for
+	// complex types on NEON without FCMA). On x86_64 with
 	// AVX2 the team runs the `private_gemm_x86` kernel itself instead ([`gemm_team`]); this is the
 	// route of every other target.
 	let seq = |dst: *mut E,
@@ -856,7 +856,7 @@ pub(crate) unsafe fn gemm_tiled<E: 'static + Copy + Send + Sync>(
 	           rhs: *const E,
 	           m: usize,
 	           n: usize| unsafe {
-		gemm::gemm(
+		crate::linalg::matmul::split_complex::gemm(
 			m,
 			n,
 			k,
@@ -872,10 +872,8 @@ pub(crate) unsafe fn gemm_tiled<E: 'static + Copy + Send + Sync>(
 			rhs_rs,
 			alpha,
 			beta,
-			false,
 			conj_lhs,
 			conj_rhs,
-			gemm::Parallelism::None,
 		)
 	};
 	let estimate = crate::utils::cost::serial_time(

@@ -15,6 +15,7 @@ use pulp::Simd;
 use reborrow::*;
 const NANO_GEMM_THRESHOLD: usize = 16 * 16 * 16;
 pub(crate) mod internal;
+pub(crate) mod split_complex;
 /// triangular matrix multiplication module, where some of the operands are
 /// treated as triangular matrices
 pub mod triangular;
@@ -1411,6 +1412,7 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 					>(&rhs);
 					let alpha = *core::mem::transmute_copy::<&T, &$ty>(&alpha);
 					if allow_nano
+						&& !split_complex::enabled::<$ty>()
 						&& (*M).saturating_mul(*N).saturating_mul(*K)
 							<= NANO_GEMM_THRESHOLD
 					{
@@ -1534,7 +1536,7 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 							}
 						}
 						{
-							gemm::gemm(
+							split_complex::gemm(
 								M.unbound(),
 								N.unbound(),
 								K.unbound(),
@@ -1555,10 +1557,8 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 									},
 								},
 								alpha,
-								false,
 								conj_lhs == Conj::Yes,
 								conj_rhs == Conj::Yes,
-								gemm::Parallelism::None,
 							);
 							return;
 						}
