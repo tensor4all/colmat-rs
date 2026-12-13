@@ -58,7 +58,7 @@ pub(super) fn tile_size<T: ComplexField>(
 	Ord::max(nb, 8)
 }
 
-fn tile_counts<T: ComplexField>(
+pub(super) fn tile_counts<T: ComplexField>(
 	m: usize,
 	n: usize,
 	block_size: usize,
@@ -89,7 +89,7 @@ pub(super) fn trsyl3_scratch<T: ComplexField>(
 
 /// `2^EXPONENT(x)` of Fortran, i.e. the power of two `p` with `p / 2 <= |x| <
 /// p` (1 for zero and for non-finite `x`)
-fn pow2_exponent<R: RealField>(x: &R) -> R {
+pub(super) fn pow2_exponent<R: RealField>(x: &R) -> R {
 	let one = one::<R>();
 	let two = from_f64::<R>(2.0);
 	let x = x.abs();
@@ -112,7 +112,7 @@ fn pow2_exponent<R: RealField>(x: &R) -> R {
 /// the partition of `0..len` into `nblocks0` tiles of size `nb`, whose
 /// boundaries do not split a real `2 x 2` block; returns the number of tiles
 /// (`bounds` has `nblocks0 + 1` entries)
-fn partition<T: ComplexField>(
+pub(super) fn partition<T: ComplexField>(
 	mat: MatRef<'_, T>,
 	len: usize,
 	nb: usize,
@@ -154,7 +154,7 @@ fn partition<T: ComplexField>(
 }
 
 /// `DLANGE('I')`: the largest row sum of the moduli
-fn norm_inf<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
+pub(super) fn norm_inf<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
 	let mut norm = zero::<T::Real>();
 	for i in 0..a.nrows() {
 		let mut sum = zero::<T::Real>();
@@ -169,7 +169,7 @@ fn norm_inf<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
 }
 
 /// `DLANGE('1')`: the largest column sum of the moduli
-fn norm_one<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
+pub(super) fn norm_one<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
 	let mut norm = zero::<T::Real>();
 	for j in 0..a.ncols() {
 		let mut sum = zero::<T::Real>();
@@ -184,7 +184,10 @@ fn norm_one<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
 }
 
 /// `block <- s * block`
-fn scale_block<T: ComplexField>(mut block: MatMut<'_, T>, s: &T::Real) {
+pub(super) fn scale_block<T: ComplexField>(
+	mut block: MatMut<'_, T>,
+	s: &T::Real,
+) {
 	for j in 0..block.ncols() {
 		for i in 0..block.nrows() {
 			block[(i, j)] = mul_real(&block[(i, j)], s);

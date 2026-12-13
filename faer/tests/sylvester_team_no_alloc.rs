@@ -21,7 +21,8 @@
 #![cfg(all(feature = "std", feature = "threadteam"))]
 use colmat::dyn_stack::{MemBuffer, MemStack};
 use colmat::linalg::evd::{
-	SylvesterOp, SylvesterSign, TrsylMethod, TrsylParams,
+	SylvesterOp, SylvesterParams, SylvesterSign, TrsylMethod, TrsylParams,
+	continuous_lyapunov_hermitian, continuous_lyapunov_hermitian_scratch,
 	sylvester_from_schur_cplx, sylvester_from_schur_real,
 	sylvester_from_schur_scratch,
 };
@@ -249,5 +250,104 @@ fn blocked_kernel_on_a_team_allocates_nothing() {
 			}
 		}
 		assert!(failures.is_empty(), "warm calls allocated: {failures:#?}");
+	});
+}
+
+/// N3: `continuous_lyapunov_hermitian` on a team of two, warm, allocates
+/// nothing
+#[test]
+#[cfg_attr(
+	not(target_arch = "x86_64"),
+	ignore = "off x86_64 the tile updates reach the gemm crate, which \
+	          allocates per call (#56)"
+)]
+fn lyapunov_hermitian_on_a_team_allocates_nothing() {
+	let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	assert_ne!(
+		std::thread::current().name(),
+		Some("main"),
+		"the test body runs on the harness thread, whose allocations are not \
+		 counted"
+	);
+	let n = 100;
+	colmat::team::with_team(2, |mut par| {
+		let counted = |call: &mut dyn FnMut()| {
+			call();
+			call();
+			ALLOCATIONS.store(0, Ordering::SeqCst);
+			COUNTING.store(true, Ordering::SeqCst);
+			call();
+			COUNTING.store(false, Ordering::SeqCst);
+			ALLOCATIONS.load(Ordering::SeqCst)
+		};
+
+		let mut p = <SylvesterParams as Auto<f64>>::auto();
+		p.trsyl.method = TrsylMethod::Blocked;
+		p.trsyl.block_size = 24;
+		let p = p.into();
+		let a_r = Mat::<f64>::from_fn(n, n, |i, j| {
+			0.1 * noise(i, j, 21) - if i == j { 4.0 } else { 0.0 }
+		});
+		let q_r =
+			Mat::<f64>::from_fn(n, n, |i, j| noise(i.min(j), i.max(j), 22));
+		let mut x_r = Mat::<f64>::zeros(n, n);
+		let mut mem_r = MemBuffer::new(
+			continuous_lyapunov_hermitian_scratch::<f64>(n, par.shape(), p),
+		);
+		let count_r = counted(&mut || {
+			continuous_lyapunov_hermitian(
+				a_r.as_ref(),
+				q_r.as_ref(),
+				x_r.as_mut(),
+				par.reborrow(),
+				MemStack::new(&mut mem_r),
+				p,
+			)
+			.unwrap();
+		});
+
+		let mut p = <SylvesterParams as Auto<c64>>::auto();
+		p.trsyl.method = TrsylMethod::Blocked;
+		p.trsyl.block_size = 24;
+		let p = p.into();
+		let a_c = Mat::<c64>::from_fn(n, n, |i, j| {
+			c64::new(
+				0.1 * noise(i, j, 23) - if i == j { 4.0 } else { 0.0 },
+				0.1 * noise(j, i, 24),
+			)
+		});
+		let q_c = Mat::<c64>::from_fn(n, n, |i, j| {
+			let (a, b) = (i.min(j), i.max(j));
+			let re = noise(a, b, 25);
+			let im = if i == j {
+				0.0
+			} else if i < j {
+				0.3 * noise(a, b, 26)
+			} else {
+				-0.3 * noise(a, b, 26)
+			};
+			c64::new(re, im)
+		});
+		let mut x_c = Mat::<c64>::zeros(n, n);
+		let mut mem_c = MemBuffer::new(
+			continuous_lyapunov_hermitian_scratch::<c64>(n, par.shape(), p),
+		);
+		let count_c = counted(&mut || {
+			continuous_lyapunov_hermitian(
+				a_c.as_ref(),
+				q_c.as_ref(),
+				x_c.as_mut(),
+				par.reborrow(),
+				MemStack::new(&mut mem_c),
+				p,
+			)
+			.unwrap();
+		});
+
+		assert_eq!(
+			[count_r, count_c],
+			[0, 0],
+			"warm team calls allocated (f64, c64)"
+		);
 	});
 }

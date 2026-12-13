@@ -15,8 +15,14 @@ reference algorithms validated against LAPACK's own testers; no performance clai
   is not finite. `NearCommonEigenvalues` is the only error after which `X` holds a result. The
   `# Errors` wording of both drivers is the maintainer's Ask 2; the parenthetical "for non-finite
   input it is left untouched" is pinned by P16 and is to be revisited with it.
-- **Lyapunov sign** is SciPy's, `A X + X A^H = Q`, and `X` is not symmetrized (checked to be
-  Hermitian within tolerance instead).
+- **Lyapunov sign** is SciPy's, `A X + X A^H = Q`. `continuous_lyapunov` does not symmetrize `X`
+  (checked to be Hermitian within tolerance instead). Follow-up entry point
+  `continuous_lyapunov_hermitian` (+ `continuous_lyapunov_hermitian_scratch`) guarantees `X == X^H`
+  bit for bit for Hermitian `Q` (documented precondition, no `O(n^2)` check on `Q`) by computing
+  only the upper triangle of `U^H Q U`, solving one triangle of the (quasi-)triangular Lyapunov
+  system (`lyap.rs`: direct `3 x 3` complete-pivoting solver for real `2 x 2` diagonal blocks,
+  blocked `lyap3` reusing `trsyl3`'s partition and `larmm` guards), back-transforming the upper
+  triangle of `U Y U^H`, and mirroring it to the lower triangle with real diagonal entries.
 - **One generic body per concern.** `trsyl_real.rs` and `trsyl_cplx.rs` share one body for the
   four `(TRANA, TRANB)` branches (traversal order plus the two sums) instead of LAPACK's four
   copies; `trsyl3.rs` is one body for `dtrsyl3.f` and `ztrsyl3.f`, parametrised by the diagonal

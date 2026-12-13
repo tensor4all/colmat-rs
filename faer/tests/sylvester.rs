@@ -18,8 +18,9 @@
 use colmat::dyn_stack::{MemBuffer, MemStack};
 use colmat::linalg::evd::{
 	SylvesterError, SylvesterParams, TrsylMethod, TrsylParams,
-	continuous_lyapunov, continuous_lyapunov_scratch, sylvester,
-	sylvester_scratch,
+	continuous_lyapunov, continuous_lyapunov_hermitian,
+	continuous_lyapunov_hermitian_scratch, continuous_lyapunov_scratch,
+	sylvester, sylvester_scratch,
 };
 use colmat::linalg::solvers::{DenseSolveCore, Solve};
 use colmat::{Auto, Mat, MatMut, MatRef, Par, ParShape, Side, c32, c64};
@@ -298,6 +299,74 @@ fn run_lyapunov<T: Scalar>(
 		params,
 	));
 	continuous_lyapunov(a, q, x, par, MemStack::new(&mut mem), params)
+}
+/// `continuous_lyapunov_hermitian` into `x` at the exact scratch size
+fn run_lyapunov_hermitian<T: Scalar>(
+	a: MatRef<'_, T>,
+	q: MatRef<'_, T>,
+	x: MatMut<'_, T>,
+	par: Par<'_>,
+	params: SylvesterParams,
+) -> Result<(), SylvesterError> {
+	let params = params.into();
+	let mut mem = MemBuffer::new(continuous_lyapunov_hermitian_scratch::<T>(
+		a.nrows(),
+		par.shape(),
+		params,
+	));
+	continuous_lyapunov_hermitian(a, q, x, par, MemStack::new(&mut mem), params)
+}
+/// the solution of `A X + X A^H = Q` via `continuous_lyapunov_hermitian`,
+/// which must be `Ok`
+fn lyap_herm<T: Scalar>(a: &Mat<T>, q: &Mat<T>) -> Mat<T> {
+	let mut x = Mat::<T>::zeros(a.nrows(), a.nrows());
+	run_lyapunov_hermitian::<T>(
+		a.as_ref(),
+		q.as_ref(),
+		x.as_mut(),
+		Par::Seq,
+		auto_params::<T>(),
+	)
+	.expect("a well-separated Hermitian Lyapunov equation");
+	x
+}
+/// asserts `x == x^H` bit for bit (and exact `+0.0` imaginary part on the
+/// diagonal for complex scalars)
+fn assert_bit_hermitian<T: Scalar>(x: MatRef<'_, T>, tag: &str) {
+	let n = x.nrows();
+	assert_eq!(x.ncols(), n, "{tag}: not square");
+	for j in 0..n {
+		let (_, di) = x[(j, j)].parts();
+		assert_eq!(
+			di.to_bits(),
+			0.0f64.to_bits(),
+			"{tag}: diagonal ({j}, {j}) imaginary part {di:e} is not +0.0"
+		);
+		for i in 0..j {
+			let (r1, i1) = x[(i, j)].parts();
+			let (r2, i2) = x[(j, i)].parts();
+			assert_eq!(
+				r1.to_bits(),
+				r2.to_bits(),
+				"{tag}: ({i}, {j}) real parts differ bit for bit: {r1:e} vs \
+				 {r2:e}"
+			);
+			if T::REAL {
+				assert_eq!(
+					i1.to_bits(),
+					i2.to_bits(),
+					"{tag}: real ({i}, {j}) imag parts differ"
+				);
+			} else {
+				assert_eq!(
+					(-i1).to_bits(),
+					i2.to_bits(),
+					"{tag}: ({i}, {j}) imag parts are not bit-exact \
+					 conjugates: {i1:e} vs {i2:e}"
+				);
+			}
+		}
+	}
 }
 /// the solution of `A X + X B = C`, which must be `Ok`
 fn sylv<T: Scalar>(a: &Mat<T>, b: &Mat<T>, c: &Mat<T>) -> Mat<T> {
@@ -1493,4 +1562,342 @@ fn p24_scaled_sylvester_and_lyapunov() {
 	p24::<c64>(&[-960, -500, 500, 960]);
 	p24::<f32>(&[-90, -50, 50, 90]);
 	p24::<c32>(&[-90, -50, 50, 90]);
+}
+
+/// P25: `continuous_lyapunov_hermitian` returns `X == X^H` bit for bit on
+/// Hermitian `Q` across sizes (including 0, 1, 2, `SIZES`, multi-tile, and
+/// real matrices with 2x2 complex-eigenvalue Schur blocks), satisfies the
+/// residual bound, and agrees with `(X_gen + X_gen^H) / 2` from
+/// `continuous_lyapunov` to rounding for Unblocked, Blocked and Auto.
+fn p25<T: Scalar>() {
+	for &n in &[0usize, 1, 2, 3, 4, 7, 17, 25] {
+		let a = hurwitz::<T>(n, 81 + n);
+		let q = hermitian::<T>(n, 91 + n);
+		let x_gen = lyap(&a, &q);
+		let x_gen_sym = hermitian_part(x_gen.as_ref());
+
+		for (label, method, block_size) in [
+			("auto", TrsylMethod::Auto, 0usize),
+			("unblocked", TrsylMethod::Unblocked, 0),
+			("blocked-default", TrsylMethod::Blocked, 0),
+			("blocked-tile8", TrsylMethod::Blocked, 8),
+		] {
+			let mut params = auto_params::<T>();
+			params.trsyl.method = method;
+			params.trsyl.block_size = block_size;
+			let mut x = Mat::<T>::zeros(n, n);
+			run_lyapunov_hermitian::<T>(
+				a.as_ref(),
+				q.as_ref(),
+				x.as_mut(),
+				Par::Seq,
+				params,
+			)
+			.unwrap();
+			let tag = format!("lyap_herm n={n} {label}");
+			assert_bit_hermitian(x.as_ref(), &tag);
+			if n > 0 {
+				assert_residual(
+					a.as_ref(),
+					adj(a.as_ref()).as_ref(),
+					x.as_ref(),
+					q.as_ref(),
+					&tag,
+				);
+				assert_close(x.as_ref(), x_gen_sym.as_ref(), n, &tag);
+			}
+		}
+	}
+
+	// Real A with complex-conjugate eigenvalues (2x2 Schur blocks)
+	let n = 10;
+	let r = rnd::<T>(n, n, 105);
+	let a = Mat::<T>::from_fn(n, n, |i, j| {
+		let block = [[-1.0, 3.0], [-3.0, -1.0]][i % 2][j % 2]
+			* (1.0 + 0.15 * (i / 2) as f64);
+		let coupling = if i / 2 == j / 2 {
+			0.0
+		} else {
+			0.08 * r[(i, j)].parts().0
+		};
+		T::make(block + coupling, 0.0)
+	});
+	let q = hermitian::<T>(n, 106);
+	let x_gen_sym = hermitian_part(lyap(&a, &q).as_ref());
+	for (label, method, block_size) in [
+		("unblocked", TrsylMethod::Unblocked, 0usize),
+		("blocked-tile8", TrsylMethod::Blocked, 8),
+	] {
+		let mut params = auto_params::<T>();
+		params.trsyl.method = method;
+		params.trsyl.block_size = block_size;
+		let mut x = Mat::<T>::zeros(n, n);
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			params,
+		)
+		.unwrap();
+		let tag = format!("lyap_herm 2x2-blocks {label}");
+		assert_bit_hermitian(x.as_ref(), &tag);
+		assert_residual(
+			a.as_ref(),
+			adj(a.as_ref()).as_ref(),
+			x.as_ref(),
+			q.as_ref(),
+			&tag,
+		);
+		assert_close(x.as_ref(), x_gen_sym.as_ref(), n, &tag);
+	}
+}
+#[test]
+fn p25_lyapunov_hermitian_exact_and_matches_general() {
+	each!(p25());
+}
+
+/// P26: error contract, overflow scaling (`scale < 1`), unrepresentable
+/// overflow, non-finite inputs, and extreme power-of-two scaling of
+/// `continuous_lyapunov_hermitian`.
+fn p26<T: Scalar>() {
+	// NearCommonEigenvalues: perturbed X is finite AND bit-for-bit Hermitian
+	for a in [
+		embed::<T>(&[&[1.0, 0.0], &[0.0, -1.0]]),
+		embed::<T>(&[&[0.0, 1.0], &[-1.0, 0.0]]),
+	] {
+		let q = hermitian::<T>(2, 111);
+		let mut x = Mat::<T>::zeros(2, 2);
+		let r = run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		);
+		assert_eq!(r, Err(SylvesterError::NearCommonEigenvalues));
+		assert!(finite(x.as_ref()));
+		assert_bit_hermitian(x.as_ref(), "lyap_herm near_common");
+	}
+
+	// Non-finite A or Q: NoConvergence and X untouched
+	let a_ok = hurwitz::<T>(3, 112);
+	let q_ok = hermitian::<T>(3, 113);
+	let sentinel = Mat::<T>::from_fn(3, 3, |i, j| {
+		T::make(10.0 + (i * 3 + j) as f64, -2.0 - j as f64)
+	});
+	for bad in [f64::NAN, f64::INFINITY] {
+		let mut a_bad = a_ok.clone();
+		a_bad[(1, 0)] = T::make(bad, 0.0);
+		let mut x = sentinel.clone();
+		assert_eq!(
+			run_lyapunov_hermitian::<T>(
+				a_bad.as_ref(),
+				q_ok.as_ref(),
+				x.as_mut(),
+				Par::Seq,
+				auto_params::<T>(),
+			),
+			Err(SylvesterError::NoConvergence)
+		);
+		assert!(same_bits(x.as_ref(), sentinel.as_ref()));
+
+		let mut q_bad = q_ok.clone();
+		q_bad[(0, 2)] = T::make(bad, 0.0);
+		let mut x = sentinel.clone();
+		assert_eq!(
+			run_lyapunov_hermitian::<T>(
+				a_ok.as_ref(),
+				q_bad.as_ref(),
+				x.as_mut(),
+				Par::Seq,
+				auto_params::<T>(),
+			),
+			Err(SylvesterError::NoConvergence)
+		);
+		assert!(same_bits(x.as_ref(), sentinel.as_ref()));
+	}
+
+	// Representable overflow guard (`scale < 1` rescaled back internally)
+	let a11 = 2f64.powi(-8);
+	let c = overflowing_rhs::<T>(1, 1);
+	let a = embed::<T>(&[&[a11]]);
+	let q = embed::<T>(&[&[c]]);
+	let mut x = Mat::<T>::zeros(1, 1);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert_bit_hermitian(x.as_ref(), "lyap_herm rescaled 1x1");
+	let want = c / (2.0 * a11);
+	assert!(
+		(x[(0, 0)].parts().0 - want).abs() <= 4.0 * T::EPS * want,
+		"1x1 rescaled: got {:?}, want {want:e}",
+		x[(0, 0)].parts()
+	);
+
+	// Unrepresentable overflow -> Err(NoConvergence)
+	let a_small = embed::<T>(&[&[2f64.powi(-8)]]);
+	let q_huge = embed::<T>(&[&[T::MAX / 4.0]]);
+	let mut x = Mat::<T>::zeros(1, 1);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a_small.as_ref(),
+			q_huge.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Err(SylvesterError::NoConvergence)
+	);
+}
+#[test]
+fn p26_lyapunov_hermitian_error_and_scaling_contract() {
+	each!(p26());
+	// Extreme power-of-two scaling (as in P24)
+	fn scaled<T: Scalar>(exps: &[i32]) {
+		let n = 6;
+		let a0 = hurwitz::<T>(n, 114);
+		let q0 = hermitian::<T>(n, 115);
+		for &exp in exps {
+			let s = 2.0f64.powi(exp);
+			let scale = |m: &Mat<T>| {
+				Mat::<T>::from_fn(n, n, |i, j| {
+					let (re, im) = m[(i, j)].parts();
+					T::make(re * s, im * s)
+				})
+			};
+			let a = scale(&a0);
+			let q = scale(&q0);
+			let x = lyap_herm(&a, &q);
+			let tag = format!("scaled lyap_herm s=2^{exp}");
+			assert_bit_hermitian(x.as_ref(), &tag);
+			assert_residual(
+				a0.as_ref(),
+				adj(a0.as_ref()).as_ref(),
+				x.as_ref(),
+				q0.as_ref(),
+				&tag,
+			);
+		}
+	}
+	scaled::<f64>(&[-960, -500, 500, 960]);
+	scaled::<c64>(&[-960, -500, 500, 960]);
+	scaled::<f32>(&[-90, -50, 50, 90]);
+	scaled::<c32>(&[-90, -50, 50, 90]);
+}
+
+/// P27: strided/row-major views, NaN-poisoned reused output, exact scratch
+/// query, and `Par::Seq` vs `Par::Team` (2 and 4 threads, bitwise reproducible
+/// at fixed width) for `continuous_lyapunov_hermitian`.
+fn p27<T: Scalar>() {
+	let n = 9;
+	let a = hurwitz::<T>(n, 121);
+	let q = hermitian::<T>(n, 122);
+	let reference = lyap_herm(&a, &q);
+	assert_bit_hermitian(reference.as_ref(), "lyap_herm ref");
+
+	// Reused output poisoned with NaN / infinity / previous solution
+	let previous = lyap_herm(&a, &hermitian::<T>(n, 123));
+	for (label, mut x) in [
+		("NaN", Mat::<T>::full(n, n, T::make(f64::NAN, f64::NAN))),
+		("previous", previous),
+		(
+			"inf",
+			Mat::<T>::full(n, n, T::make(f64::INFINITY, f64::NAN)),
+		),
+	] {
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		)
+		.unwrap();
+		assert_bit_hermitian(x.as_ref(), label);
+		assert!(
+			same_bits(x.as_ref(), reference.as_ref()),
+			"lyap_herm reused output ({label}) differs from fresh X"
+		);
+	}
+
+	// Row-major and submatrix views with sentinel guards
+	let a_rm = adj_t(&a);
+	let q_rm = adj_t(&q);
+	let mut big_x = Mat::<T>::full(n + 3, n + 4, T::make(f64::NAN, f64::NAN));
+	run_lyapunov_hermitian::<T>(
+		a_rm.as_ref().transpose(),
+		q_rm.as_ref().transpose(),
+		big_x.as_mut().submatrix_mut(1, 2, n, n),
+		Par::Seq,
+		auto_params::<T>(),
+	)
+	.unwrap();
+	let got = big_x.as_ref().submatrix(1, 2, n, n).to_owned();
+	assert_bit_hermitian(got.as_ref(), "lyap_herm strided");
+	assert_close(got.as_ref(), reference.as_ref(), n, "lyap_herm strided");
+	for j in 0..big_x.ncols() {
+		for i in 0..big_x.nrows() {
+			let inside = (1..1 + n).contains(&i) && (2..2 + n).contains(&j);
+			assert!(
+				inside || is_nan(&big_x[(i, j)]),
+				"lyap_herm strided: guard ({i}, {j}) overwritten"
+			);
+		}
+	}
+
+	// Exact scratch query for n = 0
+	assert_eq!(
+		continuous_lyapunov_hermitian_scratch::<T>(
+			0,
+			ParShape::Seq,
+			auto_params::<T>().into(),
+		),
+		colmat::dyn_stack::StackReq::EMPTY
+	);
+
+	// Par::Seq vs Par::Team on multi-tile problem
+	#[cfg(feature = "threadteam")]
+	{
+		let n = 60;
+		let a = hurwitz::<T>(n, 124);
+		let q = hermitian::<T>(n, 125);
+		let mut params = auto_params::<T>();
+		params.trsyl.method = TrsylMethod::Blocked;
+		params.trsyl.block_size = 16;
+		let go = |par: Par<'_>| {
+			let mut x = Mat::<T>::zeros(n, n);
+			run_lyapunov_hermitian::<T>(
+				a.as_ref(),
+				q.as_ref(),
+				x.as_mut(),
+				par,
+				params,
+			)
+			.unwrap();
+			assert_bit_hermitian(x.as_ref(), "lyap_herm team");
+			x
+		};
+		let seq = go(Par::Seq);
+		let t2 = colmat::team::with_team(2, go);
+		let t4a = colmat::team::with_team(4, go);
+		let t4b = colmat::team::with_team(4, go);
+		assert_close(t2.as_ref(), seq.as_ref(), n, "lyap_herm team 2");
+		assert_close(t4a.as_ref(), seq.as_ref(), n, "lyap_herm team 4");
+		assert!(
+			same_bits(t4a.as_ref(), t4b.as_ref()),
+			"lyap_herm: two runs at width 4 differ"
+		);
+	}
+}
+#[test]
+fn p27_lyapunov_hermitian_views_reuse_scratch_and_team() {
+	each!(p27());
 }
