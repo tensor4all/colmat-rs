@@ -1775,11 +1775,39 @@ fn p26<T: Scalar>() {
 		),
 		Ok(())
 	);
+	assert_bit_hermitian(x.as_ref(), "2*t overflow 1x1");
 	assert!(
-		(x[(0, 0)].parts().0 + 0.5).abs() <= 8.0 * T::EPS,
+		(x[(0, 0)].parts().0 + 0.5).abs() <= 8.0 * T::EPS
+			&& x[(0, 0)].parts().1 == 0.0,
 		"2*t overflow 1x1: got {:?}, want -0.5",
 		x[(0, 0)].parts()
 	);
+
+	// Off-diagonal `t_kk + t_ll` overflow (`|t| > MAX/2`) on 2x2 diagonal A.
+	let a2 = embed::<T>(&[&[t_big, 0.0], &[0.0, t_big]]);
+	let q2 = embed::<T>(&[&[q_half, q_half], &[q_half, q_half]]);
+	let mut x2 = Mat::<T>::zeros(2, 2);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a2.as_ref(),
+			q2.as_ref(),
+			x2.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert_bit_hermitian(x2.as_ref(), "t_kk+t_ll overflow 2x2");
+	for j in 0..2 {
+		for i in 0..2 {
+			let (re, im) = x2[(i, j)].parts();
+			assert!(
+				(re + 0.5).abs() <= 8.0 * T::EPS && im.abs() <= 8.0 * T::EPS,
+				"t_kk+t_ll overflow 2x2 at ({i},{j}): got ({re:e}, {im:e}), \
+				 want -0.5"
+			);
+		}
+	}
 
 	// Regression for the doubled accumulated RHS (#325 review):
 	// `t01*y01 + y01*t10 = 2*q01` used to overflow when `2*q01 > MAX`,
@@ -1798,16 +1826,19 @@ fn p26<T: Scalar>() {
 		),
 		Ok(())
 	);
+	assert_bit_hermitian(x.as_ref(), "doubled RHS 2x2");
 	let tol = 16.0 * T::EPS * qbig.abs();
 	for (got, want) in [
-		(x[(0, 0)].parts().0, -qbig),
-		(x[(0, 1)].parts().0, -0.5 * qbig),
-		(x[(1, 0)].parts().0, -0.5 * qbig),
-		(x[(1, 1)].parts().0, 0.0),
+		(x[(0, 0)].parts(), -qbig),
+		(x[(0, 1)].parts(), -0.5 * qbig),
+		(x[(1, 0)].parts(), -0.5 * qbig),
+		(x[(1, 1)].parts(), 0.0),
 	] {
 		assert!(
-			(got - want).abs() <= tol,
-			"doubled RHS 2x2: got {got:e}, want {want:e}"
+			(got.0 - want).abs() <= tol && got.1.abs() <= tol,
+			"doubled RHS 2x2: got ({:e}, {:e}), want {want:e}",
+			got.0,
+			got.1
 		);
 	}
 
@@ -1829,15 +1860,46 @@ fn p26<T: Scalar>() {
 		),
 		Ok(())
 	);
+	assert_bit_hermitian(x.as_ref(), "elimination overflow 2x2");
 	let want = -0.5 * qdiag;
 	let tol = 32.0 * T::EPS * qdiag.abs();
 	for i in 0..2 {
 		for j in 0..2 {
-			let got = x[(i, j)].parts().0;
+			let (got, im) = x[(i, j)].parts();
 			let target = if i == j { want } else { 0.0 };
 			assert!(
-				(got - target).abs() <= tol,
-				"elimination overflow 2x2: X[{i},{j}] = {got:e}, want {target:e}"
+				(got - target).abs() <= tol && im.abs() <= tol,
+				"elimination overflow 2x2: X[{i},{j}] = ({got:e}, {im:e}), \
+				 want {target:e}"
+			);
+		}
+	}
+
+	// Regression: 2x2 real Schur block with `|t| > MAX/2` in `solve_sym_2x2`.
+	let big_half = if T::MAX > 1e100 { 1.0e308 } else { 2.0e38 };
+	let a = embed::<T>(&[&[-big_half, big_half], &[-big_half, -big_half]]);
+	let q = embed::<T>(&[&[big_half, 0.0], &[0.0, big_half]]);
+	let mut x = Mat::<T>::zeros(2, 2);
+	assert_eq!(
+		run_lyapunov_hermitian::<T>(
+			a.as_ref(),
+			q.as_ref(),
+			x.as_mut(),
+			Par::Seq,
+			auto_params::<T>(),
+		),
+		Ok(())
+	);
+	assert_bit_hermitian(x.as_ref(), "2x2 Schur |t|>MAX/2");
+	for i in 0..2 {
+		for j in 0..2 {
+			let (re, im) = x[(i, j)].parts();
+			let target = if i == j { -0.5 } else { 0.0 };
+			assert!(
+				(re - target).abs() <= 16.0 * T::EPS
+					&& im.abs() <= 16.0 * T::EPS,
+				"2x2 Schur |t|>MAX/2 at ({i},{j}): got ({re:e}, {im:e}), want \
+				 {target:e}"
 			);
 		}
 	}

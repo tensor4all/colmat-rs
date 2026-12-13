@@ -121,41 +121,47 @@ fn solve_sym_2x2<T: RealField>(
 	let half = from_f64::<T>(0.5);
 	let zero = zero::<T>();
 	let eight = from_f64::<T>(8.0);
+	let inv32 = from_f64::<T>(1.0 / 32.0);
 	let eps = eps::<T>();
-	let smlnum = min_positive::<T>() / &eps;
-	let bignum = &one / &smlnum;
+	let min_pos = min_positive::<T>();
+	let smlnum = &min_pos / &eps;
+	// `1 / (8 * min_positive) == MAX / 32`: scaling by `1/32` keeps every
+	// entry below this threshold so 3x3 complete-pivoting elimination
+	// (growth <= 4) cannot overflow, and `1 / m[k][k]` stays normal.
+	let safe_max = &one / (&eight * &min_pos);
 
-	let t00 = t[(0, 0)].copy();
-	let t01 = t[(0, 1)].copy();
-	let t10 = t[(1, 0)].copy();
-	let t11 = t[(1, 1)].copy();
-	let tmax0 = t00.abs().fmax(t01.abs()).fmax(t10.abs()).fmax(t11.abs());
-
-	// Pre-scale `T` and `R` together by a power of two. `(s*T) Y + Y (s*T)^T =
-	// s*R` is the same equation, so `Y` is unchanged; only the intermediates
-	// shrink. The largest entry is kept at `bignum/32`, which leaves a factor
-	// of at least 16 for the elimination's growth (the multipliers are <= 1
-	// under complete pivoting).
-	let cap = &bignum * &from_f64::<T>(1.0 / 32.0);
-	let mx = tmax0.fmax(r00.abs()).fmax(r01.abs()).fmax(r11.abs());
-	let mut s = one.copy();
-	if mx.is_finite() {
-		while &mx * &s > cap {
-			s = &s * &half;
+	let mut t00 = t[(0, 0)].copy();
+	let mut t01 = t[(0, 1)].copy();
+	let mut t10 = t[(1, 0)].copy();
+	let mut t11 = t[(1, 1)].copy();
+	let mut btmp = [r00, r01, r11];
+	let mut tmax = t00.abs().fmax(t01.abs()).fmax(t10.abs()).fmax(t11.abs());
+	let mut t_scale = one.copy();
+	if tmax > safe_max {
+		t_scale = inv32.copy();
+		t00 = &t00 * &t_scale;
+		t01 = &t01 * &t_scale;
+		t10 = &t10 * &t_scale;
+		t11 = &t11 * &t_scale;
+		for v in btmp.iter_mut() {
+			*v = &*v * &t_scale;
+		}
+		tmax = &tmax * &t_scale;
+	}
+	// Pre-scale `btmp` alone when only the RHS is huge (avoiding underflow of
+	// tiny `T`) and fold `pre_scale` into the returned `scale`.
+	let mut pre_scale = one.copy();
+	let bmax = btmp[0].abs().fmax(btmp[1].abs()).fmax(btmp[2].abs());
+	if bmax > safe_max {
+		pre_scale = inv32.copy();
+		for v in btmp.iter_mut() {
+			*v = &*v * &pre_scale;
 		}
 	}
-	let t00 = &t00 * &s;
-	let t01 = &t01 * &s;
-	let t10 = &t10 * &s;
-	let t11 = &t11 * &s;
-	let r00 = &r00 * &s;
-	let r01 = &r01 * &s;
-	let r11 = &r11 * &s;
 
 	// `smin` is the perturbation floor of the unscaled system, carried through
-	// the same `s/2` scaling as the system itself.
-	let tmax = t00.abs().fmax(t01.abs()).fmax(t10.abs()).fmax(t11.abs());
-	let smin = (&(&eps * &tmax) * &half).fmax(&(&s * &smlnum) * &half);
+	// the same `t_scale/2` scaling as the system itself.
+	let smin = (&(&eps * &tmax) * &half).fmax(&(&t_scale * &smlnum) * &half);
 
 	let mut m = [
 		[t00.copy(), t01.copy(), zero.copy()],
@@ -166,7 +172,6 @@ fn solve_sym_2x2<T: RealField>(
 		],
 		[zero.copy(), t10, t11],
 	];
-	let mut btmp = [r00, r01, r11];
 	let mut jpiv = [0usize; 3];
 	let mut perturbed = false;
 
@@ -209,15 +214,22 @@ fn solve_sym_2x2<T: RealField>(
 		m[2][2] = smin.copy();
 	}
 
-	let mut scale = one.copy();
+	let mut post_scale = one.copy();
 	let eight_smlnum = &eight * &smlnum;
-	if (0..3).any(|i| &eight_smlnum * btmp[i].abs() > m[i][i].abs()) {
-		scale = (&one / &eight)
-			/ btmp[0].abs().fmax(btmp[1].abs()).fmax(btmp[2].abs());
-		for v in btmp.iter_mut() {
-			*v = &*v * &scale;
+	for i in 0..3 {
+		let dm = m[i][i].abs();
+		let db = btmp[i].abs();
+		if dm < one && &eight_smlnum * &db > dm {
+			let s = &dm / (&eight_smlnum * &db);
+			post_scale = post_scale.fmin(s);
 		}
 	}
+	if post_scale != one {
+		for v in btmp.iter_mut() {
+			*v = &*v * &post_scale;
+		}
+	}
+	let scale = &pre_scale * &post_scale;
 
 	let mut tmp = [zero.copy(), zero.copy(), zero];
 	for k in (0..3).rev() {
@@ -252,6 +264,8 @@ pub(super) fn lyap_real<T: RealField>(
 		return TrsylReport { scale, near_common };
 	}
 
+	let half = from_f64::<T>(0.5);
+	let quarter = from_f64::<T>(0.25);
 	let eps = eps::<T>();
 	let smlnum = min_positive::<T>() * from_f64::<T>((n * n) as f64) / &eps;
 	let bignum = &one / &smlnum;
@@ -263,7 +277,6 @@ pub(super) fn lyap_real<T: RealField>(
 			if k1 == l1 {
 				// diagonal block: solve symmetrically in the upper triangle
 				if nk == 1 {
-					let half = from_f64::<T>(0.5);
 					let mut sum = zero::<T>();
 					for p in k1 + 1..n {
 						sum = &sum + &t[(k1, p)] * &c[(k1, p)];
@@ -271,7 +284,16 @@ pub(super) fn lyap_real<T: RealField>(
 					// Solve the halved equation `t*y = c/2 - sum`; forming
 					// `2*t` or `2*sum` can overflow even when `y` is
 					// representable (e.g. `t = -1e308`, `c = 1e308`).
-					let rhs = &c[(k1, k1)] * &half - &sum;
+					let half_c = &c[(k1, k1)] * &half;
+					let mut rhs = &half_c - &sum;
+					let mut scaloc_pre = one.copy();
+					if !rhs.is_finite()
+						&& c[(k1, k1)].is_finite()
+						&& sum.is_finite()
+					{
+						scaloc_pre = half.copy();
+						rhs = &half * &half_c - &half * &sum;
+					}
 					let mut a11 = t[(k1, k1)].copy();
 					let mut da11 = a11.abs();
 					if da11 <= &half * &smin {
@@ -285,9 +307,10 @@ pub(super) fn lyap_real<T: RealField>(
 						scaloc = &half / &db;
 					}
 					let x = (&rhs * &scaloc) / &a11;
-					if scaloc != one {
-						scale_upper(c.rb_mut(), &scaloc);
-						scale = &scale * &scaloc;
+					let scaloc_total = &scaloc_pre * &scaloc;
+					if scaloc_total != one {
+						scale_upper(c.rb_mut(), &scaloc_total);
+						scale = &scale * &scaloc_total;
 					}
 					c[(k1, k1)] = x;
 				} else {
@@ -308,17 +331,33 @@ pub(super) fn lyap_real<T: RealField>(
 					// Halved right-hand sides; see `solve_sym_2x2`. The
 					// sums are halved term by term so `s01 + s10` cannot
 					// overflow before the division.
-					let half = from_f64::<T>(0.5);
-					let r00 = &c[(k1, k1)] * &half - &s[0][0];
-					let r01 = &c[(k1, k2)] * &half
+					let mut r00 = &c[(k1, k1)] * &half - &s[0][0];
+					let mut r01 = &c[(k1, k2)] * &half
 						- &s[0][1] * &half - &s[1][0] * &half;
-					let r11 = &c[(k2, k2)] * &half - &s[1][1];
+					let mut r11 = &c[(k2, k2)] * &half - &s[1][1];
+					let mut scaloc_pre = one.copy();
+					if !(r00.is_finite() && r01.is_finite() && r11.is_finite())
+						&& c[(k1, k1)].is_finite()
+						&& c[(k1, k2)].is_finite()
+						&& c[(k2, k2)].is_finite()
+						&& s[0][0].is_finite()
+						&& s[0][1].is_finite()
+						&& s[1][0].is_finite()
+						&& s[1][1].is_finite()
+					{
+						scaloc_pre = half.copy();
+						r00 = &quarter * &c[(k1, k1)] - &half * &s[0][0];
+						r01 = &quarter * &c[(k1, k2)]
+							- (&quarter * &s[0][1] + &quarter * &s[1][0]);
+						r11 = &quarter * &c[(k2, k2)] - &half * &s[1][1];
+					}
 					let ([y00, y01, y11], scaloc, perturbed) =
 						solve_sym_2x2(t.submatrix(k1, k1, 2, 2), r00, r01, r11);
 					near_common |= perturbed;
-					if scaloc != one {
-						scale_upper(c.rb_mut(), &scaloc);
-						scale = &scale * &scaloc;
+					let scaloc_total = &scaloc_pre * &scaloc;
+					if scaloc_total != one {
+						scale_upper(c.rb_mut(), &scaloc_total);
+						scale = &scale * &scaloc_total;
 					}
 					c[(k1, k1)] = y00;
 					c[(k1, k2)] = y01;
@@ -331,8 +370,14 @@ pub(super) fn lyap_real<T: RealField>(
 			// triangle only
 			let mut vec =
 				[[zero::<T>(), zero::<T>()], [zero::<T>(), zero::<T>()]];
-			for (i, row) in vec.iter_mut().enumerate().take(nk) {
-				for (j, v) in row.iter_mut().enumerate().take(nl) {
+			let mut sl_arr =
+				[[zero::<T>(), zero::<T>()], [zero::<T>(), zero::<T>()]];
+			let mut sr_arr =
+				[[zero::<T>(), zero::<T>()], [zero::<T>(), zero::<T>()]];
+			let mut rhs_overflow = false;
+			let mut inputs_finite = true;
+			for i in 0..nk {
+				for j in 0..nl {
 					let (kr, lc) = (k1 + i, l1 + j);
 					let mut sl = zero::<T>();
 					for p in k2 + 1..=lc {
@@ -345,28 +390,54 @@ pub(super) fn lyap_real<T: RealField>(
 					for q in l2 + 1..n {
 						sr = &sr + &c[(kr, q)] * &t[(lc, q)];
 					}
-					*v = &c[(kr, lc)] - (sl + sr);
+					let v = &c[(kr, lc)] - (&sl + &sr);
+					inputs_finite &= c[(kr, lc)].is_finite()
+						&& sl.is_finite() && sr.is_finite();
+					rhs_overflow |= !v.is_finite();
+					sl_arr[i][j] = sl;
+					sr_arr[i][j] = sr;
+					vec[i][j] = v;
+				}
+			}
+			let mut rhs_scale = one.copy();
+			if rhs_overflow && inputs_finite {
+				rhs_scale = quarter.copy();
+				for i in 0..nk {
+					for j in 0..nl {
+						let (kr, lc) = (k1 + i, l1 + j);
+						vec[i][j] = (&quarter * &c[(kr, lc)]
+							- &quarter * &sl_arr[i][j])
+							- &quarter * &sr_arr[i][j];
+					}
 				}
 			}
 
 			match (nk, nl) {
 				(1, 1) => {
 					let mut a11 = &t[(k1, k1)] + &t[(l1, l1)];
+					let mut rhs = vec[0][0].copy();
+					let mut eff_smin = smin.copy();
+					if !a11.is_finite() {
+						a11 = &half * &t[(k1, k1)] + &half * &t[(l1, l1)];
+						rhs = &half * &rhs;
+						eff_smin = &half * &smin;
+					}
 					let mut da11 = a11.abs();
-					if da11 <= smin {
-						a11 = smin.copy();
-						da11 = smin.copy();
+					if da11 <= eff_smin {
+						a11 = eff_smin.copy();
+						da11 = eff_smin;
 						near_common = true;
 					}
-					let db = vec[0][0].abs();
+					let db = rhs.abs();
 					let mut scaloc = one.copy();
 					if da11 < one && db > one && db > &bignum * &da11 {
 						scaloc = &one / &db;
 					}
-					let x = (&vec[0][0] * &scaloc) / &a11;
-					if scaloc != one {
-						scale_upper(c.rb_mut(), &scaloc);
-						scale = &scale * &scaloc;
+					let x = (&rhs * &scaloc) / &a11;
+					let scaloc_total = &rhs_scale * &scaloc;
+					if scaloc_total != one {
+						scale_upper(c.rb_mut(), &scaloc_total);
+						scale = &scale * &scaloc_total;
 					}
 					c[(k1, l1)] = x;
 				},
@@ -379,9 +450,10 @@ pub(super) fn lyap_real<T: RealField>(
 						[vec[0][0].copy(), vec[1][0].copy()],
 					);
 					near_common |= r.perturbed;
-					if r.scale != one {
-						scale_upper(c.rb_mut(), &r.scale);
-						scale = &scale * &r.scale;
+					let scaloc_total = &rhs_scale * &r.scale;
+					if scaloc_total != one {
+						scale_upper(c.rb_mut(), &scaloc_total);
+						scale = &scale * &scaloc_total;
 					}
 					let [x0, x1] = r.x;
 					c[(k1, l1)] = x0;
@@ -396,9 +468,10 @@ pub(super) fn lyap_real<T: RealField>(
 						[vec[0][0].copy(), vec[0][1].copy()],
 					);
 					near_common |= r.perturbed;
-					if r.scale != one {
-						scale_upper(c.rb_mut(), &r.scale);
-						scale = &scale * &r.scale;
+					let scaloc_total = &rhs_scale * &r.scale;
+					if scaloc_total != one {
+						scale_upper(c.rb_mut(), &scaloc_total);
+						scale = &scale * &scaloc_total;
 					}
 					let [x0, x1] = r.x;
 					c[(k1, l1)] = x0;
@@ -424,9 +497,10 @@ pub(super) fn lyap_real<T: RealField>(
 						x.rb_mut(),
 					);
 					near_common |= r.perturbed;
-					if r.scale != one {
-						scale_upper(c.rb_mut(), &r.scale);
-						scale = &scale * &r.scale;
+					let scaloc_total = &rhs_scale * &r.scale;
+					if scaloc_total != one {
+						scale_upper(c.rb_mut(), &scaloc_total);
+						scale = &scale * &scaloc_total;
 					}
 					c[(k1, l1)] = x[(0, 0)].copy();
 					c[(k1, l2)] = x[(0, 1)].copy();
@@ -460,6 +534,9 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 		return TrsylReport { scale, near_common };
 	}
 
+	let half = from_f64::<T::Real>(0.5);
+	let quarter = from_f64::<T::Real>(0.25);
+	let eighth = from_f64::<T::Real>(0.125);
 	let eps = eps::<T::Real>();
 	let smlnum =
 		min_positive::<T::Real>() * from_f64::<T::Real>((n * n) as f64) / &eps;
@@ -470,14 +547,20 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 		// diagonal entry (l, l): 2 Re(t_{ll}) y_{ll} = Re(c_{ll}) - 2 Re(sum_{p
 		// > l} t_{lp} conj(y_{lp}))
 		{
-			let half = from_f64::<T::Real>(0.5);
 			let mut sum = zero::<T::Real>();
 			for p in l + 1..n {
 				let prod = &t[(l, p)] * &conj(&c[(l, p)]);
 				sum = &sum + &real(&prod);
 			}
 			// Halved equation: no `2*Re(t)` and no `2*sum` overflow.
-			let rhs = &real(&c[(l, l)]) * &half - &sum;
+			let re_c = real(&c[(l, l)]);
+			let half_c = &re_c * &half;
+			let mut rhs = &half_c - &sum;
+			let mut scaloc_pre = one.copy();
+			if !rhs.is_finite() && re_c.is_finite() && sum.is_finite() {
+				scaloc_pre = half.copy();
+				rhs = &half * &half_c - &half * &sum;
+			}
 			let mut a11 = real(&t[(l, l)]);
 			let mut da11 = a11.abs();
 			if da11 <= &half * &smin {
@@ -491,9 +574,10 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 				scaloc = &half / &db;
 			}
 			let x = (&rhs * &scaloc) / &a11;
-			if scaloc != one {
-				scale_upper(c.rb_mut(), &scaloc);
-				scale = &scale * &scaloc;
+			let scaloc_total = &scaloc_pre * &scaloc;
+			if scaloc_total != one {
+				scale_upper(c.rb_mut(), &scaloc_total);
+				scale = &scale * &scaloc_total;
 			}
 			c[(l, l)] = from_real::<T>(&x);
 		}
@@ -513,16 +597,33 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 			}
 			// Halved equation: neither the coefficient sum `t_kk +
 			// conj(t_ll)` nor `suml + sumr` is formed before the division.
-			let half = from_f64::<T::Real>(0.5);
-			let vec = mul_real(&c[(k, l)], &half)
+			let mut vec = mul_real(&c[(k, l)], &half)
 				- mul_real(&suml, &half)
 				- mul_real(&sumr, &half);
+			let mut rhs_scale = one.copy();
+			if (!vec.is_finite() || !abs1(&vec).is_finite())
+				&& c[(k, l)].is_finite()
+				&& suml.is_finite()
+				&& sumr.is_finite()
+			{
+				rhs_scale = quarter.copy();
+				vec = (mul_real(&c[(k, l)], &eighth)
+					- mul_real(&suml, &eighth))
+					- mul_real(&sumr, &eighth);
+			}
 			let mut a11 = mul_real(&t[(k, k)], &half)
 				+ mul_real(&conj(&t[(l, l)]), &half);
+			let mut eff_smin = &half * &smin;
+			if !a11.is_finite() || !abs1(&a11).is_finite() {
+				a11 = mul_real(&t[(k, k)], &quarter)
+					+ mul_real(&conj(&t[(l, l)]), &quarter);
+				vec = mul_real(&vec, &half);
+				eff_smin = &quarter * &smin;
+			}
 			let mut da11 = abs1(&a11);
-			if da11 <= &half * &smin {
-				a11 = from_real::<T>(&(&half * &smin));
-				da11 = &half * &smin;
+			if da11 <= eff_smin {
+				a11 = from_real::<T>(&eff_smin);
+				da11 = eff_smin;
 				near_common = true;
 			}
 			let db = abs1(&vec);
@@ -531,9 +632,10 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 				scaloc = &half / &db;
 			}
 			let x = zladiv(&mul_real(&vec, &scaloc), &a11);
-			if scaloc != one {
-				scale_upper(c.rb_mut(), &scaloc);
-				scale = &scale * &scaloc;
+			let scaloc_total = &rhs_scale * &scaloc;
+			if scaloc_total != one {
+				scale_upper(c.rb_mut(), &scaloc_total);
+				scale = &scale * &scaloc_total;
 			}
 			c[(k, l)] = x;
 		}
@@ -1433,11 +1535,15 @@ mod tests {
 					let sym = 0.5
 						* (y_gen[(i, j)].to_f64_approx()
 							+ y_gen[(j, i)].to_f64_approx());
+					let yu = y_unblk[(i, j)].to_f64_approx();
+					let yb = y_blk[(i, j)].to_f64_approx();
+					assert!(
+						sym.is_finite() && yu.is_finite() && yb.is_finite(),
+						"n={n}: non-finite real entry at ({i}, {j})"
+					);
 					ref_norm = ref_norm.max(sym.abs());
-					diff_u = diff_u
-						.max((y_unblk[(i, j)].to_f64_approx() - sym).abs());
-					diff_b =
-						diff_b.max((y_blk[(i, j)].to_f64_approx() - sym).abs());
+					diff_u = diff_u.max((yu - sym).abs());
+					diff_b = diff_b.max((yb - sym).abs());
 				}
 			}
 			let bound = 500.0 * n as f64 * eps * ref_norm.max(1.0);
@@ -1609,15 +1715,20 @@ mod tests {
 					let sym_im = 0.5
 						* (y_gen[(i, j)].im.to_f64_approx()
 							- y_gen[(j, i)].im.to_f64_approx());
+					let yu_re = y_unblk[(i, j)].re.to_f64_approx();
+					let yu_im = y_unblk[(i, j)].im.to_f64_approx();
+					let yb_re = y_blk[(i, j)].re.to_f64_approx();
+					let yb_im = y_blk[(i, j)].im.to_f64_approx();
+					assert!(
+						sym_re.is_finite()
+							&& sym_im.is_finite() && yu_re.is_finite()
+							&& yu_im.is_finite() && yb_re.is_finite()
+							&& yb_im.is_finite(),
+						"n={n}: non-finite cplx entry at ({i}, {j})"
+					);
 					ref_norm = ref_norm.max(sym_re.hypot(sym_im));
-					diff_u = diff_u.max(
-						(y_unblk[(i, j)].re.to_f64_approx() - sym_re)
-							.hypot(y_unblk[(i, j)].im.to_f64_approx() - sym_im),
-					);
-					diff_b = diff_b.max(
-						(y_blk[(i, j)].re.to_f64_approx() - sym_re)
-							.hypot(y_blk[(i, j)].im.to_f64_approx() - sym_im),
-					);
+					diff_u = diff_u.max((yu_re - sym_re).hypot(yu_im - sym_im));
+					diff_b = diff_b.max((yb_re - sym_re).hypot(yb_im - sym_im));
 				}
 			}
 			let bound = 500.0 * n as f64 * eps * ref_norm.max(1.0);
