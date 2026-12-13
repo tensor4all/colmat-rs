@@ -582,16 +582,27 @@ mod stage {
 		})
 	}
 }
-/// Downgrades `par` to `Par::Seq` when no recursive product or column split inside an `n x k`
-/// triangular solve can pay for a single parallel section on `par`.
+// A single-RHS recursive product can use matvec or a strided GEMM fallback.
+// Bound both costs without assuming which kernel has the larger rate.
+#[inline]
+fn single_rhs_estimate_ns(n: usize, matvec: f64, gemm: f64) -> f64 {
+	let half = n / 2;
+	half.saturating_mul(n - half) as f64 * matvec.max(gemm)
+}
+
+/// Downgrades `par` to `Par::Seq` when no recursive product or column split
+/// inside an `n x k` triangular solve can pay for a single parallel section on
+/// `par`.
 ///
-/// Inside the recursion (`n > recursion_threshold()`), every `matmul_with_conj` call has
-/// `m + p <= n`, so `m * p <= (n / 2) * (n - n / 2)` by AM-GM:
-/// - for `k == 1`, each product is a `matvec` priced at `rate::matvec()` (`gemm_ns_per_mac` is
-///   smaller on every host class, so `rate::matvec()` also bounds a strided GEMM fallback);
-/// - for `1 < k <= 64`, each product is a `gemm_team` priced at `gemm_ns_per_mac::<T>()`;
-/// - for `k > 64`, a descendant with `n' <= 128` may also take the column split priced at
-///   `n'^2 * k / 2` with `rate::gemm_mac()`, bounded by `n * n * k / 2`.
+/// Inside the recursion (`n > recursion_threshold()`), every `matmul_with_conj`
+/// call has `m + p <= n`, so `m * p <= (n / 2) * (n - n / 2)` by AM-GM:
+/// - for `k == 1`, bound both matvec and strided GEMM by the larger of their
+///   rates;
+/// - for `1 < k <= 64`, each product is a `gemm_team` priced at
+///   `gemm_ns_per_mac::<T>()`;
+/// - for `k > 64`, a descendant with `n' <= 128` may also take the column split
+///   priced at `n'^2 * k / 2` with `rate::gemm_mac()`, bounded by `n * n * k /
+///   2`.
 ///
 /// Non-native scalars (`fx128` and custom `ComplexField` types) dispatch through
 /// `matmul_vertical`, `matmul_horizontal`, or the schoolbook loop without a cost gate, so `par`
@@ -613,9 +624,11 @@ fn narrow_par<T: ComplexField>(par: Par<'_>, n: usize, k: usize) -> Par<'_> {
 		return par;
 	}
 	let estimate_ns = if k == 1 {
-		let half = n / 2;
-		half.saturating_mul(n - half) as f64
-			* crate::utils::cost::rate::matvec().of::<T>()
+		single_rhs_estimate_ns(
+			n,
+			crate::utils::cost::rate::matvec().of::<T>(),
+			crate::utils::cost::gemm_ns_per_mac::<T>(),
+		)
 	} else if k <= 64 {
 		let half = n / 2;
 		half.saturating_mul(n - half).saturating_mul(k) as f64
@@ -1274,23 +1287,16 @@ mod team_dispatch {
 	) {
 		for threads in [4usize, 8] {
 			crate::team::with_team(threads, |mut team| {
-				// All common shapes stay well below the lowest `HostClass` floor
-				// (`x86_64-avx512`, `1800 ns`) across all four native dtypes (including `c64`):
-				// - `(96, 1)`: `48 * 48 * 0.4215 ns = 971 ns < 1800 ns`;
-				// - `(32, 20)`: `16 * 16 * 20 = 5120 > NANO_GEMM_THRESHOLD`, `1313 ns < 1800 ns`;
-				// - `(12, 80)`: exercises `k > 64 && n <= 128` sequential fallback (`1477 ns < 1800 ns`);
-				// - `(32, 0)`: empty RHS edge case.
-				// `extra_k1_sizes` adds `(128, 1)` and `(160, 1)` for `f32`/`f64`/`c32`, where
-				// `(160, 1)` has `80 * 80 * 1 = 6400 > NANO_GEMM_THRESHOLD` so strided layout `2`
-				// would enter `gemm_team` (`gemm_below_floor > 0`) without `narrow_par`.
-				let base_shapes = [
-					(32, 1),
-					(64, 1),
-					(96, 1),
-					(32, 20),
-					(12, 80),
-					(32, 0),
-				];
+				// Common shapes stay below their host's dispatch threshold for
+				// all native dtypes. `(32, 20)` exceeds NANO_GEMM_THRESHOLD;
+				// `(8, 80)` covers the wide-RHS sequential fallback, and `(32,
+				// 0)` the empty-RHS edge case. `extra_k1_sizes` adds `(128, 1)`
+				// and `(160, 1)` for `f32`/`f64`/`c32`, where `(160, 1)` has
+				// `80 * 80 * 1 = 6400 > NANO_GEMM_THRESHOLD` so strided layout
+				// `2` would enter `gemm_team` (`gemm_below_floor > 0`) without
+				// `narrow_par`.
+				let base_shapes =
+					[(32, 1), (64, 1), (96, 1), (32, 20), (8, 80), (32, 0)];
 				for (n, k) in base_shapes
 					.into_iter()
 					.chain(extra_k1_sizes.iter().map(|&n| (n, 1)))
@@ -1392,10 +1398,43 @@ mod team_dispatch {
 		}
 	}
 
-	/// Direct unit test of `narrow_par`: verifies `Par::Seq` and 1-participant teams stay
-	/// sequential, `k == 0` narrows to `Par::Seq`, non-native `fx128` keeps `Par::Team`, and
-	/// each native scalar narrows below and retains `Par::Team` above the host's cost floor
-	/// across the `k == 1`, `1 < k <= 64`, and `k > 64` branches (`colmat-rs#315`).
+	#[test]
+	fn single_rhs_bound_covers_both_kernels_on_every_class() {
+		use crate::utils::cost::{HostClass, Rates};
+		for class in HostClass::ALL {
+			let r = Rates::for_class(class);
+			for (matvec, gemm) in [
+				(r.matvec.of::<f32>(), r.gemm_single.real),
+				(r.matvec.of::<f64>(), r.gemm_mac.real),
+				(r.matvec.of::<c32>(), r.gemm_single.cplx),
+				(r.matvec.of::<c64>(), r.gemm_mac.cplx),
+			] {
+				for (n, units) in
+					[(0, 0.0), (1, 0.0), (145, 5256.0), (146, 5329.0)]
+				{
+					let bound = single_rhs_estimate_ns(n, matvec, gemm);
+					assert_eq!(bound, units * matvec.max(gemm), "{class:?}");
+					core::assert!(
+						bound >= units * matvec && bound >= units * gemm
+					);
+				}
+			}
+		}
+		let arm = Rates::for_class(HostClass::Aarch64);
+		let below =
+			single_rhs_estimate_ns(145, arm.matvec.cplx, arm.gemm_mac.cplx);
+		let above =
+			single_rhs_estimate_ns(146, arm.matvec.cplx, arm.gemm_mac.cplx);
+		assert_eq!(below, 5256.0 * 1.69);
+		assert_eq!(above, 5329.0 * 1.69);
+		core::assert!(below < 9000.0 && above > 9000.0);
+	}
+
+	/// Direct unit test of `narrow_par`: verifies `Par::Seq` and 1-participant
+	/// teams stay sequential, `k == 0` narrows to `Par::Seq`, non-native
+	/// `fx128` keeps `Par::Team`, and each native scalar narrows below and
+	/// retains `Par::Team` above the host's cost floor across the `k == 1`, `1
+	/// < k <= 64`, and `k > 64` branches (`colmat-rs#315`).
 	#[test]
 	fn narrow_par_respects_cost_bounds_and_non_native_scalars() {
 		let _gate = crate::utils::team::team_turn();
@@ -1431,8 +1470,9 @@ mod team_dispatch {
 				narrow_par::<T>(team.reborrow(), 2048, 0),
 				Par::Seq
 			));
-			// Concrete small `#315` shapes stay below the floor on every host class.
-			for (n, k) in [(32, 1), (64, 1), (96, 1), (32, 20), (12, 80)]
+			// Concrete small `#315` shapes stay below the floor on every host
+			// class.
+			for (n, k) in [(32, 1), (64, 1), (96, 1), (32, 20), (8, 80)]
 				.into_iter()
 				.chain(extra_k1_below.iter().map(|&n| (n, 1)))
 			{
@@ -1454,8 +1494,10 @@ mod team_dispatch {
 			// Rate-derived boundary checks on the host's actual floor for all three `k` regimes.
 			let floor_ns = crate::utils::cost::PAYS
 				* team.shape().min_dispatch_cost().as_nanos() as f64;
-			// `k == 1`: `estimate_ns = (n / 2)^2 * rate::matvec()`.
-			let mv_rate = crate::utils::cost::rate::matvec().of::<T>();
+			// `k == 1`: bound both matvec and strided GEMM.
+			let mv_rate = crate::utils::cost::rate::matvec()
+				.of::<T>()
+				.max(crate::utils::cost::gemm_ns_per_mac::<T>());
 			let mv_half = ((floor_ns - 1.0) / mv_rate).sqrt();
 			let mv_n_below = 2 * (mv_half.floor() as usize).saturating_sub(1);
 			let mv_n_above = 2 * (mv_half.ceil() as usize + 1);
@@ -1519,7 +1561,7 @@ mod team_dispatch {
 		}
 	}
 
-	/// The `k = 1` column of the `#315` grid (`n = 32..128` on all four native scalars) narrows to
+	/// Small `k = 1` cases of the `#315` grid (`n <= 128`, c64 only through 64) narrow to
 	/// `Par::Seq` from the frame-wide floor (`cost::min_team_section_ns`) and not from the token:
 	/// a one-column solve that small is below the cheapest section any row `threadteam` ships, so
 	/// the decision never reads the token's cost table -- the copy of its three rows (28 ns) is the
@@ -1547,12 +1589,13 @@ mod team_dispatch {
 				let before =
 					crate::utils::cost::FLOOR_REJECTS.load(Ordering::Relaxed);
 				let mut calls = 0usize;
-				// `c64` stops at 96: at 128 its estimate is within 30% of the cheapest section
-				// `threadteam` ships, and a static list must not depend on that margin.
+				// `c64` stops at 64: the historical Aarch64 GEMM bound at 96
+				// exceeds the global floor, though it still rejects against
+				// that host's token.
 				narrow_k1::<f64>(&[32, 64, 96, 128], &mut team, &mut calls);
 				narrow_k1::<f32>(&[32, 64, 96, 128], &mut team, &mut calls);
 				narrow_k1::<c32>(&[32, 64, 96, 128], &mut team, &mut calls);
-				narrow_k1::<c64>(&[32, 64, 96], &mut team, &mut calls);
+				narrow_k1::<c64>(&[32, 64], &mut team, &mut calls);
 				let floor = crate::utils::cost::FLOOR_REJECTS
 					.load(Ordering::Relaxed)
 					- before;
@@ -1564,10 +1607,11 @@ mod team_dispatch {
 		}
 	}
 
-	/// Small `triangular_solve` calls (`n <= 96` across all four dtypes, plus `(128, 1)` and
-	/// strided `(160, 1)` above `NANO_GEMM_THRESHOLD` for `f32`/`f64`/`c32`, plus `(32, 20)`,
-	/// `(12, 80)`, and empty RHS) on a multi-thread team narrow to `Par::Seq` without entering
-	/// `gemm_team` or opening parallel sections (`colmat-rs#315`).
+	/// Small `triangular_solve` calls (`n <= 96` across all four dtypes, plus
+	/// `(128, 1)` and strided `(160, 1)` above `NANO_GEMM_THRESHOLD` for
+	/// `f32`/`f64`/`c32`, plus `(32, 20)`, `(8, 80)`, and empty RHS) on a
+	/// multi-thread team narrow to `Par::Seq` without entering `gemm_team` or
+	/// opening parallel sections (`colmat-rs#315`).
 	#[test]
 	fn small_trsv_and_trsm_stay_sequential_on_team() {
 		let _gate = crate::utils::team::team_turn();

@@ -3,6 +3,15 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Non-Apple aarch64 cost row (#261)
+
+- **EXPERIMENT (historical calibration)**: the non-Apple `Aarch64` row overrides
+  only GEMM/block-apply with the Cortex-A76 / Pi 5 rates from
+  [#261](https://github.com/tensor4all/colmat-rs/issues/261). 記録済み・未再測;
+  c64 is from the pre-#260 scalar complex kernel. Other rates and Apple rows
+  are unchanged. Single-RHS triangular cost bounds cover both matvec and GEMM.
+  [Decision and limits](docs/worklogs/2026-12-14-aarch64-cost-row-261.md).
+
 ## Pending: private-gemm 0.1.31 (clean upper vector state)
 
 - **EXPERIMENT (dependency)**: `t4a-private-gemm-x86` is bumped from `"0.1.30"` to `"0.1.31"`
