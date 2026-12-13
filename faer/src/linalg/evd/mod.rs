@@ -36,9 +36,10 @@ pub use schur::{
 };
 pub use sylvester::{
 	SylvesterError, SylvesterOp, SylvesterParams, SylvesterSign, TrsylMethod,
-	TrsylParams, TrsylReport, continuous_lyapunov, continuous_lyapunov_scratch,
-	sylvester, sylvester_from_schur_cplx, sylvester_from_schur_real,
-	sylvester_from_schur_scratch, sylvester_scratch,
+	TrsylParams, TrsylReport, continuous_lyapunov,
+	continuous_lyapunov_hermitian, continuous_lyapunov_hermitian_scratch,
+	continuous_lyapunov_scratch, sylvester, sylvester_from_schur_cplx,
+	sylvester_from_schur_real, sylvester_from_schur_scratch, sylvester_scratch,
 };
 use tridiag::TridiagParams;
 /// eigendecomposition error
