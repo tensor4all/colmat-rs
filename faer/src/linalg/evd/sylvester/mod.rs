@@ -978,11 +978,12 @@ fn bartels_stewart_lyapunov_hermitian<T: ComplexField>(
 		return Err(SylvesterError::NoConvergence);
 	}
 
-	// SAFETY: `temp_mat_uninit` requires every element to be written
-	// before it is read. `schur` below writes all of `Ta` and `Ua`, the two
-	// `Accum::Replace` matmuls write all of `tmp`, and `schur` writes the
-	// `eig` columns that are later read (`s` and `s_im`). The stack was
-	// sized by `lyapunov_hermitian_scratch`, so each request fits.
+	// SAFETY: `temp_mat_uninit` requires every element to be written before it
+	// is read. `Ta.copy_from(A)` initializes `Ta` before `schur_form` reads it,
+	// `schur_form` writes all of `Ua` and the `eig` columns (`s`, and `s_im`
+	// when `T::IS_REAL`), and the two `Accum::Replace` matmuls write all of
+	// `tmp` before it is read. The stack was sized by
+	// `lyapunov_hermitian_scratch`, so each request fits.
 	let (mut Ta, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
 	let (mut Ua, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
 	let (mut tmp, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };

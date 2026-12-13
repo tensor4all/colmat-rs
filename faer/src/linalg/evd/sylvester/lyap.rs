@@ -303,8 +303,8 @@ pub(super) fn lyap_real<T: RealField>(
 					}
 					let db = rhs.abs();
 					let mut scaloc = one.copy();
-					if da11 < half && db > half && db > &bignum * &da11 {
-						scaloc = &half / &db;
+					if da11 < one && db > one && db > &bignum * &da11 {
+						scaloc = &one / &db;
 					}
 					let x = (&rhs * &scaloc) / &a11;
 					let scaloc_total = &scaloc_pre * &scaloc;
@@ -537,6 +537,7 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 	let half = from_f64::<T::Real>(0.5);
 	let quarter = from_f64::<T::Real>(0.25);
 	let eighth = from_f64::<T::Real>(0.125);
+	let two = from_f64::<T::Real>(2.0);
 	let eps = eps::<T::Real>();
 	let smlnum =
 		min_positive::<T::Real>() * from_f64::<T::Real>((n * n) as f64) / &eps;
@@ -570,8 +571,8 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 			}
 			let db = rhs.abs();
 			let mut scaloc = one.copy();
-			if da11 < half && db > half && db > &bignum * &da11 {
-				scaloc = &half / &db;
+			if da11 < one && db > one && db > &bignum * &da11 {
+				scaloc = &one / &db;
 			}
 			let x = (&rhs * &scaloc) / &a11;
 			let scaloc_total = &scaloc_pre * &scaloc;
@@ -628,8 +629,8 @@ pub(super) fn lyap_cplx<T: ComplexField>(
 			}
 			let db = abs1(&vec);
 			let mut scaloc = one.copy();
-			if da11 < half && db > half && db > &bignum * &da11 {
-				scaloc = &half / &db;
+			if da11 < two && db > one && db > &bignum * &da11 {
+				scaloc = &one / &db;
 			}
 			let x = zladiv(&mul_real(&vec, &scaloc), &a11);
 			let scaloc_total = &rhs_scale * &scaloc;
@@ -1316,6 +1317,7 @@ mod tests {
 		fn bits(&self) -> u64;
 		fn eps_f64() -> f64;
 		fn nan_val() -> Self;
+		fn max_val() -> Self;
 	}
 	impl ToF64 for f64 {
 		fn to_f64_approx(&self) -> f64 {
@@ -1333,6 +1335,10 @@ mod tests {
 		fn nan_val() -> Self {
 			f64::NAN
 		}
+
+		fn max_val() -> Self {
+			f64::MAX
+		}
 	}
 	impl ToF64 for f32 {
 		fn to_f64_approx(&self) -> f64 {
@@ -1349,6 +1355,10 @@ mod tests {
 
 		fn nan_val() -> Self {
 			f32::NAN
+		}
+
+		fn max_val() -> Self {
+			f32::MAX
 		}
 	}
 
@@ -1582,6 +1592,14 @@ mod tests {
 		let mut y_ov_u = q_ov.clone();
 		let rep_ov_u = lyap_real(t_ov.as_ref(), y_ov_u.as_mut());
 		assert!(rep_ov_u.scale < one::<T>() && rep_ov_u.scale > zero::<T>());
+		for j in 0..n {
+			for i in 0..n {
+				assert!(
+					y_ov_u[(i, j)].is_finite(),
+					"lyap_real overflow non-finite at ({i}, {j})"
+				);
+			}
+		}
 		assert_bit_hermitian_real(
 			y_ov_u.as_ref(),
 			|v| v.copy().bits(),
@@ -1598,11 +1616,53 @@ mod tests {
 			|a, b, c| trsyl_real(false, true, SylvesterSign::Plus, a, b, c),
 		);
 		assert!(rep_ov_b.scale < one::<T>() && rep_ov_b.scale > zero::<T>());
+		for j in 0..n {
+			for i in 0..n {
+				assert!(
+					q_ov[(i, j)].is_finite(),
+					"lyap3 real overflow non-finite at ({i}, {j})"
+				);
+			}
+		}
 		assert_bit_hermitian_real(
 			q_ov.as_ref(),
 			|v| v.copy().bits(),
 			"lyap3 real overflow",
 		);
+
+		// 6. halved-diagonal overflow guard when |t_kk| in [0.5, 1.0):
+		//    rhs = 0.3*MAX - (-0.5*MAX) = 0.8*MAX, a11 = 0.6 -> must rescale
+		//    instead of overflowing rhs / a11 to +inf.
+		let t_mid = Mat::from_fn(2, 2, |i, j| {
+			from_f64::<T>([[0.6, 1.0], [0.0, -1.6]][i][j])
+		});
+		let c_mid = Mat::from_fn(2, 2, |i, j| {
+			let f = [[0.6, 0.5], [0.5, 0.0]][i][j];
+			from_f64::<T>(f) * T::max_val()
+		});
+		let mut y_mid = c_mid.clone();
+		let rep_mid = lyap_real(t_mid.as_ref(), y_mid.as_mut());
+		assert!(rep_mid.scale > zero::<T>() && rep_mid.scale < one::<T>());
+		for j in 0..2 {
+			for i in 0..2 {
+				assert!(
+					y_mid[(i, j)].is_finite(),
+					"lyap_real [0.5,1) overflow guard non-finite at ({i}, {j})"
+				);
+			}
+		}
+		assert_bit_hermitian_real(
+			y_mid.as_ref(),
+			|v| v.copy().bits(),
+			"lyap_real [0.5,1) overflow",
+		);
+		let r_mid = residual_real(
+			t_mid.as_ref(),
+			y_mid.as_ref(),
+			c_mid.as_ref(),
+			&rep_mid.scale,
+		);
+		assert!(r_mid <= 64.0 * eps, "lyap_real [0.5,1) residual {r_mid:e}");
 	}
 
 	fn test_cplx_kernels<R: RealField + ToF64>() {
@@ -1761,6 +1821,80 @@ mod tests {
 			|v| -v,
 			"lyap_cplx near_common",
 		);
+
+		// 4. halved-diagonal and off-diagonal overflow guards for |a11| in
+		//    [0.5, 2.0): must rescale instead of overflowing to Inf.
+		let t_mid = Mat::from_fn(2, 2, |i, j| {
+			Complex::new(
+				from_f64::<R>([[0.6, 1.0], [0.0, -1.6]][i][j]),
+				zero::<R>(),
+			)
+		});
+		let c_mid = Mat::from_fn(2, 2, |i, j| {
+			let f = [[0.6, 0.5], [0.5, 0.0]][i][j];
+			Complex::new(from_f64::<R>(f) * R::max_val(), zero::<R>())
+		});
+		let mut y_mid = c_mid.clone();
+		let rep_mid = lyap_cplx(t_mid.as_ref(), y_mid.as_mut());
+		assert!(rep_mid.scale > zero::<R>() && rep_mid.scale < one::<R>());
+		for j in 0..2 {
+			for i in 0..2 {
+				assert!(
+					y_mid[(i, j)].is_finite(),
+					"lyap_cplx diag [0.5,1) guard non-finite at ({i}, {j})"
+				);
+			}
+		}
+		assert_bit_hermitian_cplx(
+			y_mid.as_ref(),
+			|v| v.copy().bits(),
+			|v| -v,
+			"lyap_cplx diag [0.5,1) overflow",
+		);
+		let r_mid = residual_cplx(
+			t_mid.as_ref(),
+			y_mid.as_ref(),
+			c_mid.as_ref(),
+			&rep_mid.scale,
+		);
+		assert!(r_mid <= 64.0 * eps, "lyap_cplx diag residual {r_mid:e}");
+
+		let t_off = Mat::from_fn(3, 3, |i, j| {
+			Complex::new(
+				from_f64::<R>(
+					[[0.5, 0.0, 2.0], [0.0, 0.5, 0.0], [0.0, 0.0, -2.5]][i][j],
+				),
+				zero::<R>(),
+			)
+		});
+		let c_off = Mat::from_fn(3, 3, |i, j| {
+			let f = [[0.0, 0.8, 0.0], [0.8, 0.0, 0.8], [0.0, 0.8, 0.0]][i][j];
+			Complex::new(from_f64::<R>(f) * R::max_val(), zero::<R>())
+		});
+		let mut y_off = c_off.clone();
+		let rep_off = lyap_cplx(t_off.as_ref(), y_off.as_mut());
+		assert!(rep_off.scale > zero::<R>() && rep_off.scale < one::<R>());
+		for j in 0..3 {
+			for i in 0..3 {
+				assert!(
+					y_off[(i, j)].is_finite(),
+					"lyap_cplx offdiag [0.5,2) guard non-finite at ({i}, {j})"
+				);
+			}
+		}
+		assert_bit_hermitian_cplx(
+			y_off.as_ref(),
+			|v| v.copy().bits(),
+			|v| -v,
+			"lyap_cplx offdiag [0.5,2) overflow",
+		);
+		let r_off = residual_cplx(
+			t_off.as_ref(),
+			y_off.as_ref(),
+			c_off.as_ref(),
+			&rep_off.scale,
+		);
+		assert!(r_off <= 64.0 * eps, "lyap_cplx offdiag residual {r_off:e}");
 	}
 
 	#[test]
