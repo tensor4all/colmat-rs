@@ -250,9 +250,9 @@ impl ParThreshold {
 	/// sections runs at on `par` (1: sequential); the caller runs it on a sub-team of that width
 	/// ([`with_width`](crate::utils::thread::with_width)).
 	///
-	/// [`Derived`](Self::Derived) is [`par_width`] of `units * rate`, the widest width that pays;
-	/// an explicit [`Fixed`](Self::Fixed) floor keeps its rule, the whole degree when
-	/// `units >= floor`; [`Never`](Self::Never) is 1.
+	/// [`Derived`](Self::Derived) is [`par_width`] of `units * rate`, the paying width with the
+	/// lowest predicted parallel cost; an explicit [`Fixed`](Self::Fixed) floor keeps its rule,
+	/// the whole degree when `units >= floor`; [`Never`](Self::Never) is 1.
 	#[cfg_attr(feature = "par-trace", track_caller)]
 	pub(crate) fn region_width<T: crate::ComplexField>(
 		self,
@@ -838,13 +838,15 @@ pub(crate) fn par_can_pay_ns(
 	}
 }
 
-/// The widest width in `2..=degree` at which a region of serial time `estimate` that opens
-/// `sections` sections pays on `par`, or 1 (sequential) when none does.
+/// The width in `2..=degree` with the lowest predicted parallel cost among the widths at which a
+/// region of serial time `estimate` that opens `sections` sections pays on `par`, or 1
+/// (sequential) when none does.
 ///
-/// Every width is considered: the search runs from the full width down and stops at the first
-/// that pays, which is the widest. A narrower width that does not pay says nothing about a wider
-/// one, because a measured row can fall with the width (`aarch64-apple`'s team row is 3.0, 2.3,
-/// 1.4 us at widths 2, 4, 6).
+/// Every width in `2..=degree` is considered, because a measured dispatch row can fall with the
+/// width (`aarch64-apple`'s team row is 3.0, 2.3, 1.4 us at widths 2, 4, 6), so a narrower width
+/// that does not pay says nothing about a wider one. Among paying widths, [`par_width_by`]
+/// minimises `sections * D(w) + estimate / w + (w - 1) * per_task`, where `per_task` is the
+/// team's cheapest section cost (`min_dispatch_cost`), breaking ties to the smaller width.
 pub(crate) fn par_width_time(
 	par: &crate::Par,
 	estimate: Duration,
@@ -910,6 +912,59 @@ pub(crate) fn par_width_time_upto(
 	}
 }
 
+/// The width in `2..=cap` that minimises the predicted parallel cost
+/// `sections * D(w) + estimate / w + (w - 1) * per_task_ns` over the widths at which the region
+/// [`pays_at`] `D(w)` (with the per-task term omitted when `sections == 0`), or 1 when no width
+/// in `2..=cap` pays. Ties go to the smaller width. Allocation-free.
+///
+/// Minimising only over paying widths `w >= 2` preserves 1- and 2-thread decisions: at `cap == 2`,
+/// `w = 2` is returned whenever it pays, keeping the `PAYS` floor unchanged.
+///
+/// [`par_width_team`] takes `per_task_ns` from the existing dispatch-cost model: the token's
+/// `min_cost(DispatchKind::Team)` (`0.60 us` on `x86_64-avx512`, `1.42 us` on `x86_64-avx2`,
+/// `1.40 us` on `aarch64-apple`, `3.0 us` on `generic`), which matches the measured `0.56..0.73 us`
+/// per-task fixed cost of splitting `N = 8` block Householder applies on Zen 5 (`colmat-rs#280`)
+/// and scales automatically with custom [`threadteam::DispatchCosts`].
+#[cfg(feature = "threadteam")]
+pub(crate) fn par_width_by(
+	estimate: Duration,
+	sections: u32,
+	cap: usize,
+	per_task_ns: f64,
+	mut dispatch_cost: impl FnMut(NonZeroUsize) -> Duration,
+) -> usize {
+	if cap < 2 {
+		return 1;
+	}
+	if cap == 2 {
+		return if pays_at(
+			estimate,
+			sections,
+			dispatch_cost(NonZeroUsize::new(2).unwrap()),
+		) {
+			2
+		} else {
+			1
+		};
+	}
+	let est_ns = estimate.as_nanos().min(u64::MAX as u128) as f64;
+	let s = f64::from(sections);
+	let task_ns = if sections == 0 { 0.0 } else { per_task_ns };
+	let mut best: Option<(usize, f64)> = None;
+	for w in 2..=cap {
+		let d = dispatch_cost(NonZeroUsize::new(w).unwrap());
+		if !pays_at(estimate, sections, d) {
+			continue;
+		}
+		let d_ns = d.as_nanos().min(u64::MAX as u128) as f64;
+		let obj = s * d_ns + est_ns / w as f64 + (w - 1) as f64 * task_ns;
+		if best.is_none_or(|(_, best_obj)| obj < best_obj) {
+			best = Some((w, obj));
+		}
+	}
+	best.map_or(1, |(w, _)| w)
+}
+
 /// [`par_width_time_upto`] for a team token.
 #[cfg(feature = "threadteam")]
 pub(crate) fn par_width_team(
@@ -918,21 +973,24 @@ pub(crate) fn par_width_team(
 	sections: u32,
 	max: usize,
 ) -> usize {
+	let cap = team.size().get().min(max);
 	// the cheap rejection first: a region that does not pay at the cheapest width of the table
 	// pays at none (a QR 128 asks hundreds of times)
-	if max < 2 || !par_can_pay_time_team(team, estimate, sections) {
+	if cap < 2
+		|| below_every_team_section_ns(estimate.as_nanos() as f64, sections)
+	{
 		return 1;
 	}
-	(2..=team.size().get().min(max))
-		.rev()
-		.find(|&w| {
-			pays_at(
-				estimate,
-				sections,
-				team.dispatch_cost(NonZeroUsize::new(w).unwrap()),
-			)
-		})
-		.unwrap_or(1)
+	let min_cost = team
+		.dispatch_costs()
+		.min_cost(threadteam::DispatchKind::Team);
+	if !pays_at(estimate, sections, min_cost) {
+		return 1;
+	}
+	let per_task_ns = min_cost.as_nanos().min(u64::MAX as u128) as f64;
+	par_width_by(estimate, sections, cap, per_task_ns, |w| {
+		team.dispatch_cost(w)
+	})
 }
 
 /// [`par_width_time`] of `units` of work at `rate`: the width the region runs at (1:
@@ -1816,6 +1874,171 @@ mod tests {
 				1
 			);
 		});
+	}
+
+	/// A region that pays at full width but has lower predicted parallel cost narrower must choose
+	/// the narrower width (`colmat-rs#280`).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_width_chooses_narrower_when_faster_than_widest_paying() {
+		use threadteam::{DispatchCosts, DispatchKind, WidthCosts};
+		let us = Duration::from_micros;
+		let costs =
+			DispatchCosts::for_class(threadteam::HostClass::X86_64Avx512);
+		let cost_fn = |w: NonZeroUsize| costs.cost(DispatchKind::Team, w);
+
+		// The #280 example: a 48 us, 1-section region pays all the way to width 96
+		// (D(96) = 11.76 us, 3 * D(96) = 35.28 us <= 48 us), so the widest-paying rule returned 96
+		// (or 65 with max = 65). Predicted cost minimisation chooses strictly narrower.
+		let est = us(48);
+		assert!(pays_at(est, 1, cost_fn(nz(96))));
+		assert!(pays_at(est, 1, cost_fn(nz(65))));
+		let min_ns = costs.min_cost(DispatchKind::Team).as_nanos() as f64;
+		let w_no_task = par_width_by(est, 1, 96, 0.0, cost_fn);
+		let w_with_task = par_width_by(est, 1, 96, min_ns, cost_fn);
+		assert!(w_no_task < 96, "expected narrower than 96, got {w_no_task}");
+		assert!(
+			w_with_task < w_no_task,
+			"per-task term should narrow further: {w_with_task} vs {w_no_task}"
+		);
+		assert!(
+			w_with_task <= 8,
+			"48 us region should stay narrow with min_cost/task, got {w_with_task}"
+		);
+		assert_eq!(par_width_by(est, 1, 65, min_ns, cost_fn), w_with_task);
+		// A large region whose work dominates dispatch + per-task cost still uses full width.
+		assert_eq!(
+			par_width_by(Duration::from_millis(50), 1, 96, min_ns, cost_fn),
+			96
+		);
+
+		// End-to-end through `Par::Team`: on a team of 8 with a flat 1 us dispatch row, a 12 us
+		// region pays at width 8 (3 * 1 us <= 12 us) but is faster narrower due to per-task cost.
+		let _turn = crate::utils::team::team_turn();
+		let flat = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(
+				DispatchKind::Team,
+				WidthCosts::from_anchors(&[(2, us(1)), (8, us(1))]).unwrap(),
+			);
+		let team = threadteam::Pool::builder()
+			.threads(8)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(flat)
+			.build()
+			.unwrap()
+			.into_team(8)
+			.expect("an idle pool");
+		let mut exec = team.exec(8);
+		exec.team(|t| {
+			assert!(pays_at(us(12), 1, t.dispatch_cost(nz(8))));
+			let w = par_width_team(&t, us(12), 1, usize::MAX);
+			assert!(
+				(2..8).contains(&w),
+				"expected narrower than 8 for 12 us on flat 1 us row, got {w}"
+			);
+		})
+		.expect("team token");
+	}
+
+	/// With zero per-task cost, `par_width_by` agrees with `threadteam::width_for_by` on every
+	/// host class, section count and budget.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_width_by_zero_per_task_matches_threadteam_width_for_by() {
+		use threadteam::{DispatchCosts, DispatchKind, width_for_by};
+		let us = Duration::from_micros;
+		for class in [
+			threadteam::HostClass::X86_64Avx512,
+			threadteam::HostClass::X86_64Avx2,
+			threadteam::HostClass::Aarch64Apple,
+			threadteam::HostClass::Generic,
+		] {
+			let costs = DispatchCosts::for_class(class);
+			let cost_fn = |w: NonZeroUsize| costs.cost(DispatchKind::Team, w);
+			for cap in [1usize, 2, 6, 12, 64, 96] {
+				for sections in [1u32, 2, 3] {
+					for est_us in [1u64, 3, 10, 48, 200, 1000, 10_000] {
+						let est = us(est_us);
+						let got =
+							par_width_by(est, sections, cap, 0.0, cost_fn);
+						let want =
+							width_for_by(est, sections, nz(cap), cost_fn).get();
+						assert_eq!(
+							got, want,
+							"{class:?} cap={cap} sections={sections} est={est_us}us"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	/// Per-task cost narrows width even on a flat dispatch row, and exact ties choose the smaller
+	/// width.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_width_by_per_task_narrows_flat_row_and_breaks_ties_smaller() {
+		let us = Duration::from_micros;
+		let flat = |_: NonZeroUsize| us(1);
+		assert_eq!(par_width_by(us(48), 1, 64, 0.0, flat), 64);
+		// obj(w) = 1000 + 48000 / w + (w - 1) * 1500 -> minimum at w = 6 (16500 ns)
+		// w = 5: 1000 + 9600 + 6000 = 16600; w = 6: 1000 + 8000 + 7500 = 16500;
+		// w = 7: 1000 + 6857.1 + 9000 = 16857.1
+		assert_eq!(par_width_by(us(48), 1, 64, 1500.0, flat), 6);
+
+		// Exact tie between w = 2 and w = 3 on a flat 1 us row with per_task_ns = 1000 ns:
+		// est = 6 us: w = 2 -> 1000 + 3000 + 1000 = 5000; w = 3 -> 1000 + 2000 + 2000 = 5000.
+		assert_eq!(par_width_by(us(6), 1, 4, 1000.0, flat), 2);
+	}
+
+	/// 1- and 2-thread decisions and the small-region floor rejection stay unchanged.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_width_keeps_one_two_thread_and_small_region_floor_unchanged() {
+		let us = Duration::from_micros;
+		let d2 = us(2);
+		let flat = |_: NonZeroUsize| d2;
+		// cap == 1 always returns 1; cap == 2 returns 2 whenever `pays_at` holds, regardless of
+		// `per_task_ns`.
+		assert_eq!(par_width_by(us(1_000), 1, 1, 0.0, flat), 1);
+		assert_eq!(par_width_by(us(6), 1, 2, 100_000.0, flat), 2);
+		assert_eq!(par_width_by(us(5), 1, 2, 0.0, flat), 1);
+
+		let _turn = crate::utils::team::team_turn();
+		crate::team::with_team(2, |par| {
+			let d = par.shape().dispatch_cost(nz(2));
+			let pays_est = d * 3 + Duration::from_nanos(10);
+			let no_pay_est = d * 3 - Duration::from_nanos(10);
+			assert_eq!(par_width_time(&par, pays_est, 1), 2);
+			assert_eq!(par_width_time(&par, no_pay_est, 1), 1);
+		});
+		// A tiny region below `min_team_section_ns` still hits the floor fast path.
+		crate::team::with_team(4, |par| {
+			let before =
+				FLOOR_REJECTS.load(core::sync::atomic::Ordering::Relaxed);
+			assert_eq!(par_width_time(&par, Duration::from_nanos(400), 1), 1);
+			let after =
+				FLOOR_REJECTS.load(core::sync::atomic::Ordering::Relaxed);
+			assert!(after > before, "expected fast floor rejection");
+		});
+	}
+
+	/// On a falling dispatch row (`aarch64-apple`: 3.0, 2.3, 1.4 us at widths 2, 4, 6), a region
+	/// that only pays at a wider width still finds it instead of stopping at a non-paying narrow
+	/// width.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_width_handles_falling_row_without_stopping_early() {
+		use threadteam::{DispatchCosts, DispatchKind};
+		let us = Duration::from_micros;
+		let costs =
+			DispatchCosts::for_class(threadteam::HostClass::Aarch64Apple);
+		let cost_fn = |w: NonZeroUsize| costs.cost(DispatchKind::Team, w);
+		// 5 us does not pay at 2..=4 (3 * 2.3 = 6.9 > 5), pays at 6 (3 * 1.4 = 4.2 <= 5).
+		assert!(!pays_at(us(5), 1, cost_fn(nz(4))));
+		assert!(pays_at(us(5), 1, cost_fn(nz(6))));
+		let min_ns = costs.min_cost(DispatchKind::Team).as_nanos() as f64;
+		assert_eq!(par_width_by(us(5), 1, 6, min_ns, cost_fn), 6);
 	}
 
 	#[test]
