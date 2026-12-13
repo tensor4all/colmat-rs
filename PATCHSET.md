@@ -208,10 +208,13 @@ upstream `faer`.
   [Design and verification scope](docs/worklogs/2026-11-17-polar.md).
 
 - EXPERIMENT: Sylvester and continuous Lyapunov solvers,
-  `linalg::evd::{sylvester, continuous_lyapunov}` (Bartels-Stewart; real input
-  uses the real Schur form; exact `*_scratch`, `Par::Seq`/`Par::Team`, no
-  allocation per call) on the kernels `sylvester_from_schur_{real,cplx}`, ports
-  of LAPACK 3.12.0 `?TRSYL` and `?TRSYL3` (f32/f64/c32/c64)
+  `linalg::evd::{sylvester, continuous_lyapunov, continuous_lyapunov_hermitian}`
+  (Bartels-Stewart; real input uses the real Schur form;
+  `continuous_lyapunov_hermitian` solves one triangle and mirrors it so
+  `X == X^H` bit for bit on Hermitian `Q`, with no `O(n^2)` check on `Q`; exact
+  `*_scratch`, `Par::Seq`/`Par::Team`, no allocation per call) on the kernels
+  `sylvester_from_schur_{real,cplx}`, ports of LAPACK 3.12.0 `?TRSYL` and
+  `?TRSYL3` (f32/f64/c32/c64)
   ([#325](https://github.com/tensor4all/colmat-rs/issues/325),
   [#327](https://github.com/tensor4all/colmat-rs/pull/327)). Evidence: the
   `sylvester` LAPACK validation family (S/D/C/ZSYL01, S/D/C/ZGET35, S/DGET32 and
