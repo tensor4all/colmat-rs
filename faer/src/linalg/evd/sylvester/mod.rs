@@ -895,6 +895,12 @@ fn lyap_kernel<T: ComplexField>(
 	let n = C.nrows();
 	let blocked = use_blocked(&params.trsyl, n, n);
 	if const { T::IS_REAL } {
+		// SAFETY: `T::IS_REAL` says the scalar is real, and the
+		// `ComplexField` contract then makes `T::Real` the same type as
+		// `T` (`Real = Self`). Only the view's scalar parameter changes:
+		// the data pointer, row/column strides, shape and lifetime are
+		// unchanged, and `MatRef` / `MatMut` are plain views over that
+		// buffer.
 		let T_real: MatRef<'_, T::Real> =
 			unsafe { core::mem::transmute(T_mat) };
 		let C_real: MatMut<'_, T::Real> = unsafe { core::mem::transmute(C) };
@@ -972,6 +978,11 @@ fn bartels_stewart_lyapunov_hermitian<T: ComplexField>(
 		return Err(SylvesterError::NoConvergence);
 	}
 
+	// SAFETY: `temp_mat_uninit` requires every element to be written
+	// before it is read. `schur` below writes all of `Ta` and `Ua`, the two
+	// `Accum::Replace` matmuls write all of `tmp`, and `schur` writes the
+	// `eig` columns that are later read (`s` and `s_im`). The stack was
+	// sized by `lyapunov_hermitian_scratch`, so each request fits.
 	let (mut Ta, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
 	let (mut Ua, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
 	let (mut tmp, stack) = unsafe { temp_mat_uninit::<T, _, _>(n, n, stack) };
