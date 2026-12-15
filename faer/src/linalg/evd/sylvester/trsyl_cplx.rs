@@ -22,13 +22,13 @@ use crate::internal_prelude::*;
 use linalg::gevd::ladiv;
 
 /// `x / y` with LAPACK's `ZLADIV`
-fn zladiv<T: ComplexField>(x: &T, y: &T) -> T {
+pub(super) fn zladiv<T: ComplexField>(x: &T, y: &T) -> T {
 	let (re, im) = ladiv(&real(x), &imag(x), &real(y), &imag(y));
 	from_parts(re, im)
 }
 
 /// the largest modulus of the upper triangle of the square `a`
-fn triangle_max_norm<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
+pub(super) fn triangle_max_norm<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
 	let mut norm = zero::<T::Real>();
 	for j in 0..a.ncols() {
 		for i in 0..=j {
@@ -42,7 +42,7 @@ fn triangle_max_norm<T: ComplexField>(a: MatRef<'_, T>) -> T::Real {
 }
 
 /// `|re| + |im|`
-fn abs1<T: ComplexField>(x: &T) -> T::Real {
+pub(super) fn abs1<T: ComplexField>(x: &T) -> T::Real {
 	real(x).abs() + imag(x).abs()
 }
 

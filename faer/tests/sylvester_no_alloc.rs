@@ -15,8 +15,9 @@
 use colmat::dyn_stack::{MemBuffer, MemStack};
 use colmat::linalg::evd::{
 	SylvesterOp, SylvesterParams, SylvesterSign, TrsylMethod, TrsylParams,
-	continuous_lyapunov, continuous_lyapunov_scratch, sylvester,
-	sylvester_from_schur_cplx, sylvester_from_schur_real,
+	continuous_lyapunov, continuous_lyapunov_hermitian,
+	continuous_lyapunov_hermitian_scratch, continuous_lyapunov_scratch,
+	sylvester, sylvester_from_schur_cplx, sylvester_from_schur_real,
 	sylvester_from_schur_scratch, sylvester_scratch,
 };
 use colmat::{Auto, Mat, Par, ParShape, c64};
@@ -231,6 +232,22 @@ fn drivers_allocate_nothing() {
 		)
 		.unwrap();
 	});
+	let mut mem = MemBuffer::new(continuous_lyapunov_hermitian_scratch::<f64>(
+		m,
+		ParShape::Seq,
+		params,
+	));
+	let lyap_herm_f64 = allocations(|| {
+		continuous_lyapunov_hermitian(
+			neg.as_ref(),
+			q.as_ref(),
+			y.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap();
+	});
 	let params = <SylvesterParams as Auto<c64>>::auto().into();
 	let (a, b, c) = (
 		dense_c64(m, m, 12),
@@ -277,10 +294,33 @@ fn drivers_allocate_nothing() {
 		)
 		.unwrap();
 	});
+	let mut mem = MemBuffer::new(continuous_lyapunov_hermitian_scratch::<c64>(
+		m,
+		ParShape::Seq,
+		params,
+	));
+	let lyap_herm_c64 = allocations(|| {
+		continuous_lyapunov_hermitian(
+			neg.as_ref(),
+			q.as_ref(),
+			y.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap();
+	});
 	assert_eq!(
-		[sylv_f64, lyap_f64, sylv_c64, lyap_c64],
-		[0, 0, 0, 0],
-		"allocations (sylvester f64, lyapunov f64, sylvester c64, lyapunov \
-		 c64)"
+		[
+			sylv_f64,
+			lyap_f64,
+			lyap_herm_f64,
+			sylv_c64,
+			lyap_c64,
+			lyap_herm_c64
+		],
+		[0, 0, 0, 0, 0, 0],
+		"allocations (sylvester f64, lyapunov f64, lyapunov_hermitian f64, \
+		 sylvester c64, lyapunov c64, lyapunov_hermitian c64)"
 	);
 }

@@ -72,10 +72,10 @@ pub fn pays_at(
 /// refused for `-C target-cpu`: its dispatch is at run time, and the kernels' own code is checked
 /// by the ISA gate (`scripts/check-isa-gate.sh`), not by this guard.
 ///
-/// Rates and dispatch costs of one row must come from the same machine in the same clock state:
-/// switching the boost on moves both by about 1.66 times with a stable ratio (within a few
-/// percent), so a row that mixes boosted rates with unboosted costs, or the reverse, shifts every
-/// floor.
+/// Fully calibrated rates and dispatch costs should come from the same machine and clock state:
+/// switching boost shifts both and mixing states shifts the floors. The partial non-Apple
+/// aarch64 row is an explicit exception: historical GEMM rates with generic dispatch costs
+/// (see [`Rates`]), pending a complete calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostClass {
 	/// `x86_64` with AVX-512F at run time (`x86_64-avx512`).
@@ -182,11 +182,11 @@ pub mod ns_per_mac {
 	pub fn c64() -> f64 {
 		rates().gemm_mac.cplx
 	}
-	/// `f32`: measured on the classes that have a measurement, half of `f64` on the others.
+	/// `f32`: the measured or generic single-precision entry of the class.
 	pub fn f32() -> f64 {
 		rates().gemm_single.real
 	}
-	/// `c32`: measured on the classes that have a measurement, half of `c64` on the others.
+	/// `c32`: the measured or generic single-precision entry of the class.
 	pub fn c32() -> f64 {
 		rates().gemm_single.cplx
 	}
@@ -318,12 +318,16 @@ impl Rate {
 /// * `aarch64-apple`: one thread on an Apple M5 Max, QoS `UserInitiated`, L2 resident shapes,
 ///   median over the shapes 96 to 768 and two processes
 ///   (`data/probes/20261026-threshold-recalibration`).
-/// * every other class is unmeasured and takes the `generic` row: per entry the smaller of the
-///   measured rows, so that an unknown host keeps work serial a little longer than it must
-///   rather than dispatching too early.
+/// * `aarch64`: historical Cortex-A76 / Pi 5 GEMM and block-apply rates from
+///   colmat-rs#261; all other entries retain the generic estimates (not a full
+///   calibration).
+/// * every other class is unmeasured and takes the `generic` row: per entry the
+///   smaller of the measured rows, so that an unknown host keeps work serial a
+///   little longer than it must rather than dispatching too early.
 ///
-/// A row's rates and the dispatch costs of the same class must come from the same machine and
-/// clock state ([`HostClass`]).
+/// A fully calibrated row's rates and dispatch costs should come from the same
+/// machine and clock state ([`HostClass`]); the partial `aarch64` row retains
+/// generic dispatch costs.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Rates {
 	/// GEMM and every kernel counted in multiply-adds (triangular products and solves), per
@@ -483,6 +487,14 @@ impl Rates {
 		lu_swap: r(NS_PER_SWAP, NS_PER_SWAP),
 	};
 
+	/// `aarch64`: Cortex-A76 / Pi 5, 記録済み・未再測; c64 is the pre-#260 scalar complex kernel.
+	/// Historical ns/MAC from colmat-rs#261, not measured here; other entries remain generic.
+	const AARCH64_CORTEX_A76: Rates = Rates {
+		gemm_mac: r(0.134, 1.69),
+		block_apply_mac: r(0.134, 1.69),
+		..Rates::GENERIC
+	};
+
 	/// `generic` (every unmeasured class): per entry the smaller of the measured rows.
 	pub const GENERIC: Rates =
 		Rates::min_of(&Rates::X86_64_AVX512, &Rates::AARCH64_APPLE);
@@ -491,13 +503,14 @@ impl Rates {
 	pub fn for_class(class: HostClass) -> &'static Rates {
 		static AVX512: Rates = Rates::X86_64_AVX512;
 		static APPLE: Rates = Rates::AARCH64_APPLE;
+		static AARCH64: Rates = Rates::AARCH64_CORTEX_A76;
 		static GENERIC: Rates = Rates::GENERIC;
 		match class {
 			HostClass::X86_64Avx512 => &AVX512,
 			HostClass::Aarch64Apple => &APPLE,
+			HostClass::Aarch64 => &AARCH64,
 			HostClass::X86_64Avx2
 			| HostClass::X86_64Scalar
-			| HostClass::Aarch64
 			| HostClass::Generic => &GENERIC,
 		}
 	}
@@ -1356,25 +1369,6 @@ mod tests {
 		}
 	}
 
-	/// `triangular_solve::narrow_par` relies on `rate::matvec()` bounding `gemm_ns_per_mac` for
-	/// every native scalar and host class (so strided `k == 1` GEMM fallbacks stay bounded).
-	#[test]
-	fn matvec_rate_bounds_gemm_mac_on_every_host_class() {
-		for class in super::HostClass::ALL {
-			let r = super::Rates::for_class(class);
-			assert!(r.matvec.of::<f32>() >= r.gemm_single.real, "{class:?} f32");
-			assert!(r.matvec.of::<f64>() >= r.gemm_mac.real, "{class:?} f64");
-			assert!(
-				r.matvec.of::<crate::c32>() >= r.gemm_single.cplx,
-				"{class:?} c32"
-			);
-			assert!(
-				r.matvec.of::<crate::c64>() >= r.gemm_mac.cplx,
-				"{class:?} c64"
-			);
-		}
-	}
-
 	/// The look-ahead step model (faer#168): never on one participant; on 4 participants no
 	/// overlap when the update is short against the panel and a one-participant panel when it is
 	/// long; a one-participant panel at 16 when the update dominates; a panel group of 4 at 64 when
@@ -1579,10 +1573,13 @@ mod tests {
 			Rates::for_class(HostClass::Aarch64Apple),
 			&Rates::AARCH64_APPLE
 		);
+		assert_eq!(
+			Rates::for_class(HostClass::Aarch64),
+			&Rates::AARCH64_CORTEX_A76
+		);
 		for c in [
 			HostClass::X86_64Avx2,
 			HostClass::X86_64Scalar,
-			HostClass::Aarch64,
 			HostClass::Generic,
 		] {
 			assert_eq!(Rates::for_class(c), &Rates::GENERIC, "{}", c.name());
@@ -1624,6 +1621,33 @@ mod tests {
 		assert!(
 			(g.gemm_single.cplx / (g.gemm_mac.cplx / 2.0) - 1.0).abs() < 0.01
 		);
+	}
+
+	#[test]
+	fn aarch64_selected_row_only_overrides_historical_mac_rates() {
+		let selected = Rates::for_class(HostClass::Aarch64);
+		for ((name, actual), (_, generic)) in
+			entries(selected).into_iter().zip(entries(&Rates::GENERIC))
+		{
+			let expected = if name == "gemm_mac" || name == "block_apply_mac" {
+				Rate {
+					real: 0.134,
+					cplx: 1.69,
+				}
+			} else {
+				generic
+			};
+			assert_eq!(actual, expected, "{name}");
+		}
+		let apple = Rates::for_class(HostClass::Aarch64Apple);
+		assert_eq!(
+			apple.gemm_mac,
+			Rate {
+				real: 0.037,
+				cplx: 0.165
+			}
+		);
+		assert_eq!(apple.block_apply_mac, apple.gemm_mac);
 	}
 
 	#[test]

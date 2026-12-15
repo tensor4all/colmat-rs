@@ -11,6 +11,15 @@ upstream `faer`.
   team-tiled calls share the dispatch; FCMA, x86 and no-std routes remain unchanged.
   [Design and verification limits](docs/worklogs/2026-12-14-split-complex-gemm.md).
 
+## Non-Apple aarch64 cost row (#261)
+
+- **EXPERIMENT (historical calibration)**: the non-Apple `Aarch64` row overrides
+  only GEMM/block-apply with the Cortex-A76 / Pi 5 rates from
+  [#261](https://github.com/tensor4all/colmat-rs/issues/261). 記録済み・未再測;
+  c64 is from the pre-#260 scalar complex kernel. Other rates and Apple rows
+  are unchanged. Single-RHS triangular cost bounds cover both matvec and GEMM.
+  [Decision and limits](docs/worklogs/2026-12-14-aarch64-cost-row-261.md).
+
 ## Pending: private-gemm 0.1.31 (clean upper vector state)
 
 - **EXPERIMENT (dependency)**: `t4a-private-gemm-x86` is bumped from `"0.1.30"` to `"0.1.31"`
@@ -216,10 +225,13 @@ upstream `faer`.
   [Design and verification scope](docs/worklogs/2026-11-17-polar.md).
 
 - EXPERIMENT: Sylvester and continuous Lyapunov solvers,
-  `linalg::evd::{sylvester, continuous_lyapunov}` (Bartels-Stewart; real input
-  uses the real Schur form; exact `*_scratch`, `Par::Seq`/`Par::Team`, no
-  allocation per call) on the kernels `sylvester_from_schur_{real,cplx}`, ports
-  of LAPACK 3.12.0 `?TRSYL` and `?TRSYL3` (f32/f64/c32/c64)
+  `linalg::evd::{sylvester, continuous_lyapunov, continuous_lyapunov_hermitian}`
+  (Bartels-Stewart; real input uses the real Schur form;
+  `continuous_lyapunov_hermitian` solves one triangle and mirrors it so
+  `X == X^H` bit for bit on Hermitian `Q`, with no `O(n^2)` check on `Q`; exact
+  `*_scratch`, `Par::Seq`/`Par::Team`, no allocation per call) on the kernels
+  `sylvester_from_schur_{real,cplx}`, ports of LAPACK 3.12.0 `?TRSYL` and
+  `?TRSYL3` (f32/f64/c32/c64)
   ([#325](https://github.com/tensor4all/colmat-rs/issues/325),
   [#327](https://github.com/tensor4all/colmat-rs/pull/327)). Evidence: the
   `sylvester` LAPACK validation family (S/D/C/ZSYL01, S/D/C/ZGET35, S/DGET32 and
