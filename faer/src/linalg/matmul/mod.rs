@@ -2053,6 +2053,19 @@ fn precondition<M: Shape, N: Shape, K: Shape>(
 ///   values in `acc` are not read)
 /// - `acc = acc + alpha * lhs * rhs` if `beta` is `Accum::Add`
 ///
+/// # Choosing the width
+/// An explicitly requested [`Par::Team`] is not downgraded: when no width pays, the product
+/// runs sequentially on the caller, but only after the team section has been entered and its
+/// dispatch paid. For a small product, passing [`Par::Seq`] yourself is cheaper.
+/// [tensor4all/colmat-rs#324](https://github.com/tensor4all/colmat-rs/issues/324) measured f64
+/// square column-major products with 8 unpinned participants and one section per call on three
+/// hosts (Zen 4, Zen 5, Coffee Lake). The team was slower below about `2mnk = 2e5` flops
+/// (`n` about 48) and faster above about `5e5` flops (`n >= 64`) on all three. With pinned
+/// participants the section costs more and the crossover moved to about `1e6` flops. The
+/// floor recorded there for callers: choose [`Par::Seq`] below `2e5` flops with unpinned
+/// participants, and below `1e6` flops with pinned ones. These are measurements on shared
+/// hosts, not a guarantee; measure your own shape on your own host where it matters.
+///
 /// # panics
 ///
 /// panics if the matrix dimensions are not compatible for matrix
@@ -2288,6 +2301,19 @@ pub fn mixed_matmul<
 ///   preexisting
 ///   values in `acc` are not read)
 /// - `acc = acc + alpha * lhs * rhs` if `beta` is `Accum::Add`
+///
+/// # Choosing the width
+/// An explicitly requested [`Par::Team`] is not downgraded: when no width pays, the product
+/// runs sequentially on the caller, but only after the team section has been entered and its
+/// dispatch paid. For a small product, passing [`Par::Seq`] yourself is cheaper.
+/// [tensor4all/colmat-rs#324](https://github.com/tensor4all/colmat-rs/issues/324) measured f64
+/// square column-major products with 8 unpinned participants and one section per call on three
+/// hosts (Zen 4, Zen 5, Coffee Lake). The team was slower below about `2mnk = 2e5` flops
+/// (`n` about 48) and faster above about `5e5` flops (`n >= 64`) on all three. With pinned
+/// participants the section costs more and the crossover moved to about `1e6` flops. The
+/// floor recorded there for callers: choose [`Par::Seq`] below `2e5` flops with unpinned
+/// participants, and below `1e6` flops with pinned ones. These are measurements on shared
+/// hosts, not a guarantee; measure your own shape on your own host where it matters.
 ///
 /// # panics
 ///

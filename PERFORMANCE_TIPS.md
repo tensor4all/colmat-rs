@@ -122,6 +122,36 @@ sizes are covered by [tensor4all/colmat-rs#259](https://github.com/tensor4all/co
 and [tensor4all/colmat-rs#83](https://github.com/tensor4all/colmat-rs/issues/83). The same note is in
 the rustdoc of `Mat::singular_values`; no dispatch, threshold or kernel changed for it.
 
+## A small product does not pay for a team
+
+The same lower end applies to a single product. `Par::Team` is an explicit request and colmat does not
+turn it into `Par::Seq`: the cost model chooses the width inside the team section, and when no width
+pays it runs the sequential kernel on the caller. By then the section has been entered and its
+dispatch paid, so for a small product a caller-side `Par::Seq` is strictly cheaper.
+[tensor4all/colmat-rs#324](https://github.com/tensor4all/colmat-rs/issues/324) measured it directly:
+f64, square column-major `matmul_with_conj_uninit`, 8 participants with `pin_participants(false)`, the
+team kept for the whole run with one `exec(8)` and one section per call, colmat 0.34.0 and threadteam
+0.6.0. Each cell is the median of five alternations, each one the median of 41 timed batches, and the
+range over three processes:
+
+| n | 2mnk | Zen 4 8945HS | Zen 5 9955HX | Coffee Lake i9-9900K |
+|---:|---:|---:|---:|---:|
+| 32 | 6.6e4 | 1.38-1.41 | 1.20-1.22 | 1.08-1.12 |
+| 48 | 2.2e5 | 0.99-1.04 | 1.24-1.47 | 0.98-1.04 |
+| 64 | 5.2e5 | 0.69-0.70 | 0.75-0.79 | 0.83-0.84 |
+| 96 | 1.8e6 | 0.40 | 0.46-0.48 | 0.25-0.31 |
+
+(`team/seq` time; below 1 the team wins.) An empty section cost 0.2-0.7 us unpinned. Pinning the
+participants raised it to 3.4-9.2 us and moved the crossover to about `1e6`-`1.4e6` flops.
+
+The decision recorded in that issue: no host-class table and no automatic downgrade inside colmat,
+because the parallel choice would then depend on a host class the caller cannot see. Consumers choose
+`Par::Seq` below `2e5` flops (`2mnk`) with unpinned participants and below `1e6` flops with pinned ones;
+above `5e5` the team won on all three hosts. The hosts were shared workstations (load about 1-4, no
+CPU set on two of them), so treat the floor as conservative guidance and measure your own shape where
+it matters. The same note is in the rustdoc of `matmul` and `matmul_with_conj`; no dispatch,
+threshold or kernel changed for it.
+
 ## A team member must start its job with a clean upper vector state
 
 The `t4a-private-gemm-x86` kernels are assembly that return without `vzeroupper`. Compiled code
