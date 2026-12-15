@@ -1226,7 +1226,18 @@ mod rank_update {
 		alpha: &T,
 		par: Par,
 	) {
-		match par {
+		// One section (a split of the columns); the unit is a destination element. Each element
+		// takes one multiply-add on a streamed column, so the matrix-vector rate stands in for
+		// it. It does not count the write-back, so it underestimates the time and the region
+		// stays serial a little longer rather than dispatching too early (colmat-rs#44).
+		let size = (*dst.nrows()).saturating_mul(*dst.ncols());
+		let width = crate::utils::cost::par_width::<T>(
+			&par,
+			size,
+			crate::utils::cost::rate::matvec(),
+			1,
+		);
+		crate::utils::thread::with_width(par, width, |par| match par {
 			Par::Seq => {
 				rank_update_imp(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha);
 			},
@@ -1255,7 +1266,7 @@ mod rank_update {
 					},
 				);
 			},
-		}
+		})
 	}
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
@@ -2382,6 +2393,34 @@ mod tests {
 	use crate::stats::prelude::*;
 	use crate::{assert, c32, c64, fx128};
 	use core::mem::MaybeUninit;
+	/// A `K == 1` product (the rank-one update) goes through the same width rule as the other
+	/// regions: a small one stays on the caller, a large one still dispatches, and both agree
+	/// with `Par::Seq` (colmat-rs#44).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn rank_one_product_runs_at_the_width_that_pays() {
+		use crate::utils::team::stats;
+		let _gate = crate::utils::team::team_turn();
+		crate::team::with_team(4, |mut team| {
+			for (n, dispatches) in [(8usize, false), (64, false), (2048, true)] {
+				let lhs = Mat::<f64>::from_fn(n, 1, |i, _| 1.0 + i as f64 * 1e-3);
+				let rhs = Mat::<f64>::from_fn(1, n, |_, j| 2.0 - j as f64 * 1e-3);
+				let mut seq = Mat::<f64>::zeros(n, n);
+				let mut par = Mat::<f64>::zeros(n, n);
+				matmul(&mut seq, Accum::Replace, &lhs, &rhs, 1.0, Par::Seq);
+				stats::enable(true);
+				let _ = stats::take();
+				matmul(&mut par, Accum::Replace, &lhs, &rhs, 1.0, team.reborrow());
+				stats::enable(false);
+				let s = stats::take();
+				let regions = s.run[2..].iter().sum::<usize>()
+					+ s.split[2..].iter().sum::<usize>()
+					+ s.width[2..].iter().sum::<usize>();
+				assert!((regions > 0) == dispatches, "n={n}: {s:?}");
+				assert!(seq == par, "n={n}: the team changed the product");
+			}
+		});
+	}
 	/// Below the flop floor `matmul` runs the sequential kernel whatever budget
 	/// the caller passes, above it the team splits the product into tiles, and above
 	/// `TILED_CEILING` it hands it to the kernel's own job grid: all three must compute
