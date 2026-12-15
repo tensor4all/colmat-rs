@@ -137,6 +137,7 @@ fn simd_cholesky_row_batch<'N, T: ComplexField, S: Simd>(
 					count += 1;
 				} else if sign == -1i8 && minus_small_or_positive {
 					diag = -&delta;
+					count += 1;
 				} else {
 					if small_or_negative && minus_small_or_positive {
 						if diag < zero() {
@@ -144,6 +145,7 @@ fn simd_cholesky_row_batch<'N, T: ComplexField, S: Simd>(
 						} else {
 							diag = delta.copy();
 						}
+						count += 1;
 					}
 				}
 			}
@@ -461,6 +463,7 @@ fn cholesky_fallback<T: ComplexField>(
 				count += 1;
 			} else if sign == -1i8 && minus_small_or_positive {
 				diag = -&delta;
+				count += 1;
 			} else {
 				if small_or_negative && minus_small_or_positive {
 					if diag < zero() {
@@ -468,6 +471,7 @@ fn cholesky_fallback<T: ComplexField>(
 					} else {
 						diag = delta.copy();
 					}
+					count += 1;
 				}
 			}
 		}
@@ -1119,6 +1123,42 @@ mod tests {
 	use crate::stats::prelude::*;
 	use crate::utils::approx::*;
 	use crate::{Mat, Row, assert, c64};
+	#[test]
+	fn test_ldlt_regularization_count() {
+		for signs in [Some(&[1i8, -1, 1][..]), None] {
+			let mut a =
+				mat![[0.25, 0.0, 0.0], [0.0, -0.25, 0.0], [0.0, 0.0, 2.0]];
+			let mut d = Row::zeros(3);
+			let count = cholesky_fallback(
+				a.as_mut(),
+				d.as_mut(),
+				false,
+				true,
+				1.0,
+				1.0,
+				signs,
+			)
+			.unwrap();
+			assert_eq!(d, row![1.0, -1.0, 2.0]);
+			assert_eq!(count, 2);
+
+			let mut a =
+				mat![[0.25, 0.0, 0.0], [0.0, -0.25, 0.0], [0.0, 0.0, 2.0]];
+			let mut d = Row::zeros(3);
+			let count = simd_cholesky::<f64>(
+				a.as_mut(),
+				d.as_mut(),
+				false,
+				true,
+				1.0,
+				1.0,
+				signs,
+			)
+			.unwrap();
+			assert_eq!(d, row![1.0, -1.0, 2.0]);
+			assert_eq!(count, 2);
+		}
+	}
 	#[test]
 	fn test_simd_cholesky() {
 		let rng = &mut StdRng::seed_from_u64(0);
