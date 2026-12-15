@@ -170,9 +170,9 @@ fn check(n: usize) -> bool {
 }
 
 fn main() {
-	// n = 3 takes the fallback leaf, whose diagonal is left unregularized.
-	// n = 40 and n = 100 take the blocked recursion: the wrong diagonal enters
-	// the panel solve, which divides by zero.
+	// On the recorded host, n = 3 and n = 40 take the fallback leaf and
+	// leave zero pivots in the factor. n = 100 takes the blocked path,
+	// where the panel solve divides by a zero diagonal entry.
 	let mut all_ok = true;
 	for n in [3usize, 40, 100] {
 		all_ok &= check(n);
