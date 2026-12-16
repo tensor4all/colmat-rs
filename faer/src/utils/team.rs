@@ -3628,8 +3628,9 @@ mod tests {
 	}
 
 	/// Every route that reaches the kernel on a team agrees with sequential: below
-	/// [`cost::TILED_CEILING`](crate::utils::cost::TILED_CEILING) the team cuts the product into tiles and above it the kernel runs its
-	/// own job grid (not an outside runtime, not a silent sequential call).
+	/// [`cost::TILED_CEILING`](crate::utils::cost::TILED_CEILING) the team cuts the product
+	/// into tiles and above it the kernel runs its own job grid (not an outside runtime, not a
+	/// silent sequential call).
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	#[test]
 	fn team_kernel_products_match_sequential_for_every_dtype() {
