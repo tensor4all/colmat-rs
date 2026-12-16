@@ -1627,11 +1627,7 @@ impl<T: ComplexField> FullPivLu<T> {
 	}
 
 	#[track_caller]
-	fn new_imp(
-		mut LU: Mat<T>,
-		mut par: Par<'_>,
-		stack: &mut MemStack,
-	) -> Self {
+	fn new_imp(mut LU: Mat<T>, mut par: Par<'_>, stack: &mut MemStack) -> Self {
 		let (m, n) = LU.shape();
 		let mut row_perm_fwd = vec![0usize; m];
 		let mut row_perm_bwd = vec![0usize; m];
@@ -1750,11 +1746,7 @@ impl<T: ComplexField> Qr<T> {
 	}
 
 	#[track_caller]
-	fn new_imp(
-		mut QR: Mat<T>,
-		mut par: Par<'_>,
-		stack: &mut MemStack,
-	) -> Self {
+	fn new_imp(mut QR: Mat<T>, mut par: Par<'_>, stack: &mut MemStack) -> Self {
 		let (m, n) = QR.shape();
 		let size = Ord::min(m, n);
 		let (block_size, params) = Self::qr_policy(m, n);
@@ -1882,11 +1874,7 @@ impl<T: ComplexField> ColPivQr<T> {
 	}
 
 	#[track_caller]
-	fn new_imp(
-		mut QR: Mat<T>,
-		mut par: Par<'_>,
-		stack: &mut MemStack,
-	) -> Self {
+	fn new_imp(mut QR: Mat<T>, mut par: Par<'_>, stack: &mut MemStack) -> Self {
 		let (m, n) = QR.shape();
 		let size = Ord::min(m, n);
 		let mut col_perm_fwd = vec![0usize; n];
@@ -2344,10 +2332,8 @@ impl<T: RealField> Eigen<T> {
 		par: Par<'_>,
 	) -> Result<Self, EvdError> {
 		assert!(A.nrows() == A.ncols());
-		let mut mem = MemBuffer::new(Self::new_from_real_scratch(
-			A.nrows(),
-			par.shape(),
-		));
+		let mut mem =
+			MemBuffer::new(Self::new_from_real_scratch(A.nrows(), par.shape()));
 		Self::new_from_real_with_scratch(A, par, MemStack::new(&mut mem))
 	}
 
@@ -2363,7 +2349,8 @@ impl<T: RealField> Eigen<T> {
 		let par_shape = par.shape();
 		let n = A.nrows();
 		assert!(stack.can_hold(Self::new_from_real_scratch(n, par_shape)));
-		let (mut U_real, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut U_real, stack) =
+			linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
 		let (mut S_re, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
 		let (mut S_im, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
 		let mut U_real = U_real.as_mat_mut();
@@ -2381,13 +2368,7 @@ impl<T: RealField> Eigen<T> {
 		)?;
 		let mut U = Mat::zeros(n, n);
 		let mut S = Diag::zeros(n);
-		real_to_cplx(
-			U.as_mut(),
-			S.as_mut(),
-			U_real.rb(),
-			S_re.rb(),
-			S_im.rb(),
-		);
+		real_to_cplx(U.as_mut(), S.as_mut(), U_real.rb(), S_re.rb(), S_im.rb());
 		Ok(Self { U, S })
 	}
 
@@ -2500,7 +2481,13 @@ impl<T: RealField> GeneralizedEigen<T> {
 			B.nrows() == n,
 			B.ncols() == n
 		));
-		Self::new_imp(A.canonical(), B.canonical(), Conj::get::<C>(), par, stack)
+		Self::new_imp(
+			A.canonical(),
+			B.canonical(),
+			Conj::get::<C>(),
+			par,
+			stack,
+		)
 	}
 
 	/// returns the generalized eigendecomposition of $(A, B)$
@@ -2540,9 +2527,12 @@ impl<T: RealField> GeneralizedEigen<T> {
 		));
 		let par_shape = par.shape();
 		assert!(stack.can_hold(Self::new_from_real_scratch(n, par_shape)));
-		let (mut A_work, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
-		let (mut B_work, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
-		let (mut U_real, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut A_work, stack) =
+			linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut B_work, stack) =
+			linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
+		let (mut U_real, stack) =
+			linalg::temp_mat_zeroed::<T, _, _>(n, n, stack);
 		let (mut S_re, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
 		let (mut S_im, stack) = linalg::temp_mat_zeroed::<T, _, _>(n, 1, stack);
 		let (mut S_b_real, stack) =

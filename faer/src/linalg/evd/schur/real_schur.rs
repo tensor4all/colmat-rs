@@ -3054,7 +3054,8 @@ pub fn lahqr<T: RealField>(
 					c,
 				);
 				apply_reflector3_to_cols(
-					a.rb_mut().get_mut(istart_m..Ord::min(i + 4, istop), i..i + 3),
+					a.rb_mut()
+						.get_mut(istart_m..Ord::min(i + 4, istop), i..i + 3),
 					c,
 				);
 				if let Some(z) = z.rb_mut() {
@@ -3067,7 +3068,8 @@ pub fn lahqr<T: RealField>(
 					c,
 				);
 				apply_reflector2_to_cols(
-					a.rb_mut().get_mut(istart_m..Ord::min(i + 3, istop), i..i + 2),
+					a.rb_mut()
+						.get_mut(istart_m..Ord::min(i + 3, istop), i..i + 2),
 					c,
 				);
 				if let Some(z) = z.rb_mut() {
@@ -3241,13 +3243,27 @@ mod tests {
 		let rng = &mut StdRng::seed_from_u64(285);
 		for n in [3, 4, 7, 16, 33, 64, 75] {
 			let h = Mat::from_fn(n, n, |i, j| {
-				if i <= j + 1 { rng.random::<f64>() - 0.5 } else { 0.0 }
+				if i <= j + 1 {
+					rng.random::<f64>() - 0.5
+				} else {
+					0.0
+				}
 			});
 			let mut q = Mat::<f64>::identity(n, n);
 			let mut t = h.clone();
 			let mut re = Col::<f64>::zeros(n);
 			let mut im = Col::<f64>::zeros(n);
-			assert!(lahqr(true, t.as_mut(), Some(q.as_mut()), re.as_mut(), im.as_mut(), 0, n) == 0);
+			assert!(
+				lahqr(
+					true,
+					t.as_mut(),
+					Some(q.as_mut()),
+					re.as_mut(),
+					im.as_mut(),
+					0,
+					n
+				) == 0
+			);
 			let approx_eq = CwiseMat(ApproxEq::<f64>::eps());
 			let h_reconstructed = &q * &t * q.transpose();
 			assert!(h ~ h_reconstructed);
@@ -3256,7 +3272,17 @@ mod tests {
 			let mut v = h.clone();
 			let mut re_v = Col::<f64>::zeros(n);
 			let mut im_v = Col::<f64>::zeros(n);
-			assert!(lahqr(false, v.as_mut(), None, re_v.as_mut(), im_v.as_mut(), 0, n) == 0);
+			assert!(
+				lahqr(
+					false,
+					v.as_mut(),
+					None,
+					re_v.as_mut(),
+					im_v.as_mut(),
+					0,
+					n
+				) == 0
+			);
 			for k in 0..n {
 				assert!(re_v[k].to_bits() == re[k].to_bits());
 				assert!(im_v[k].to_bits() == im[k].to_bits());

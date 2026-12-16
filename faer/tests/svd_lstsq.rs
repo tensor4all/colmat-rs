@@ -70,8 +70,7 @@ fn close_to<T: ComplexField>(a: MatRef<'_, T>, b: MatRef<'_, T>, scale: f64) {
 	let bound = eps::<T::Real>()
 		* from_f64::<T::Real>(
 			scale * 100.0 * a.nrows().max(a.ncols()).max(1) as f64,
-		)
-		* b.norm_l2().fmax(one::<T::Real>());
+		) * b.norm_l2().fmax(one::<T::Real>());
 	assert!(
 		error.is_finite() && error <= bound,
 		"error {error:?}, bound {bound:?}"

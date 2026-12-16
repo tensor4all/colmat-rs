@@ -14,8 +14,11 @@ use colmat::linalg::evd::{
 use colmat::{Mat, Par, Side, Spec, c64};
 
 fn rnd(seed: u64, i: usize, j: usize) -> f64 {
-	let k = seed.wrapping_add((i as u64).wrapping_mul(31)).wrapping_add(j as u64);
-	(k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+	let k = seed
+		.wrapping_add((i as u64).wrapping_mul(31))
+		.wrapping_add(j as u64);
+	(k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64 / (1u64 << 53) as f64
+		- 0.5
 }
 
 fn hermite_f64(n: usize) -> Mat<f64> {
@@ -251,7 +254,6 @@ fn in_place_failure_leaves_a_unchanged() {
 	check_failure_f64(Side::Lower);
 	check_failure_f64(Side::Upper);
 }
-
 
 fn check_upper_c64(n: usize) {
 	let a0 = hermite_c64(n);

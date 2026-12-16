@@ -520,7 +520,8 @@ fn llt_trailing_update<T: ComplexField>(
 ) -> usize {
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	if const { T::IS_NATIVE_F64 } && l.nrows() >= packed_syrk::MIN_ROWS {
-		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow()) {
+		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow())
+		{
 			return blocks;
 		}
 	}
@@ -537,6 +538,21 @@ fn llt_trailing_update<T: ComplexField>(
 	);
 	0
 }
+/// Whether a native `f64` LLT trailing update of at least `packed_syrk::MIN_ROWS` rows takes the
+/// packed 8x6 kernel on this host (the kernel crate's CPU gate). `false` wherever the route is not
+/// compiled. The LLT blocking default reads it (#257): the measured best block depends on which
+/// update runs.
+pub(crate) fn llt_packed_syrk_admitted() -> bool {
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	{
+		packed_syrk::admitted()
+	}
+	#[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+	{
+		false
+	}
+}
+
 /// The packed route of [`llt_trailing_update`].
 ///
 /// The route is chosen from the CPU and the shape only, never from `par`: a sequential call is one
@@ -1328,24 +1344,62 @@ mod llt_layout_tests {
 			.collect()
 	}
 
-	/// The `f64`/`c64` LLT blocks are 64 wide with 32-wide leaves (#192); `f32`/`c32` keep the
-	/// LDLT defaults.
+	/// The LLT default blocking per host class (#192, #257): 32/64 for `f64`/`c64` and the LDLT
+	/// defaults for `f32`/`c32` everywhere except AVX2-only `x86_64`, which gets 32/32 for all four
+	/// types, unless the `f64` update takes the packed kernel there (then 32/64). `auto` is the
+	/// table's row for this process.
 	#[test]
 	fn llt_default_blocking() {
-		let f64p = <LltParams as Auto<f64>>::auto();
-		let c64p = <LltParams as Auto<c64>>::auto();
-		let f32p = <LltParams as Auto<f32>>::auto();
-		let c32p = <LltParams as Auto<c32>>::auto();
+		use crate::linalg::cholesky::llt::factor::{LltDtype, llt_blocking};
+		use crate::utils::cost::HostClass;
 		let ldlt = <LdltParams as Auto<f32>>::auto();
-		assert!((f64p.recursion_threshold, f64p.block_size) == (32, 64));
-		assert!((c64p.recursion_threshold, c64p.block_size) == (32, 64));
+		let ldlt = (ldlt.recursion_threshold, ldlt.block_size);
+		assert!(ldlt == (64, 128));
+		for host in HostClass::ALL {
+			for packed in [false, true] {
+				let get = |d| llt_blocking(host, d, packed, ldlt);
+				assert!(get(LltDtype::Other) == ldlt, "{host:?}");
+				if host == HostClass::X86_64Avx2 {
+					let f64_want = if packed { (32, 64) } else { (32, 32) };
+					assert!(
+						get(LltDtype::F64) == f64_want,
+						"{host:?} {packed}"
+					);
+					for d in [LltDtype::C64, LltDtype::F32, LltDtype::C32] {
+						assert!(get(d) == (32, 32), "{host:?} {d:?} {packed}");
+					}
+				} else {
+					assert!(
+						get(LltDtype::F64) == (32, 64),
+						"{host:?} {packed}"
+					);
+					assert!(
+						get(LltDtype::C64) == (32, 64),
+						"{host:?} {packed}"
+					);
+					assert!(get(LltDtype::F32) == ldlt, "{host:?} {packed}");
+					assert!(get(LltDtype::C32) == ldlt, "{host:?} {packed}");
+				}
+			}
+		}
+		let host = HostClass::detect();
+		let packed = super::llt_packed_syrk_admitted();
+		let auto = |p: LltParams| (p.recursion_threshold, p.block_size);
 		assert!(
-			(f32p.recursion_threshold, f32p.block_size)
-				== (ldlt.recursion_threshold, ldlt.block_size)
+			auto(<LltParams as Auto<f64>>::auto())
+				== llt_blocking(host, LltDtype::F64, packed, ldlt)
 		);
 		assert!(
-			(c32p.recursion_threshold, c32p.block_size)
-				== (ldlt.recursion_threshold, ldlt.block_size)
+			auto(<LltParams as Auto<c64>>::auto())
+				== llt_blocking(host, LltDtype::C64, false, ldlt)
+		);
+		assert!(
+			auto(<LltParams as Auto<f32>>::auto())
+				== llt_blocking(host, LltDtype::F32, false, ldlt)
+		);
+		assert!(
+			auto(<LltParams as Auto<c32>>::auto())
+				== llt_blocking(host, LltDtype::C32, false, ldlt)
 		);
 	}
 
