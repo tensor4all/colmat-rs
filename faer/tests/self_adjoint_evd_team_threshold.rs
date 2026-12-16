@@ -1,14 +1,16 @@
-//! tensor4all/colmat-rs#165, increment 2: the auto `SelfAdjointEvdParams::recursion_threshold`
-//! is a function of the team. With two or more participants the tridiagonal solve enters the
-//! divide and conquer from n > 16 (the measured `recursion_threshold = 16` of the 2026-11-10 and
-//! 2026-11-12 records); without a team, or on a team of one, it stays the QR iteration below
-//! n = 128 as before. Any value the caller sets other than the auto one is used as given at every
-//! thread count, so `usize::MAX` still forces the QR iteration on a team.
+//! tensor4all/colmat-rs#165: the auto `SelfAdjointEvdParams::recursion_threshold` is a function
+//! of the scalar and the team. With two or more participants (increment 2), and at every thread
+//! count for a native `f32`/`f64` real part (the 2026-12-15 1T re-measurement on `b1c69be4`:
+//! `thr = 16` at 0.96-1.01x MKL `dsyevd` at n = 64..128, against 1.52-1.69x for the QR default),
+//! the tridiagonal solve enters the divide and conquer from n > 16. A non-native real type without
+//! a team, or on a team of one, stays the QR iteration below n = 128. Any value the caller sets
+//! other than the auto one is used as given at every thread count, so `usize::MAX` still forces
+//! the QR iteration.
 //!
 //! The bit-for-bit comparison is what observes the path: at a fixed thread count each path is
 //! deterministic, and the QR iteration and the divide and conquer give different bits for the
-//! same input. Before this change, the auto call on a team ran the QR iteration at n = 64 and
-//! n = 128, so it matched `usize::MAX` and not `16`.
+//! same input. Before increment 2, the auto call on a team ran the QR iteration at n = 64 and
+//! n = 128, so it matched `usize::MAX` and not `16`; before the 1T change, so did `Par::Seq`.
 #![cfg(all(feature = "std", feature = "threadteam"))]
 use colmat::dyn_stack::{MemBuffer, MemStack};
 use colmat::linalg::evd::{
@@ -159,16 +161,27 @@ fn residual_ok<T: ComplexField>(a: MatRef<'_, T>, s: &[T], u: &[T]) -> bool {
 fn check<T: ComplexField>(n: usize, make: &dyn Fn(f64, f64) -> T) {
 	let a = hermitian::<T>(n, make);
 	let a = a.as_ref();
-	// one thread: the auto threshold is the QR iteration below 128 (unchanged)
+	// one thread: every scalar here has a native real part, so the auto threshold is the divide
+	// and conquer from 16, not the QR iteration
 	let seq_auto = dense::<T>(a, Par::Seq, None);
+	let seq_dc = dense::<T>(a, Par::Seq, Some(16));
 	let seq_qr = dense::<T>(a, Par::Seq, Some(usize::MAX));
-	if n < 128 {
-		assert!(
-			same_bits(&seq_auto.0, &seq_qr.0)
-				&& same_bits(&seq_auto.1, &seq_qr.1),
-			"n = {n}: Par::Seq auto is not the QR path"
-		);
-	}
+	assert!(
+		same_bits(&seq_auto.0, &seq_dc.0) && same_bits(&seq_auto.1, &seq_dc.1),
+		"n = {n}: Par::Seq auto is not the divide and conquer from 16"
+	);
+	assert!(
+		!same_bits(&seq_qr.1, &seq_dc.1),
+		"n = {n}: Par::Seq, the two paths are not told apart"
+	);
+	assert!(
+		residual_ok(a, &seq_auto.0, &seq_auto.1),
+		"n = {n}: Par::Seq residual"
+	);
+	assert!(
+		residual_ok(a, &seq_qr.0, &seq_qr.1),
+		"n = {n}: Par::Seq, an explicit usize::MAX still solves"
+	);
 	// a team of one is one thread
 	colmat::team::with_team(1, |par| {
 		let one_auto = dense::<T>(a, par, None);
@@ -223,7 +236,7 @@ fn check<T: ComplexField>(n: usize, make: &dyn Fn(f64, f64) -> T) {
 }
 
 #[test]
-fn auto_threshold_takes_divide_and_conquer_on_a_team() {
+fn auto_threshold_takes_divide_and_conquer_for_native_scalars() {
 	for n in [64, 128] {
 		check::<f64>(n, &|re, _| re);
 		check::<c64>(n, &|re, im| c64::new(re, im));

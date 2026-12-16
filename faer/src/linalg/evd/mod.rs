@@ -125,10 +125,11 @@ pub struct SelfAdjointEvdParams {
 	pub tridiag: TridiagParams,
 	/// threshold at which the implementation should stop recursing
 	///
-	/// the auto value (128) depends on the team: with two or more participants the
-	/// divide-and-conquer is entered from `n > 16` instead, and without a team, or on a team of
-	/// one, the QR iteration runs below 128 as before (tensor4all/colmat-rs#165). Any other
-	/// value is used as given at every thread count.
+	/// the auto value (128) depends on the scalar and the team: for a native `f32`/`f64` real
+	/// part (so also `c32`/`c64`), and for any scalar on a team of two or more participants, the
+	/// divide-and-conquer is entered from `n > 16` instead; otherwise (a non-native real type
+	/// without a team, or on a team of one) the QR iteration runs below 128 as before
+	/// (tensor4all/colmat-rs#165). Any other value is used as given at every thread count.
 	pub recursion_threshold: usize,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
@@ -171,24 +172,37 @@ impl<T: ComplexField> Auto<T> for SelfAdjointEvdParams {
 		}
 	}
 }
-/// The auto [`SelfAdjointEvdParams::recursion_threshold`]: the threshold without a team.
+/// The auto [`SelfAdjointEvdParams::recursion_threshold`]: the threshold for a non-native real
+/// type without a team.
 const AUTO_RECURSION_THRESHOLD: usize = 128;
-/// The threshold the auto value stands for on a team of two or more.
+/// The threshold the auto value stands for on a team of two or more, and at any thread count
+/// for a native `f32`/`f64` real part.
 ///
 /// It is the `recursion_threshold = 16` of the 2026-11-10 and 2026-11-12 records
 /// (`docs/worklogs/2026-11-1{0,2}-eigh-vs-mkl-*.md`, tables C and A): at n = 64..128 it takes
 /// 13-32% off the call at 8T, and at 2T and 4T it is not slower than the QR iteration, which
-/// takes no `Par` and so runs on one participant whatever the team. At 1T it is -5% to +9%
-/// against QR depending on the host and the size, so a sequential call keeps 128.
+/// takes no `Par` and so runs on one participant whatever the team. At 1T it was -5% to +9%
+/// against QR before the SIMD secular solver and repair (2026-12-03 record); after them, the
+/// 2026-12-15 1T re-measurement on `b1c69be4` (tensor4all/colmat-rs#165) puts `thr = 16` at
+/// 0.96-1.01x MKL `dsyevd` at n = 64/96/128 against 1.52-1.69x for the QR default, and 0.91x
+/// against 1.22x at n = 256 (the D&C's leaf size). That solver is native `f32`/`f64` only, so a
+/// non-native real type keeps 128 on one thread.
 const TEAM_RECURSION_THRESHOLD: usize = 16;
-/// The threshold the tridiagonal solve uses for `params` on `degree` participants: the auto
-/// value is a function of the team (tensor4all/colmat-rs#165), every other value is used as is.
+/// The threshold the tridiagonal solve uses for `params` on `degree` participants and real
+/// type `R`: the auto value is a function of the scalar and the team
+/// (tensor4all/colmat-rs#165), every other value is used as is.
 ///
 /// Below it the solve is the QR iteration; from it, the divide-and-conquer, which also takes it
 /// as the size of its QR leaves. The scratch query asks with the [`ParShape`]'s degree and the
 /// call with the [`Par`]'s, so the two agree when the shape is the call's.
-fn tridiag_evd_threshold(recursion_threshold: usize, degree: usize) -> usize {
-	if recursion_threshold == AUTO_RECURSION_THRESHOLD && degree >= 2 {
+fn tridiag_evd_threshold<R: RealField>(
+	recursion_threshold: usize,
+	degree: usize,
+) -> usize {
+	let native = const { R::IS_NATIVE_F64 || R::IS_NATIVE_F32 };
+	if recursion_threshold == AUTO_RECURSION_THRESHOLD
+		&& (degree >= 2 || native)
+	{
 		TEAM_RECURSION_THRESHOLD
 	} else {
 		recursion_threshold
@@ -246,7 +260,7 @@ pub fn self_adjoint_evd_scratch<T: ComplexField>(
 		// the column-major stand-in for a row-major `u`
 		temp_mat_scratch::<T>(n, n),
 		StackReq::any_of(&[
-			if n < tridiag_evd_threshold(params.recursion_threshold, par.degree()) {
+			if n < tridiag_evd_threshold::<T::Real>(params.recursion_threshold, par.degree()) {
 				// one QR sweep's rotations
 				temp_mat_scratch::<T::Real>(n, 2)
 			} else {
@@ -289,7 +303,7 @@ pub fn tridiagonal_self_adjoint_evd_scratch<T: ComplexField>(
 		} else {
 			temp_mat_scratch::<T::Real>(n, if T::IS_REAL { 0 } else { n }).and(
 				temp_mat_scratch::<T>(n, 1).or(
-					if n < tridiag_evd_threshold(
+					if n < tridiag_evd_threshold::<T::Real>(
 						params.recursion_threshold,
 						par.degree(),
 					) {
@@ -375,8 +389,10 @@ pub fn tridiagonal_self_adjoint_evd<T: ComplexField>(
 	} else {
 		u_real.rb_mut()
 	};
-	let threshold =
-		tridiag_evd_threshold(params.recursion_threshold, par.degree());
+	let threshold = tridiag_evd_threshold::<T::Real>(
+		params.recursion_threshold,
+		par.degree(),
+	);
 	if n < threshold {
 		let (mut rot, _) =
 			unsafe { temp_mat_uninit::<T::Real, _, _>(n, 2, stack) };
@@ -608,8 +624,10 @@ pub fn self_adjoint_evd<T: ComplexField>(
 	} else {
 		u_real.rb_mut()
 	};
-	let threshold =
-		tridiag_evd_threshold(params.recursion_threshold, par.degree());
+	let threshold = tridiag_evd_threshold::<T::Real>(
+		params.recursion_threshold,
+		par.degree(),
+	);
 	let solved = if n < threshold {
 		let (mut rot, _) =
 			unsafe { temp_mat_uninit::<T::Real, _, _>(n, 2, stack) };
