@@ -1261,7 +1261,7 @@ mod tests {
 				&mut ci_rm,
 				rm_strides(m, n, flipped),
 			);
-			// bit for bit where the copy is taken; the square shapes below 128 go
+			// bit for bit where the copy is taken; the square shapes up to 128 go
 			// through the transpose dual instead, the complex products in another
 			// order. The dual breaks a magnitude tie by the smallest row first, the
 			// column-major search by the smallest column (`lu_in_place`, "Pivot

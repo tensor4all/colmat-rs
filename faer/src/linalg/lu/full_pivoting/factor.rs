@@ -1,5 +1,5 @@
 use crate::internal_prelude::*;
-use crate::perm::swap_cols_idx;
+use crate::perm::{swap_cols_idx, swap_rows_idx};
 use crate::utils::cost::{ParThreshold, rate};
 use crate::utils::thread::par_split_indices;
 use crate::utils::thread::with_width;
@@ -62,6 +62,49 @@ fn best_score_2d<T: ComplexField, S: Simd>(
 		simd.iselect(is_better, row, best_row),
 		simd.iselect(is_better, col, best_col),
 	)
+}
+/// [`reduce_2d`] over several accumulators: the largest score of all their lanes, and among the
+/// lanes that hold it the smallest column, then the smallest row.
+#[inline(always)]
+fn reduce_2d_acc<T: ComplexField, S: Simd, const B: usize>(
+	simd: &SimdCtx<T, S>,
+	best_values: &[RealReg<T::SimdVec<S>>; B],
+	best_row: &[T::SimdIndex<S>; B],
+	best_col: &[T::SimdIndex<S>; B],
+) -> (usize, usize, Real<T>) {
+	let mut best_val = simd.reduce_max_real(best_values[0]);
+	for v in &best_values[1..] {
+		let v = simd.reduce_max_real(*v);
+		if v > best_val {
+			best_val = v;
+		}
+	}
+	let best_val_splat = simd.splat_real(&best_val);
+	let sentinel = simd.isplat(T::Index::truncate(usize::MAX));
+	let mut best: Option<(usize, usize)> = None;
+	for a in 0..B {
+		let is_best = (**simd).ge(best_values[a], best_val_splat);
+		let rows_tied = simd.iselect(is_best, best_row[a], sentinel);
+		let cols_tied = simd.iselect(is_best, best_col[a], sentinel);
+		let row_lanes = bytemuck::cast_slice::<T::SimdIndex<S>, T::Index>(
+			core::slice::from_ref(&rows_tied),
+		);
+		let col_lanes = bytemuck::cast_slice::<T::SimdIndex<S>, T::Index>(
+			core::slice::from_ref(&cols_tied),
+		);
+		let sentinel = T::Index::truncate(usize::MAX).zx();
+		for lane in 0..row_lanes.len() {
+			let (row, col) = (row_lanes[lane].zx(), col_lanes[lane].zx());
+			if row == sentinel || col == sentinel {
+				continue;
+			}
+			if best.is_none_or(|(brow, bcol)| (col, row) < (bcol, brow)) {
+				best = Some((row, col));
+			}
+		}
+	}
+	let (best_row, best_col) = best.expect("the maximum is held by some lane");
+	(best_row, best_col, best_val)
 }
 #[inline(always)]
 fn reduce_2d<T: ComplexField, S: Simd>(
@@ -136,13 +179,14 @@ fn best_in_col_simd<'M, T: ComplexField, S: Simd>(
 		best_score(&simd, best_val[2], best_idx[2], best_val[3], best_idx[3]);
 	best_score(&simd, best_val0, best_idx0, best_val2, best_idx2)
 }
+#[allow(clippy::type_complexity)] // one register pair per accumulator
 #[inline(always)]
 fn update_and_best_in_col_simd<'M, T: ComplexField, S: Simd>(
 	simd: SimdCtx<'M, T, S>,
 	data: ColMut<'_, T, Dim<'M>, ContiguousFwd>,
 	lhs: ColRef<'_, T, Dim<'M>, ContiguousFwd>,
 	rhs: T,
-) -> (RealReg<T::SimdVec<S>>, T::SimdIndex<S>) {
+) -> ([RealReg<T::SimdVec<S>>; 3], [T::SimdIndex<S>; 3]) {
 	let mut data = data;
 	let iota = T::simd_iota(&simd.0);
 	let lane_count =
@@ -168,11 +212,7 @@ fn update_and_best_in_col_simd<'M, T: ComplexField, S: Simd>(
 		idx = simd.iadd(idx, inc);
 	});
 	let _ = idx;
-
-	let (best_val0, best_idx0) =
-		best_score(&simd, best_val[0], best_idx[0], best_val[1], best_idx[1]);
-	let (best_val2, best_idx2) = (best_val[2], best_idx[2]);
-	best_score(&simd, best_val0, best_idx0, best_val2, best_idx2)
+	(best_val, best_idx)
 }
 #[inline(always)]
 fn best_in_mat_simd<T: ComplexField>(
@@ -254,11 +294,17 @@ fn update_and_best_in_mat_simd<T: ComplexField>(
 			let N = data.ncols();
 			let simd =
 				SimdCtx::<'_, T, S>::new_align(T::simd_ctx(simd), M, align);
-			let mut best_row = simd.isplat(T::Index::truncate(0));
-			let mut best_col = simd.isplat(T::Index::truncate(0));
+			// One running best per accumulator of the column kernel, merged with the row and
+			// column tie-break once per step in `reduce_2d_acc` rather than twice per column
+			// (tensor4all/colmat-rs#316). Within one accumulator the columns arrive in order and
+			// a column's rows in increasing order, so the strict comparison keeps the smallest
+			// (column, row) of equal scores in each lane, and the final merge picks the smallest
+			// over the lanes: the pivot is the scalar search's.
+			let mut best_row = [simd.isplat(T::Index::truncate(0)); 3];
+			let mut best_col = [simd.isplat(T::Index::truncate(0)); 3];
 			#[allow(clippy::needless_borrows_for_generic_args)]
 			// `ByRef` covers `T` and `&T`; the borrow is the type hint
-			let mut best_val = simd.splat_real(&zero());
+			let mut best_val = [simd.splat_real(&zero()); 3];
 			let mut data = data;
 			// the pivot row's part of column `j`: swapped and scaled one column ahead of the
 			// column's update, while the matrix is being streamed anyway, rather than in a strided
@@ -286,17 +332,20 @@ fn update_and_best_in_mat_simd<T: ComplexField>(
 				let data = data.rb_mut().col_mut(j);
 				let (best_val_j, best_row_j) =
 					update_and_best_in_col_simd(simd, data, lhs, rhs);
-				(best_val, best_row, best_col) = best_score_2d(
-					&simd,
-					best_val,
-					best_row,
-					best_col,
-					best_val_j,
-					best_row_j,
-					simd.isplat(T::Index::truncate(*j)),
-				);
+				let col = simd.isplat(T::Index::truncate(*j));
+				for a in 0..3 {
+					(best_val[a], best_row[a], best_col[a]) = best_score_2d(
+						&simd,
+						best_val[a],
+						best_row[a],
+						best_col[a],
+						best_val_j[a],
+						best_row_j[a],
+						col,
+					);
+				}
 			}
-			reduce_2d(&simd, best_val, best_row, best_col)
+			reduce_2d_acc(&simd, &best_val, &best_row, &best_col)
 		}
 	}
 	with_dim!(M, data.nrows());
@@ -405,6 +454,15 @@ fn swap_two<T: ComplexField>(col: ColMut<'_, T>, a: usize, b: usize) {
 	col[a] = col[b].copy();
 	col[b] = t;
 }
+/// Matrices whose longer side is at most this swap whole rows at each pivot instead of deferring
+/// the swap ([`lu_in_place_unblocked`]): the sizes at which #234 measured the deferred scheme's
+/// fixed cost (`n = 32`: 1.05-1.16x, `n = 64`: 1.04x).
+const EAGER_SWAP_MAX: usize = 64;
+/// Whether an `m x n` factorization swaps whole rows at each pivot (see [`EAGER_SWAP_MAX`]).
+#[inline]
+fn eager_row_swaps(m: usize, n: usize) -> bool {
+	Ord::max(m, n) <= EAGER_SWAP_MAX
+}
 fn lu_in_place_unblocked<T: ComplexField>(
 	A: MatMut<'_, T>,
 	row_trans: &mut [usize],
@@ -442,6 +500,13 @@ fn lu_in_place_unblocked<T: ComplexField>(
 		par = Par::Seq;
 	}
 	let mut A = A;
+	// A small matrix swaps whole rows when the pivot is taken, as upstream does: up to
+	// `EAGER_SWAP_MAX` the strided row costs a few lines that stay in L1, and the deferred
+	// scheme's per-column swap in the update and its cleanup pass are a fixed cost per step that
+	// the `O((m - k) (n - k))` update does not hide (tensor4all/colmat-rs#316). The factors, the
+	// pivots and the transposition count are the same either way: only where the swapped entries
+	// travel through the loop differs.
+	let eager = eager_row_swaps(m, n);
 	let (mut max_row, mut max_col, mut max_score) = best_in_matrix(A.rb());
 	for k in 0..Ord::min(m, n) {
 		// The stop of the rank truncation: `max_rank` pivots accepted, or the next pivot (the
@@ -491,7 +556,11 @@ fn lu_in_place_unblocked<T: ComplexField>(
 			n_trans += 1;
 		}
 		if max_row != k {
-			swap_two(A.rb_mut().col_mut(k), k, max_row);
+			if eager {
+				swap_rows_idx(A.rb_mut(), k, max_row);
+			} else {
+				swap_two(A.rb_mut().col_mut(k), k, max_row);
+			}
 			n_trans += 1;
 		}
 		let inv = &A[(k, k)].recip();
@@ -501,14 +570,14 @@ fn lu_in_place_unblocked<T: ComplexField>(
 			}
 		}
 		let pivot = PivotRow {
-			swap_with: (max_row != k).then(|| max_row - k - 1),
+			swap_with: (!eager && max_row != k).then(|| max_row - k - 1),
 			scale: transpose.then_some(inv),
 		};
 		if k + 1 == Ord::min(m, n) {
 			// no trailing block (the last step of a square or a short-side matrix): the columns
 			// past the pivot, if any, take the swap and the scaling here
 			for j in k + 1..n {
-				if max_row != k {
+				if !eager && max_row != k {
 					swap_two(A.rb_mut().col_mut(j), k, max_row);
 				}
 				if transpose {
@@ -519,12 +588,17 @@ fn lu_in_place_unblocked<T: ComplexField>(
 		}
 		// One section per step (the fused rank-one update and pivot search over column
 		// blocks); the unit is an element of the trailing block.
-		let width = params.par_threshold.region_width::<T>(
-			&par,
-			(m - k - 1) * (n - k - 1),
-			rate::lu_full_pivot(),
-			1,
-		);
+		// one thread skips the cost model: it would answer 1, after reading the rate table
+		let width = if par.degree() < 2 {
+			1
+		} else {
+			params.par_threshold.region_width::<T>(
+				&par,
+				(m - k - 1) * (n - k - 1),
+				rate::lu_full_pivot(),
+				1,
+			)
+		};
 		let (_, A01, A10, mut A11) = A.rb_mut().split_at_mut(k + 1, k + 1);
 		let lhs = A10.col(k);
 		let mut top = A01.row_mut(k);
@@ -613,7 +687,7 @@ fn lu_in_place_unblocked<T: ComplexField>(
 			}
 		}
 	};
-	if steps > 1 {
+	if !eager && steps > 1 {
 		let L = A.rb_mut().get_mut(.., ..steps - 1);
 		let width = params.par_threshold.region_width::<T>(
 			&par,
@@ -720,7 +794,7 @@ pub fn lu_in_place_scratch<I: Index, T: ComplexField>(
 /// column-major copy rather than in place.
 ///
 /// The copy is [`linalg::row_major_copy_pays`]'s (no unit row stride, tall or
-/// square, at least `64 * 64` elements), less one layout: a square matrix below
+/// square, at least `64 * 64` elements), less one layout: a square matrix up to
 /// `128` whose rows are contiguous (`col_stride == 1`, any row stride, so a
 /// padded or reversed row-major view counts). That one goes through the
 /// transpose dual (`lu_in_place_unblocked(.., transpose = true)`), whose fused
@@ -733,10 +807,13 @@ pub fn lu_in_place_scratch<I: Index, T: ComplexField>(
 /// through the dual on Apple M5 Max, 1.32x and 1.03x on Zen 5. The dual was
 /// timed at `64`, `80`, `96`, `112`, `120` and `127` on M5 and at `64` and `96`
 /// on Zen 5; the sizes in between are taken on the strength of their
-/// neighbours. From `128` up the dual's row scaling `A[(k, j)] *= inv` walks a
+/// neighbours. `128` itself was moved to the dual by tensor4all/colmat-rs#316:
+/// through the copy it was 1.11-1.19x upstream faer's time on M5 (`f64`/`f32`,
+/// one thread) and 1.32x on the Zen 5 page (`f32`), through the dual 0.92-0.97x.
+/// Above `128` the dual's row scaling `A[(k, j)] *= inv` walks a
 /// strided row every step, one cache line per element, and the dual leaves the
 /// 1.05x band on at least one machine: 1.09x at `512` and `1024` on four
-/// threads (M5), 1.11x at `128` and 1.08-1.27x from `256` on Zen 5 (the scaling
+/// threads (M5), 1.08-1.27x from `256` on Zen 5 (the scaling
 /// alone goes from 0.22 to 3.26 ms at `1024`, one thread). On a tall matrix the
 /// dual also makes the long swap strided and the trailing block wide
 /// (1.4-2.1x), and off the square it leaves the band early (`80 x 64`: 1.06x),
@@ -752,7 +829,7 @@ pub(crate) fn row_major_takes_the_copy(
 		&& nrows >= ncols
 		&& ncols > 1
 		&& linalg::row_major_copy_pays(nrows, ncols)
-		&& !(col_stride == 1 && nrows == ncols && ncols < 128)
+		&& !(col_stride == 1 && nrows == ncols && ncols <= 128)
 }
 /// `perf-warn`: whether neither stride walks a line, i.e. the input is neither
 /// column-major (`row_stride` 1) nor row-major (`col_stride` 1). Both preferred
@@ -784,7 +861,7 @@ pub struct FullPivLuInfo {
 ///
 /// 1. If `row_major_takes_the_copy` holds (in this module's source: `|row
 ///    stride| != 1`, tall or square, at least `64 * 64` elements, not a square
-///    matrix below `128` with `col_stride == 1`), the input is copied to
+///    matrix up to `128` with `col_stride == 1`), the input is copied to
 ///    column-major and the copy is searched as it is.
 /// 2. Otherwise the input itself is searched as it is when `|row_stride| <
 ///    |col_stride|`, and its transpose is searched when `|row_stride| >=
@@ -795,7 +872,7 @@ pub struct FullPivLuInfo {
 /// remaining block at that step (positions after the earlier swaps), on the SIMD
 /// search as on the scalar one. So a column-major input, or a row-major one that
 /// is copied, breaks a tie by column first, and a row-major input that is not
-/// copied (a square one below `128`, a wide one, one below `64 * 64` elements)
+/// copied (a square one up to `128`, a wide one, one below `64 * 64` elements)
 /// breaks it by row first.
 ///
 /// For a **complex** `T` the index order among tied entries is not part of the
