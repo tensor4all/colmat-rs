@@ -621,6 +621,11 @@ fn bidiag_blocked_panel<T: ComplexField>(
 	}
 }
 
+#[cfg(test)]
+std::thread_local! {
+	/// recomputed products of this thread, for the test that pins when the fused one is kept
+	static FINISH_RECOMPUTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 /// Finish the speculative unnormalized product with this reflector's own scale. An
 /// amplifying scale can expose products already lost to underflow; a non-finite
 /// accumulator can have overflowed before normalization. Recompute those products
@@ -634,11 +639,6 @@ fn bidiag_blocked_panel<T: ComplexField>(
 /// reflected row of norm below one, about nine steps in ten of a values-only SVD of a matrix with
 /// entries in `[-0.5, 0.5]` at `n = 1024` -- and the unconditional recompute it used to trigger
 /// was a second pass over the trailing block in each of them (tensor4all/colmat-rs#259).
-#[cfg(test)]
-std::thread_local! {
-	/// recomputed products of this thread, for the test that pins when the fused one is kept
-	static FINISH_RECOMPUTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
 fn bidiag_panel_finish_product<T: ComplexField>(
 	B: MatRef<'_, T>,
 	w: ColRef<'_, T>,
@@ -663,7 +663,8 @@ fn bidiag_panel_finish_product<T: ComplexField>(
 		let floor = s_abs
 			* from_f64::<T::Real>(4.0 * B.ncols() as f64)
 			* min_positive::<T::Real>();
-		recompute = !(max >= floor);
+		// `max` is finite here: a non-finite entry has already asked for the recompute
+		recompute = max < floor;
 	}
 	#[cfg(test)]
 	if recompute {

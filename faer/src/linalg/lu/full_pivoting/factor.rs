@@ -179,6 +179,7 @@ fn best_in_col_simd<'M, T: ComplexField, S: Simd>(
 		best_score(&simd, best_val[2], best_idx[2], best_val[3], best_idx[3]);
 	best_score(&simd, best_val0, best_idx0, best_val2, best_idx2)
 }
+#[allow(clippy::type_complexity)] // one register pair per accumulator
 #[inline(always)]
 fn update_and_best_in_col_simd<'M, T: ComplexField, S: Simd>(
 	simd: SimdCtx<'M, T, S>,
