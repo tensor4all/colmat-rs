@@ -9,8 +9,9 @@ No code path, cost rate, or hardware measurement is changed by this note.
   BLAS/LAPACK provider features (`src-openblas`, `src-accelerate`, `src-netlib`, the MKL variants,
   `provider-inject`), and close the Apple Silicon GEMM gap inside colmat with an SME path that fits
   the `threadteam` budget model.
-- `threadteam` and colmat follow a caller-owned budget: a kernel receives an `Exec` with `k` slots
-  and uses that many. A vendor BLAS manages its own threads instead (process-wide
+- `threadteam` and colmat follow a caller-owned budget: a kernel receives an `Exec` with up to `k`
+  slots and dispatches on at most that many (it may use fewer when a narrower width pays). A vendor
+  BLAS manages its own threads instead (process-wide
   `VECLIB_MAXIMUM_THREADS`; Accelerate `BLASSetThreading` is single/multi only on macOS 15+; #87
   observed Accelerate single-threaded on M5 Max with `VECLIB_MAXIMUM_THREADS` having no effect).
   Every provider feature also multiplies the test matrix and thread-count semantics.
@@ -73,13 +74,14 @@ workers are assigned non-SME (NEON or other) work. Affinity and the unit-to-work
 explicit in the plan, even where macOS can only request QoS rather than pin. Measurements log both
 `threads` and `sme_units`.
 
-### 2. SME microkernels in colmat
+### 2. SME kernel integration (existing `t4a-gemm` path)
 
-- Write microkernels with inline asm: each kernel enters and leaves streaming mode itself
-  (`smstart` / `smstop` inside the kernel), because Rust has no streaming-SVE ABI.
-- Start with f64 and c64 (via real decomposition), then f32.
-- Keep NEON kernels as the fallback, and use them for small sizes where streaming-mode entry and
-  packing overhead dominate.
+The SME microkernels already live in `t4a-gemm` and are reached through colmat's `gemm`
+dependency when `std` enables `gemm/apple-sme` (#274 verified reachability for f32, f64, c32 and
+c64). Do not add a second SME microkernel implementation in colmat. Kernel improvements stay in
+`t4a-gemm` with the existing NEON fallback and the small-size NEON/SME crossover decided by
+measurement; Rust has no streaming-SVE ABI, so any streaming-mode entry/exit lives in the kernel
+implementation there.
 
 ### 3. Split the budget inside GEMM: SME issuers plus NEON workers
 
@@ -94,8 +96,9 @@ A GEMM given budget `(k, u)` where `k` is `threads` and `u` is `sme_units`:
   the unit dominates and NEON may add only a small fraction; for f64 and c64 the NEON share is
   larger.
 
-This keeps the `threadteam` contract (`k` worker slots in, `k` slots used) and adds `u` as a
-separate capacity resource, so callers need not know about SME.
+This keeps the `threadteam` caller-owned budget (at most `k` worker slots used, commonly fewer when
+a narrower width pays) and adds `u` as a separate capacity resource, so callers need not know about
+SME.
 
 ### 4. Tolerate the missing affinity
 

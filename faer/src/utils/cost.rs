@@ -1224,11 +1224,10 @@ pub(crate) const TILED_CEILING: Duration = Duration::from_millis(8);
 /// kernel's whole-product job grid enough row bands to cover the team, so even a product above
 /// [`TILED_CEILING`] takes the tile route and runs one sequential kernel call per output tile.
 ///
-/// The cap is the measured 128-row boundary of the tall-skinny column-slab work: at eight
-/// threads `M x 240 x 4096` won at `M = 16, 64, 128`, `256^3` gained only 1.18x at best, and
-/// `512^3` and `4096x64x64` lost (`docs/worklogs/2026-11-11-faer-71-tall-skinny-reslab.md`).
-/// It bounds the kernel's own row tiling, which this crate cannot see, rather than a cost
-/// model constant, so it is kept beside the tile-route ceiling it overrides.
+/// The cap is the inherited 128-row cap of the tall-skinny column-slab work recorded in
+/// `docs/worklogs/2026-11-11-faer-71-tall-skinny-reslab.md` (the destination above that cap in
+/// that record saw no slab). It is not re-measured on current main, so treat it as an inherited
+/// heuristic bounding the kernel's row tiling, which this crate cannot see.
 pub(crate) const SHORT_DESTINATION_MAX_ROWS: usize = 128;
 
 /// Whether a team product with an `m x n` destination and `estimate` serial time takes the

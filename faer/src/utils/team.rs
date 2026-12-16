@@ -3627,6 +3627,53 @@ mod tests {
 		.expect("a team token");
 	}
 
+	/// A short destination (`m <= SHORT_DESTINATION_MAX_ROWS`) takes the tile route even when
+	/// its serial estimate is above `cost::TILED_CEILING`; one row taller takes the kernel grid.
+	/// The synthetic rate makes the estimate exceed the ceiling with tiny operands.
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn short_destination_above_the_ceiling_takes_the_tile_route() {
+		if super::kernel::available::<f64>().is_none() {
+			return;
+		}
+		for (m, tiled) in [(128usize, true), (129usize, false)] {
+			let (n, k) = (8usize, 4usize);
+			let lhs = Mat::<f64>::from_fn(m, k, |i, j| (i + j) as f64 * 0.01);
+			let rhs = Mat::<f64>::from_fn(k, n, |i, j| (i + 2 * j) as f64 * 0.1);
+			let mut dst = Mat::<f64>::zeros(m, n);
+			let ns_per_mac = 1.0e9;
+			assert!(
+				crate::utils::cost::serial_time(
+					m * n * k,
+					ns_per_mac,
+				) > crate::utils::cost::TILED_CEILING
+			);
+			let ((), st) = counted(2, |par| {
+				let Par::Team(team) = par else {
+					unreachable!()
+				};
+				// SAFETY: the pointers and strides describe the live `dst`, `lhs` and `rhs`
+				// matrices of this call.
+				unsafe {
+					gemm_team::<f64>(
+						team, m, n, k, ns_per_mac,
+						dst.as_ptr_mut(), dst.col_stride(), dst.row_stride(), false,
+						lhs.as_ptr(), lhs.col_stride(), lhs.row_stride(),
+						rhs.as_ptr(), rhs.col_stride(), rhs.row_stride(),
+						1.0, 0.0, false, false,
+					)
+				};
+			});
+			if tiled {
+				assert_eq!(st.gemm_tiled, 1, "m={m}: {st:?}");
+				assert_eq!(st.gemm_team_kernel, 0, "m={m}: {st:?}");
+			} else {
+				assert_eq!(st.gemm_team_kernel, 1, "m={m}: {st:?}");
+				assert_eq!(st.gemm_tiled, 0, "m={m}: {st:?}");
+			}
+		}
+	}
+
 	/// Every route that reaches the kernel on a team agrees with sequential: below
 	/// [`cost::TILED_CEILING`](crate::utils::cost::TILED_CEILING) the team cuts the product
 	/// into tiles and above it the kernel runs its own job grid (not an outside runtime, not a
