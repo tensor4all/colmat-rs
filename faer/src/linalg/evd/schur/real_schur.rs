@@ -2903,7 +2903,12 @@ macro_rules! lahqr_reflector_cols_simd {
 		$sub:ident,
 		$mul:ident $(,)?
 	) => {
-		fn $name3(c0: &mut [$t], c1: &mut [$t], c2: &mut [$t], coeffs: [$t; 5]) {
+		fn $name3(
+			c0: &mut [$t],
+			c1: &mut [$t],
+			c2: &mut [$t],
+			coeffs: [$t; 5],
+		) {
 			struct Impl<'a> {
 				c0: &'a mut [$t],
 				c1: &'a mut [$t],
@@ -2984,7 +2989,11 @@ macro_rules! lahqr_reflector_cols_simd {
 					}
 				}
 			}
-			<$t as ComplexField>::Arch::default().dispatch(Impl { c0, c1, coeffs });
+			<$t as ComplexField>::Arch::default().dispatch(Impl {
+				c0,
+				c1,
+				coeffs,
+			});
 		}
 	};
 }
@@ -3560,7 +3569,14 @@ mod tests {
 			(a.is_nan() && b.is_nan()) || (a == b && (a.recip() == b.recip()))
 		}
 		fn check<T: RealField + Copy>(from: impl Fn(f64) -> T) {
-			let special = [0.0, -0.0, 1.0e-310, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+			let special = [
+				0.0,
+				-0.0,
+				1.0e-310,
+				f64::INFINITY,
+				f64::NEG_INFINITY,
+				f64::NAN,
+			];
 			let coeffs = [
 				[0.3, -0.7, 1.25, 0.375, -0.875],
 				[-1.0e-3, 2.5e2, 1.9, -1.9e-3, 4.75e2],
@@ -3568,12 +3584,13 @@ mod tests {
 			for len in 0..=19usize {
 				for (case, c) in coeffs.iter().enumerate() {
 					let x = |i: usize, j: usize| -> f64 {
-						let k = (i * 3 + j) as u64 + 17 * len as u64 + 101 * case as u64;
-						if case == 1 && (i + j) % 5 == 0 {
+						let k = (i * 3 + j) as u64
+							+ 17 * len as u64 + 101 * case as u64;
+						if case == 1 && (i + j).is_multiple_of(5) {
 							special[(i + 2 * j) % special.len()]
 						} else {
-							((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64
-								/ (1u64 << 53) as f64
+							((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11)
+								as f64 / (1u64 << 53) as f64
 								- 0.5) * 4.0
 						}
 					};
@@ -3587,9 +3604,13 @@ mod tests {
 						r[(i, 2)] -= sum * t3;
 					}
 					let mut m = Mat::<T>::from_fn(len, 3, |i, j| from(x(i, j)));
-					apply_reflector3_to_cols(m.as_mut(), (&v2, &v3, &t1, &t2, &t3));
+					apply_reflector3_to_cols(
+						m.as_mut(),
+						(&v2, &v3, &t1, &t2, &t3),
+					);
 					// the same columns through a row-major (scalar) view
-					let mut mt = Mat::<T>::from_fn(3, len, |j, i| from(x(i, j)));
+					let mut mt =
+						Mat::<T>::from_fn(3, len, |j, i| from(x(i, j)));
 					apply_reflector3_to_cols(
 						mt.as_mut().transpose_mut(),
 						(&v2, &v3, &t1, &t2, &t3),
@@ -3609,8 +3630,12 @@ mod tests {
 					}
 					let mut m = Mat::<T>::from_fn(len, 2, |i, j| from(x(i, j)));
 					apply_reflector2_to_cols(m.as_mut(), (&v2, &t1, &t2));
-					let mut mt = Mat::<T>::from_fn(2, len, |j, i| from(x(i, j)));
-					apply_reflector2_to_cols(mt.as_mut().transpose_mut(), (&v2, &t1, &t2));
+					let mut mt =
+						Mat::<T>::from_fn(2, len, |j, i| from(x(i, j)));
+					apply_reflector2_to_cols(
+						mt.as_mut().transpose_mut(),
+						(&v2, &t1, &t2),
+					);
 					for i in 0..len {
 						for j in 0..2 {
 							assert!(same(&m[(i, j)], &r[(i, j)]));
