@@ -121,7 +121,7 @@ fn largest_allocation(m: usize, n: usize, par: Par<'_>) -> usize {
 #[test]
 fn small_square_row_major_full_piv_lu_does_not_copy_the_matrix() {
 	let run = |mut par: Par<'_>| {
-		for n in [64, 96, 127] {
+		for n in [64, 96, 127, 128] {
 			let whole = n * n * size_of::<f64>();
 			let largest = largest_allocation(n, n, par.reborrow());
 			assert!(
@@ -140,7 +140,7 @@ fn small_square_row_major_full_piv_lu_does_not_copy_the_matrix() {
 			 whole matrix is {whole}"
 		);
 		// the control: these shapes keep the copy, and the counter sees it
-		for (m, n) in [(128, 128), (256, 32)] {
+		for (m, n) in [(129, 129), (256, 32)] {
 			let whole = m * n * size_of::<f64>();
 			let largest = largest_allocation(m, n, par.reborrow());
 			assert!(
