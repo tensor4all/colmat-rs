@@ -760,6 +760,18 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 			tril, conj_lhs, rhs, par,
 		);
 	}
+	// a node above the staging range whose stride conflicts has staged children: keep the general
+	// recursion for it
+	#[cfg(feature = "std")]
+	let stages_below = n > stage::MIN_ROWS
+		&& rhs.row_stride() == 1
+		&& stage::native::<T>()
+		&& stage::conflicts::<T>(rhs.col_stride(), k);
+	#[cfg(not(feature = "std"))]
+	let stages_below = false;
+	if k <= 64 && !stages_below && matches!(par, Par::Seq) {
+		return solve_unit_lower_triangular_in_place_seq(tril, conj_lhs, rhs);
+	}
 	make_guard!(HEAD);
 	make_guard!(TAIL);
 	let bs = N.partition(IdxInc::new_checked(block_size(n), N), HEAD, TAIL);
@@ -788,6 +800,116 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 		rhs_bot,
 		par,
 	);
+}
+/// The sequential recursion of [`solve_lower_triangular_in_place_imp`] for a node with at most 64
+/// right hand sides that runs on `Par::Seq` (colmat-rs#315).
+///
+/// Below that node nothing of the parallel recursion can be taken: `narrow_par` keeps `Par::Seq`,
+/// the column split needs more than 64 right hand sides, and a node's children keep its column
+/// count. So this is upstream's recursion with the same split points, the same base case and the
+/// same products in the same order, and the result is bitwise the same. It exists because the
+/// general function's frame (the parallel column split and its closures) is paid on every one of
+/// the `O(n / 4)` nodes, which at `n <= 128` with one right hand side costs 10-25% of the solve.
+fn solve_lower_triangular_in_place_seq<'N, 'K, T: ComplexField>(
+	tril: MatRef<'_, T, Dim<'N>, Dim<'N>>,
+	conj_lhs: Conj,
+	rhs: MatMut<'_, T, Dim<'N>, Dim<'K>>,
+) {
+	let N = tril.nrows();
+	let n = N.unbound();
+	debug_assert!(rhs.ncols().unbound() <= 64);
+	if n <= recursion_threshold() {
+		T::Arch::default().dispatch(
+			#[inline(always)]
+			|| match conj_lhs {
+				Conj::Yes => {
+					solve_lower_triangular_in_place_base_case_generic_imp(
+						tril, rhs, conjugate,
+					)
+				},
+				Conj::No => {
+					solve_lower_triangular_in_place_base_case_generic_imp(
+						tril, rhs, identity,
+					)
+				},
+			},
+		);
+		return;
+	}
+	make_guard!(HEAD);
+	make_guard!(TAIL);
+	let bs = N.partition(IdxInc::new_checked(block_size(n), N), HEAD, TAIL);
+	let (tril_top_left, _, tril_bot_left, tril_bot_right) =
+		tril.split_with(bs, bs);
+	let (mut rhs_top, mut rhs_bot) = rhs.split_rows_with_mut(bs);
+	solve_lower_triangular_in_place_seq(
+		tril_top_left,
+		conj_lhs,
+		rhs_top.rb_mut(),
+	);
+	crate::linalg::matmul::matmul_with_conj(
+		rhs_bot.rb_mut(),
+		Accum::Add,
+		tril_bot_left,
+		conj_lhs,
+		rhs_top.into_const(),
+		Conj::No,
+		-one::<T>(),
+		Par::Seq,
+	);
+	solve_lower_triangular_in_place_seq(tril_bot_right, conj_lhs, rhs_bot);
+}
+/// The unit-diagonal twin of [`solve_lower_triangular_in_place_seq`]. It is entered only when no
+/// node under it would be staged: the staging check depends on the column stride and the column
+/// count, both the same in every child, and on the node's rows, which only shrink.
+fn solve_unit_lower_triangular_in_place_seq<'N, 'K, T: ComplexField>(
+	tril: MatRef<'_, T, Dim<'N>, Dim<'N>>,
+	conj_lhs: Conj,
+	rhs: MatMut<'_, T, Dim<'N>, Dim<'K>>,
+) {
+	let N = tril.nrows();
+	let n = N.unbound();
+	debug_assert!(rhs.ncols().unbound() <= 64);
+	if n <= recursion_threshold() {
+		T::Arch::default().dispatch(
+			#[inline(always)]
+			|| match conj_lhs {
+				Conj::Yes => {
+					solve_unit_lower_triangular_in_place_base_case_generic_imp(
+						tril, rhs, conjugate,
+					)
+				},
+				Conj::No => {
+					solve_unit_lower_triangular_in_place_base_case_generic_imp(
+						tril, rhs, identity,
+					)
+				},
+			},
+		);
+		return;
+	}
+	make_guard!(HEAD);
+	make_guard!(TAIL);
+	let bs = N.partition(IdxInc::new_checked(block_size(n), N), HEAD, TAIL);
+	let (tril_top_left, _, tril_bot_left, tril_bot_right) =
+		tril.split_with(bs, bs);
+	let (mut rhs_top, mut rhs_bot) = rhs.split_rows_with_mut(bs);
+	solve_unit_lower_triangular_in_place_seq(
+		tril_top_left,
+		conj_lhs,
+		rhs_top.rb_mut(),
+	);
+	crate::linalg::matmul::matmul_with_conj(
+		rhs_bot.rb_mut(),
+		Accum::Add,
+		tril_bot_left,
+		conj_lhs,
+		rhs_top.into_const(),
+		Conj::No,
+		-one::<T>(),
+		Par::Seq,
+	);
+	solve_unit_lower_triangular_in_place_seq(tril_bot_right, conj_lhs, rhs_bot);
 }
 fn solve_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 	tril: MatRef<'_, T, Dim<'N>, Dim<'N>>,
@@ -877,6 +999,9 @@ fn solve_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 		return;
 	}
 	let mut par = narrow_par::<T>(par, n, k);
+	if k <= 64 && matches!(par, Par::Seq) {
+		return solve_lower_triangular_in_place_seq(tril, conj_lhs, rhs);
+	}
 	make_guard!(HEAD);
 	make_guard!(TAIL);
 	let bs = N.partition(IdxInc::new_checked(block_size(n), N), HEAD, TAIL);
@@ -1604,6 +1729,68 @@ mod team_dispatch {
 					"{threads}T: {floor} of {calls} small decisions came from the floor"
 				);
 			});
+		}
+	}
+
+	/// The sequential recursion (`*_seq`, at most 64 right hand sides on `Par::Seq`) and the
+	/// general one it branches off (more than 64 right hand sides) solve an integer system
+	/// exactly: `+-1` diagonals, entries in `{-1, 0, 1}` and an integer solution keep every
+	/// partial sum an exact integer, whatever the summation order (colmat-rs#315).
+	#[test]
+	fn sequential_recursion_solves_integer_systems_exactly() {
+		let entry = |i: usize, j: usize| ((i * 7 + j * 3) % 3) as f64 - 1.0;
+		for n in [1usize, 4, 5, 17, 32, 33, 64, 96, 128, 129, 200] {
+			for k in [1usize, 2, 64, 65] {
+				for (lower, unit) in
+					[(true, false), (true, true), (false, false), (false, true)]
+				{
+					let a = Mat::<f64>::from_fn(n, n, |i, j| {
+						if i == j {
+							if (i % 3) == 0 { -1.0 } else { 1.0 }
+						} else if (i > j) == lower {
+							entry(i, j)
+						} else {
+							0.0
+						}
+					});
+					let mut eff = a.clone();
+					if unit {
+						for i in 0..n {
+							eff[(i, i)] = 1.0;
+						}
+					}
+					let x = Mat::<f64>::from_fn(n, k, |i, j| {
+						((i + 2 * j) % 5) as f64 - 2.0
+					});
+					let mut rhs = &eff * &x;
+					match (lower, unit) {
+						(true, false) => solve_lower_triangular_in_place(
+							a.as_ref(),
+							rhs.as_mut(),
+							Par::Seq,
+						),
+						(true, true) => solve_unit_lower_triangular_in_place(
+							a.as_ref(),
+							rhs.as_mut(),
+							Par::Seq,
+						),
+						(false, false) => solve_upper_triangular_in_place(
+							a.as_ref(),
+							rhs.as_mut(),
+							Par::Seq,
+						),
+						(false, true) => solve_unit_upper_triangular_in_place(
+							a.as_ref(),
+							rhs.as_mut(),
+							Par::Seq,
+						),
+					}
+					core::assert!(
+						rhs == x,
+						"n={n}, k={k}, lower={lower}, unit={unit}"
+					);
+				}
+			}
 		}
 	}
 

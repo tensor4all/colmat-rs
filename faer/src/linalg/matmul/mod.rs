@@ -777,12 +777,17 @@ mod matvec_rowmajor {
 		// One section (a split of the rows or columns); the unit is a matrix element. The
 		// product reads each element once, so the rate is the streaming one.
 		let size = *lhs.nrows() * *lhs.ncols();
-		let width = crate::utils::cost::par_width::<T>(
-			&par,
-			size,
-			crate::utils::cost::rate::matvec(),
-			1,
-		);
+		// a sequential call skips the cost model: it would answer 1, after reading the rate table
+		let width = if par.degree() < 2 {
+			1
+		} else {
+			crate::utils::cost::par_width::<T>(
+				&par,
+				size,
+				crate::utils::cost::rate::matvec(),
+				1,
+			)
+		};
 		crate::utils::thread::with_width(par, width, |par| match par {
 			Par::Seq => {
 				pub struct Impl<'a, 'M, 'K, T: ComplexField> {
@@ -963,12 +968,17 @@ mod matvec_colmajor {
 		// One section (a split of the rows or columns); the unit is a matrix element. The
 		// product reads each element once, so the rate is the streaming one.
 		let size = *lhs.nrows() * *lhs.ncols();
-		let width = crate::utils::cost::par_width::<T>(
-			&par,
-			size,
-			crate::utils::cost::rate::matvec(),
-			1,
-		);
+		// a sequential call skips the cost model: it would answer 1, after reading the rate table
+		let width = if par.degree() < 2 {
+			1
+		} else {
+			crate::utils::cost::par_width::<T>(
+				&par,
+				size,
+				crate::utils::cost::rate::matvec(),
+				1,
+			)
+		};
 		crate::utils::thread::with_width(par, width, |par| match par {
 			Par::Seq => {
 				pub struct Impl<'a, 'M, 'K, T: ComplexField> {
