@@ -4,15 +4,22 @@
 //!
 //! # Blocking and host tuning
 //!
-//! The `f64`/`c64` defaults, block size 64 and recursion threshold 32, are
-//! Zen 5 tuned values (evo2; [#192] and [#199]), not universal host optima.
-//! [#257] reports that on AVX2 Skylake with a small per-core L2, a 32-wide
-//! block reduces time by about 19% at 1 thread, n = 1024, `f64` column-major:
-//! 11.02 ms (bs = 32) versus 13.69 ms (bs = 64). At n = 512, the reported
-//! times are 1.30 versus 1.42 ms, respectively.
+//! The default block size and recursion threshold depend on the host
+//! (`LltParams::auto`, [#257]). On AVX2-only `x86_64` (AVX2 and FMA, no
+//! AVX-512) with a per-core L2 of at most 512 KiB (Haswell to Coffee Lake),
+//! every scalar type gets 32/32: on an i9-9900K (256 KiB L2) a 32-wide block
+//! reduced time by about 19% at 1 thread, n = 1024, `f64` column-major against
+//! the 64-wide one, and by 20-27% for `c64` (n = 512), `f32` (n = 1024) and
+//! `c32` (n = 512, 1024) against their defaults. The exception there is `f64`
+//! on the CPUs whose trailing update takes the packed 8x6 kernel (the same
+//! Haswell to Coffee Lake cores), where 64 measured fastest. Every other host,
+//! an AVX2 core with a large L2 included (on an i9-13900HX P-core, 2 MiB L2,
+//! 32 was the slowest), keeps the Zen 5 tuned `f64`/`c64` values, block size 64
+//! and recursion threshold 32 ([#192] and [#199]), and the LDLT defaults for
+//! `f32`/`c32`. A different blocking only changes rounding.
 //!
-//! For such hosts, override both fields through [`crate::Spec`] and pass the
-//! parameters to the low-level factorization and scratch-size routines:
+//! To choose another pair, override both fields through [`crate::Spec`] and
+//! pass the parameters to the low-level factorization and scratch-size routines:
 //!
 //! ```no_run
 //! use colmat::{Spec, linalg::cholesky::llt::factor::LltParams};

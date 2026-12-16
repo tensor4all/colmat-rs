@@ -516,15 +516,8 @@ fn x86_kernel<E: 'static>()
 	} else {
 		return None;
 	};
-	if std::arch::is_x86_feature_detected!("avx512f") {
-		Some((InstrSet::Avx512, dtype))
-	} else if std::arch::is_x86_feature_detected!("avx2")
-		&& std::arch::is_x86_feature_detected!("fma")
-	{
-		Some((InstrSet::Avx256, dtype))
-	} else {
-		None
-	}
+	let instr: InstrSet = crate::utils::x86_gemm_instr()?;
+	Some((instr, dtype))
 }
 
 /// The `private_gemm_x86` kernel on a team: the kernel's parallel stages (shared packing of the

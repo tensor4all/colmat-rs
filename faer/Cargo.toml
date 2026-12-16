@@ -133,6 +133,11 @@ threadteam = ["rayon", "dep:threadteam", "threadteam/parallel"]
 perf-warn = ["dep:log"]
 # decision trace of the parallel gates (`utils::cost::trace`), for probes; off by default
 par-trace = []
+# Benchmark-only controls (`colmat::bench_internals`, hidden, not part of the API): force the f64
+# LLT trailing update onto the packed 8x6 SYRK kernel on a CPU its gate refuses, or onto the
+# generic product, and count which ran (#281). Off by default; production dispatch is unchanged
+# until a benchmark sets a route.
+bench-internals = ["std", "t4a-private-gemm-x86?/bench-internals"]
 rand = [
   "num-complex/rand",
   "dep:rand",

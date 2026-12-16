@@ -794,15 +794,7 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 			|| T::IS_NATIVE_C32
 	} {
 		use private_gemm_x86::*;
-		let feat = if std::arch::is_x86_feature_detected!("avx512f") {
-			Some(InstrSet::Avx512)
-		} else if std::arch::is_x86_feature_detected!("avx2")
-			&& std::arch::is_x86_feature_detected!("fma")
-		{
-			Some(InstrSet::Avx256)
-		} else {
-			None
-		};
+		let feat = crate::utils::x86_gemm_instr();
 		if *dst.nrows() > 0 && *dst.ncols() > 0 && *lhs.ncols() > 0 {
 			if let Some(feat) = feat {
 				unsafe {
