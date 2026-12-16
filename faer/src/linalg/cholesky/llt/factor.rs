@@ -160,11 +160,11 @@ fn l2_bytes() -> Option<usize> {
 				break;
 			}
 		}
-	} else if is(b"AuthenticAMD") || is(b"HygonGenuine") {
-		if cpuid(0x8000_0000, 0).eax >= 0x8000_0006 {
-			let kib = (cpuid(0x8000_0006, 0).ecx >> 16) as usize;
-			size = (kib != 0).then_some(kib * 1024);
-		}
+	} else if (is(b"AuthenticAMD") || is(b"HygonGenuine"))
+		&& cpuid(0x8000_0000, 0).eax >= 0x8000_0006
+	{
+		let kib = (cpuid(0x8000_0006, 0).ecx >> 16) as usize;
+		size = (kib != 0).then_some(kib * 1024);
 	}
 	L2.store(size.filter(|&s| s > 1).unwrap_or(1), Ordering::Relaxed);
 	size
