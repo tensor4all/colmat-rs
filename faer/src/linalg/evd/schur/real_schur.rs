@@ -2762,14 +2762,68 @@ fn make_householder_small<T: RealField, const N: usize>(
 }
 /// Applies the 3-element reflector `(1, v2, v3)` with coefficient `t1` to the three columns of
 /// `m`: for every row, `sum = m0 + v2*m1 + v3*m2; m0 -= sum*t1; m1 -= sum*t2; m2 -= sum*t3`.
-/// Same operation order as the scalar loop it replaces, so results are bit-identical; the zipped
-/// traversal drops the per-element bounds checks.
+/// Same operation order as the scalar loop it replaces, so results are bit-identical; the
+/// zipped traversal drops the per-element bounds checks.
+///
+/// Columns with unit row stride of a native `f32`/`f64` take [`reflector3_cols_f64`] /
+/// [`reflector3_cols_f32`], which run the same expression lane-wise in SIMD registers
+/// (tensor4all/colmat-rs#285): separate multiplies and adds, no fused multiply-add and no
+/// reordering, so every entry gets the same bits as from the scalar loop.
 #[inline(always)]
 fn apply_reflector3_to_cols<T: RealField>(
 	m: MatMut<'_, T>,
 	coeffs: (&T, &T, &T, &T, &T),
 ) {
 	let (v2, v3, t1, t2, t3) = coeffs;
+	if const { T::IS_NATIVE_F64 || T::IS_NATIVE_F32 } && m.row_stride() == 1 {
+		let n = m.nrows();
+		let cs = m.col_stride();
+		let p = m.as_ptr_mut();
+		// SAFETY: `m` has three columns of `n` entries with unit row stride (checked by the
+		// zipped split below in debug builds), and they do not overlap since `m` is a `MatMut`.
+		let (c0, c1, c2) = unsafe {
+			debug_assert!(m.ncols() == 3);
+			(
+				core::slice::from_raw_parts_mut(p, n),
+				core::slice::from_raw_parts_mut(p.offset(cs), n),
+				core::slice::from_raw_parts_mut(p.offset(2 * cs), n),
+			)
+		};
+		if const { T::IS_NATIVE_F64 } {
+			// SAFETY: `T::IS_NATIVE_F64` guarantees `T` is `f64`.
+			unsafe {
+				reflector3_cols_f64(
+					crate::hacks::coerce(c0),
+					crate::hacks::coerce(c1),
+					crate::hacks::coerce(c2),
+					[
+						crate::hacks::coerce(v2.copy()),
+						crate::hacks::coerce(v3.copy()),
+						crate::hacks::coerce(t1.copy()),
+						crate::hacks::coerce(t2.copy()),
+						crate::hacks::coerce(t3.copy()),
+					],
+				)
+			};
+		} else {
+			// SAFETY: `T::IS_NATIVE_F32` guarantees `T` is `f32`.
+			unsafe {
+				reflector3_cols_f32(
+					crate::hacks::coerce(c0),
+					crate::hacks::coerce(c1),
+					crate::hacks::coerce(c2),
+					[
+						crate::hacks::coerce(v2.copy()),
+						crate::hacks::coerce(v3.copy()),
+						crate::hacks::coerce(t1.copy()),
+						crate::hacks::coerce(t2.copy()),
+						crate::hacks::coerce(t3.copy()),
+					],
+				)
+			};
+		}
+		return;
+	}
 	let (c0, rest) = m.split_at_col_mut(1);
 	let (c1, c2) = rest.split_at_col_mut(1);
 	z!(c0, c1, c2).for_each(|unzip!(x0, x1, x2)| {
@@ -2786,6 +2840,47 @@ fn apply_reflector2_to_cols<T: RealField>(
 	coeffs: (&T, &T, &T),
 ) {
 	let (v2, t1, t2) = coeffs;
+	if const { T::IS_NATIVE_F64 || T::IS_NATIVE_F32 } && m.row_stride() == 1 {
+		let n = m.nrows();
+		let cs = m.col_stride();
+		let p = m.as_ptr_mut();
+		// SAFETY: as in `apply_reflector3_to_cols`, with two columns.
+		let (c0, c1) = unsafe {
+			debug_assert!(m.ncols() == 2);
+			(
+				core::slice::from_raw_parts_mut(p, n),
+				core::slice::from_raw_parts_mut(p.offset(cs), n),
+			)
+		};
+		if const { T::IS_NATIVE_F64 } {
+			// SAFETY: `T::IS_NATIVE_F64` guarantees `T` is `f64`.
+			unsafe {
+				reflector2_cols_f64(
+					crate::hacks::coerce(c0),
+					crate::hacks::coerce(c1),
+					[
+						crate::hacks::coerce(v2.copy()),
+						crate::hacks::coerce(t1.copy()),
+						crate::hacks::coerce(t2.copy()),
+					],
+				)
+			};
+		} else {
+			// SAFETY: `T::IS_NATIVE_F32` guarantees `T` is `f32`.
+			unsafe {
+				reflector2_cols_f32(
+					crate::hacks::coerce(c0),
+					crate::hacks::coerce(c1),
+					[
+						crate::hacks::coerce(v2.copy()),
+						crate::hacks::coerce(t1.copy()),
+						crate::hacks::coerce(t2.copy()),
+					],
+				)
+			};
+		}
+		return;
+	}
 	let (c0, c1) = m.split_at_col_mut(1);
 	z!(c0, c1).for_each(|unzip!(x0, x1)| {
 		let sum = &(&*x0 + v2 * &*x1);
@@ -2793,6 +2888,126 @@ fn apply_reflector2_to_cols<T: RealField>(
 		*x1 -= sum * t2;
 	});
 }
+/// The SIMD bodies of [`apply_reflector3_to_cols`] / [`apply_reflector2_to_cols`] for one
+/// native type: `coeffs` is `[v2, v3, t1, t2, t3]` / `[v2, t1, t2]`, the slices have equal
+/// lengths, and each lane (and the scalar tail) evaluates
+/// `sum = (x0 + v2 * x1) + v3 * x2; x0 = x0 - sum * t1; ...` exactly as the scalar loop does.
+macro_rules! lahqr_reflector_cols_simd {
+	(
+		$name3:ident,
+		$name2:ident,
+		$t:ty,
+		$as_mut_simd:ident,
+		$splat:ident,
+		$add:ident,
+		$sub:ident,
+		$mul:ident $(,)?
+	) => {
+		fn $name3(c0: &mut [$t], c1: &mut [$t], c2: &mut [$t], coeffs: [$t; 5]) {
+			struct Impl<'a> {
+				c0: &'a mut [$t],
+				c1: &'a mut [$t],
+				c2: &'a mut [$t],
+				coeffs: [$t; 5],
+			}
+			impl pulp::WithSimd for Impl<'_> {
+				type Output = ();
+
+				#[inline(always)]
+				fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
+					let Self { c0, c1, c2, coeffs } = self;
+					let [v2, v3, t1, t2, t3] = coeffs;
+					let n = c0.len();
+					let (c1, c2) = (&mut c1[..n], &mut c2[..n]);
+					let (h0, r0) = S::$as_mut_simd(c0);
+					let (h1, r1) = S::$as_mut_simd(c1);
+					let (h2, r2) = S::$as_mut_simd(c2);
+					let (sv2, sv3) = (simd.$splat(v2), simd.$splat(v3));
+					let (st1, st2, st3) =
+						(simd.$splat(t1), simd.$splat(t2), simd.$splat(t3));
+					for ((x0, x1), x2) in
+						h0.iter_mut().zip(h1.iter_mut()).zip(h2.iter_mut())
+					{
+						let sum = simd.$add(
+							simd.$add(*x0, simd.$mul(sv2, *x1)),
+							simd.$mul(sv3, *x2),
+						);
+						*x0 = simd.$sub(*x0, simd.$mul(sum, st1));
+						*x1 = simd.$sub(*x1, simd.$mul(sum, st2));
+						*x2 = simd.$sub(*x2, simd.$mul(sum, st3));
+					}
+					for ((x0, x1), x2) in
+						r0.iter_mut().zip(r1.iter_mut()).zip(r2.iter_mut())
+					{
+						let sum = *x0 + v2 * *x1 + v3 * *x2;
+						*x0 -= sum * t1;
+						*x1 -= sum * t2;
+						*x2 -= sum * t3;
+					}
+				}
+			}
+			<$t as ComplexField>::Arch::default().dispatch(Impl {
+				c0,
+				c1,
+				c2,
+				coeffs,
+			});
+		}
+		fn $name2(c0: &mut [$t], c1: &mut [$t], coeffs: [$t; 3]) {
+			struct Impl<'a> {
+				c0: &'a mut [$t],
+				c1: &'a mut [$t],
+				coeffs: [$t; 3],
+			}
+			impl pulp::WithSimd for Impl<'_> {
+				type Output = ();
+
+				#[inline(always)]
+				fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
+					let Self { c0, c1, coeffs } = self;
+					let [v2, t1, t2] = coeffs;
+					let n = c0.len();
+					let c1 = &mut c1[..n];
+					let (h0, r0) = S::$as_mut_simd(c0);
+					let (h1, r1) = S::$as_mut_simd(c1);
+					let sv2 = simd.$splat(v2);
+					let (st1, st2) = (simd.$splat(t1), simd.$splat(t2));
+					for (x0, x1) in h0.iter_mut().zip(h1.iter_mut()) {
+						let sum = simd.$add(*x0, simd.$mul(sv2, *x1));
+						*x0 = simd.$sub(*x0, simd.$mul(sum, st1));
+						*x1 = simd.$sub(*x1, simd.$mul(sum, st2));
+					}
+					for (x0, x1) in r0.iter_mut().zip(r1.iter_mut()) {
+						let sum = *x0 + v2 * *x1;
+						*x0 -= sum * t1;
+						*x1 -= sum * t2;
+					}
+				}
+			}
+			<$t as ComplexField>::Arch::default().dispatch(Impl { c0, c1, coeffs });
+		}
+	};
+}
+lahqr_reflector_cols_simd!(
+	reflector3_cols_f64,
+	reflector2_cols_f64,
+	f64,
+	as_mut_simd_f64s,
+	splat_f64s,
+	add_f64s,
+	sub_f64s,
+	mul_f64s,
+);
+lahqr_reflector_cols_simd!(
+	reflector3_cols_f32,
+	reflector2_cols_f32,
+	f32,
+	as_mut_simd_f32s,
+	splat_f32s,
+	add_f32s,
+	sub_f32s,
+	mul_f32s,
+);
 pub fn lahqr<T: RealField>(
 	want_t: bool,
 	a: MatMut<'_, T>,
@@ -3330,6 +3545,83 @@ mod tests {
 		}
 		run::<f64>(|x| x, -1100..=1030);
 		run::<f32>(|x| x as f32, -160..=135);
+	}
+	/// The SIMD path of `apply_reflector{3,2}_to_cols` (unit row stride, native `f32`/`f64`,
+	/// tensor4all/colmat-rs#285) gives the scalar loop's bits on every entry, for column
+	/// lengths around each SIMD width (so both the vector body and the scalar tail run) and on
+	/// values with signed zeros, a subnormal, infinities and a NaN; a row-major view takes the
+	/// scalar path and must agree too.
+	#[test]
+	fn simd_reflector_apply_is_bit_identical_to_the_scalar_loop() {
+		use super::*;
+		use crate::assert;
+
+		fn same<T: RealField>(a: &T, b: &T) -> bool {
+			(a.is_nan() && b.is_nan()) || (a == b && (a.recip() == b.recip()))
+		}
+		fn check<T: RealField + Copy>(from: impl Fn(f64) -> T) {
+			let special = [0.0, -0.0, 1.0e-310, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+			let coeffs = [
+				[0.3, -0.7, 1.25, 0.375, -0.875],
+				[-1.0e-3, 2.5e2, 1.9, -1.9e-3, 4.75e2],
+			];
+			for len in 0..=19usize {
+				for (case, c) in coeffs.iter().enumerate() {
+					let x = |i: usize, j: usize| -> f64 {
+						let k = (i * 3 + j) as u64 + 17 * len as u64 + 101 * case as u64;
+						if case == 1 && (i + j) % 5 == 0 {
+							special[(i + 2 * j) % special.len()]
+						} else {
+							((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64
+								/ (1u64 << 53) as f64
+								- 0.5) * 4.0
+						}
+					};
+					let [v2, v3, t1, t2, t3] = c.map(&from);
+					// reference: the scalar loop, entry by entry
+					let mut r = Mat::<T>::from_fn(len, 3, |i, j| from(x(i, j)));
+					for i in 0..len {
+						let sum = r[(i, 0)] + v2 * r[(i, 1)] + v3 * r[(i, 2)];
+						r[(i, 0)] -= sum * t1;
+						r[(i, 1)] -= sum * t2;
+						r[(i, 2)] -= sum * t3;
+					}
+					let mut m = Mat::<T>::from_fn(len, 3, |i, j| from(x(i, j)));
+					apply_reflector3_to_cols(m.as_mut(), (&v2, &v3, &t1, &t2, &t3));
+					// the same columns through a row-major (scalar) view
+					let mut mt = Mat::<T>::from_fn(3, len, |j, i| from(x(i, j)));
+					apply_reflector3_to_cols(
+						mt.as_mut().transpose_mut(),
+						(&v2, &v3, &t1, &t2, &t3),
+					);
+					for i in 0..len {
+						for j in 0..3 {
+							assert!(same(&m[(i, j)], &r[(i, j)]));
+							assert!(same(&mt[(j, i)], &r[(i, j)]));
+						}
+					}
+
+					let mut r = Mat::<T>::from_fn(len, 2, |i, j| from(x(i, j)));
+					for i in 0..len {
+						let sum = r[(i, 0)] + v2 * r[(i, 1)];
+						r[(i, 0)] -= sum * t1;
+						r[(i, 1)] -= sum * t2;
+					}
+					let mut m = Mat::<T>::from_fn(len, 2, |i, j| from(x(i, j)));
+					apply_reflector2_to_cols(m.as_mut(), (&v2, &t1, &t2));
+					let mut mt = Mat::<T>::from_fn(2, len, |j, i| from(x(i, j)));
+					apply_reflector2_to_cols(mt.as_mut().transpose_mut(), (&v2, &t1, &t2));
+					for i in 0..len {
+						for j in 0..2 {
+							assert!(same(&m[(i, j)], &r[(i, j)]));
+							assert!(same(&mt[(j, i)], &r[(i, j)]));
+						}
+					}
+				}
+			}
+		}
+		check::<f64>(|x| x);
+		check::<f32>(|x| x as f32);
 	}
 	mod lapack_ports {
 		use super::super::*;
