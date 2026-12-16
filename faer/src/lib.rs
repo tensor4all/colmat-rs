@@ -1425,6 +1425,10 @@ impl<T> Scale<T> {
 }
 #[doc(hidden)]
 pub mod hacks;
+/// Benchmark-only controls (feature `bench-internals`); not part of the API.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_internals;
 /// statistics and randomness functionality
 pub mod stats;
 mod non_exhaustive {

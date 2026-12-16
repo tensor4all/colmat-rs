@@ -513,7 +513,7 @@ fn cholesky_fallback<T: ComplexField>(
 /// inlined, so a type or a size the route never takes compiles to the generic product alone, the
 /// same code as before the route existed.
 #[inline(always)]
-fn llt_trailing_update<T: ComplexField>(
+pub(crate) fn llt_trailing_update<T: ComplexField>(
 	l: MatRef<'_, T>,
 	mut c: MatMut<'_, T>,
 	mut par: Par,
@@ -523,6 +523,11 @@ fn llt_trailing_update<T: ComplexField>(
 		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow()) {
 			return blocks;
 		}
+	}
+	#[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
+	if const { T::IS_NATIVE_F64 } {
+		packed_syrk::bench::GENERIC_UPDATES
+			.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 	}
 	linalg::matmul::triangular::matmul(
 		c,
@@ -551,6 +556,9 @@ pub(crate) fn llt_packed_syrk_admitted() -> bool {
 		false
 	}
 }
+
+#[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
+pub(crate) use packed_syrk::bench as packed_syrk_bench;
 
 /// The packed route of [`llt_trailing_update`].
 ///
@@ -622,6 +630,211 @@ mod packed_syrk {
 		r.next_multiple_of(ROW_ALIGN).min(n)
 	}
 
+	/// Whether the packed route may run in this process: the kernel's CPU gate, or, with
+	/// `bench-internals`, the route the benchmark forced (#281).
+	#[inline]
+	fn take_packed() -> bool {
+		#[cfg(feature = "bench-internals")]
+		match bench::route() {
+			bench::Route::Production => {},
+			bench::Route::Packed => return bench::packed_runs_here(),
+			bench::Route::Generic => return false,
+		}
+		admitted()
+	}
+
+	/// One row block `C[i0..i0 + rows] -= (L L^T)[i0..i0 + rows]` (lower part only, `alpha = -1`,
+	/// added): the kernel's gated entry, or with `bench-internals` on a CPU the gate refuses, the
+	/// same driver loop composed from the kernel's ungated benchmark wrappers.
+	///
+	/// # Safety
+	/// As `private_gemm_x86::syrk_lower_block`.
+	#[allow(clippy::too_many_arguments)]
+	#[inline]
+	unsafe fn syrk_lower_block(
+		n: usize,
+		k: usize,
+		l: *const f64,
+		lda: usize,
+		c: *mut f64,
+		ldc: usize,
+		i0: usize,
+		rows: usize,
+	) -> bool {
+		#[cfg(feature = "bench-internals")]
+		if !admitted() {
+			return unsafe { bench::ungated_syrk_lower_block(n, k, l, lda, c, ldc, i0, rows) };
+		}
+		unsafe {
+			private_gemm_x86::syrk_lower_block(
+				n,
+				k,
+				l,
+				lda,
+				c,
+				ldc,
+				-1.0,
+				KernelAccum::Add,
+				i0,
+				rows,
+			)
+		}
+	}
+
+	/// Benchmark-only control of the packed route (feature `bench-internals`,
+	/// tensor4all/colmat-rs#281): force it on a CPU the kernel's gate refuses (AMD Zen 5) or force
+	/// the generic product, and count which one ran. Production dispatch is unchanged while the
+	/// route is [`Route::Production`], the initial value.
+	#[cfg(feature = "bench-internals")]
+	pub(crate) mod bench {
+		use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+		use private_gemm_x86::bench_internals as kb;
+
+		#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+		pub(crate) enum Route {
+			Production,
+			Packed,
+			Generic,
+		}
+
+		static ROUTE: AtomicU8 = AtomicU8::new(0);
+		/// packed row blocks run since the process started (every route)
+		pub(crate) static PACKED_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+		/// native `f64` trailing updates that ran the generic product
+		pub(crate) static GENERIC_UPDATES: AtomicUsize = AtomicUsize::new(0);
+
+		pub(crate) fn route() -> Route {
+			match ROUTE.load(Ordering::Relaxed) {
+				1 => Route::Packed,
+				2 => Route::Generic,
+				_ => Route::Production,
+			}
+		}
+
+		pub(crate) fn set_route(route: Route) {
+			ROUTE.store(
+				match route {
+					Route::Production => 0,
+					Route::Packed => 1,
+					Route::Generic => 2,
+				},
+				Ordering::Relaxed,
+			);
+		}
+
+		/// The packed 8x6 kernel needs AVX2 and FMA, nothing else.
+		pub(crate) fn packed_runs_here() -> bool {
+			std::arch::is_x86_feature_detected!("avx2")
+				&& std::arch::is_x86_feature_detected!("fma")
+		}
+
+		std::thread_local! {
+			static SCRATCH: core::cell::RefCell<alloc::vec::Vec<f64>> =
+				const { core::cell::RefCell::new(alloc::vec::Vec::new()) };
+		}
+
+		/// The driver loop of `t4a-private-gemm-x86` 0.1.33's `packed_avx2::syrk_lower_block`
+		/// with `alpha = -1` and `Accum::Add`, step for step, over the kernel's ungated
+		/// `bench_internals` wrappers (`pack_lhs_f64`, `pack_rhs_t_f64`, `tile_packed`): pack the
+		/// block's rows once, then per 6-column panel skip the tiles above the diagonal, run full
+		/// tiles below it in place and the others through an 8x6 edge buffer of which only the
+		/// lower entries are read and written. On an admitted CPU it gives the gated entry's bits
+		/// (tested), so a Zen 5 run of this path measures the kernel the gate would admit.
+		///
+		/// # Safety
+		/// As `private_gemm_x86::syrk_lower_block`; the CPU must have AVX2 and FMA.
+		#[allow(clippy::too_many_arguments)]
+		pub(crate) unsafe fn ungated_syrk_lower_block(
+			n: usize,
+			k: usize,
+			l: *const f64,
+			lda: usize,
+			c: *mut f64,
+			ldc: usize,
+			i0: usize,
+			rows: usize,
+		) -> bool {
+			const MR: usize = kb::TILE_MR;
+			const NR: usize = kb::TILE_NR;
+			if !packed_runs_here()
+				|| k == 0 || k > super::MAX_DEPTH
+				|| lda == 0 || ldc == 0
+				|| rows == 0 || i0 > n
+				|| rows > n - i0
+			{
+				return false;
+			}
+			let flags = kb::F_ADD | kb::F_FINISH;
+			let pa_len = rows.div_ceil(MR) * MR * k;
+			SCRATCH.with(|mem| {
+				let mut mem = mem.borrow_mut();
+				if mem.len() < pa_len + NR * k {
+					mem.resize(pa_len + NR * k, 0.0);
+				}
+				let (pa, pb) = mem.split_at_mut(pa_len);
+				let (pa, pb) = (pa.as_mut_ptr(), pb.as_mut_ptr());
+				// SAFETY: the caller's contract on `l` and `c`; `pa` holds whole 8-row tiles
+				// of depth `k` and `pb` one 6-column panel of depth `k`.
+				unsafe {
+					kb::pack_lhs_f64(l.add(i0), lda, pa, rows, k);
+					for j0 in (0..Ord::min(n, i0 + rows)).step_by(NR) {
+						let cols = (n - j0).min(NR);
+						kb::pack_rhs_t_f64(l.add(j0), lda, pb, cols, k);
+						for i in (0..rows).step_by(MR) {
+							let height = (rows - i).min(MR);
+							let r0 = i0 + i;
+							if r0 + height <= j0 {
+								continue;
+							}
+							let ap = pa.add(i * k);
+							if r0 >= j0 + cols && height == MR && cols == NR {
+								kb::tile_packed(
+									ap,
+									pb,
+									c.add(r0 + j0 * ldc),
+									8 * ldc,
+									k,
+									-1.0,
+									core::ptr::null_mut(),
+									flags,
+								);
+							} else {
+								let mut edge = [0.0f64; MR * NR];
+								for col in 0..cols {
+									for row in 0..height {
+										if r0 + row >= j0 + col {
+											edge[col * MR + row] =
+												*c.add(r0 + row + (j0 + col) * ldc);
+										}
+									}
+								}
+								kb::tile_packed(
+									ap,
+									pb,
+									edge.as_mut_ptr(),
+									8 * MR,
+									k,
+									-1.0,
+									core::ptr::null_mut(),
+									flags,
+								);
+								for col in 0..cols {
+									for row in 0..height {
+										if r0 + row >= j0 + col {
+											*c.add(r0 + row + (j0 + col) * ldc) =
+												edge[col * MR + row];
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			});
+			true
+		}
+	}
+
 	/// `C -= L L^T` through the packed kernel, returning the number of row blocks it was cut into,
 	/// or `None`, with `c` untouched, when the route does not apply (the caller then runs the
 	/// generic product).
@@ -646,7 +859,7 @@ mod packed_syrk {
 			|| c.row_stride() != 1
 			|| (k > 1 && l.col_stride() <= 0)
 			|| (n > 1 && c.col_stride() <= 0)
-			|| !admitted()
+			|| !take_packed()
 		{
 			return None;
 		}
@@ -664,23 +877,15 @@ mod packed_syrk {
 		let block = |i0: usize, rows: usize| {
 			let (lp, cp) = (lp, cp);
 			let ok = unsafe {
-				private_gemm_x86::syrk_lower_block(
-					n,
-					k,
-					lp.0,
-					lda,
-					cp.0,
-					ldc,
-					-1.0,
-					KernelAccum::Add,
-					i0,
-					rows,
-				)
+				syrk_lower_block(n, k, lp.0, lda, cp.0, ldc, i0, rows)
 			};
 			// The CPU was admitted and every shape condition was checked above: a refusal here
 			// would leave the update half done with no way back to the generic product.
 			core::assert!(ok);
 			blocks.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+			#[cfg(feature = "bench-internals")]
+			bench::PACKED_BLOCKS
+				.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 		};
 		#[cfg(feature = "threadteam")]
 		if let Par::Team(team) = par {
@@ -1474,6 +1679,130 @@ mod llt_layout_tests {
 					}
 				}
 			}
+		}
+	}
+
+	/// The benchmark-only ungated packed SYRK (#281) on fixed inputs: within `4 k eps sum |l||l|`
+	/// of a scalar reference on every lower entry, the strict upper triangle (a NaN sentinel)
+	/// untouched, partial 8-row and 6-column tiles, row blocks that start mid-matrix, `k` = 1 and
+	/// the depth limit 192, and refusals (depth 193, an empty or out-of-range block) that write
+	/// nothing. Where the kernel's gate admits the CPU, the result is also bitwise the gated entry's.
+	#[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
+	#[test]
+	fn ungated_packed_syrk_matches_reference() {
+		use super::packed_syrk_bench as b;
+		if !b::packed_runs_here() {
+			return;
+		}
+		let sentinel = f64::from_bits(0x7ff8_dead_beef_0002);
+		let (lda, ldc) = (523usize, 521usize);
+		let l: alloc::vec::Vec<f64> = (0..lda * 193)
+			.map(|i| ((i * 7 + 3) % 17) as f64 / 20.0 - 0.4)
+			.collect();
+		let c0 = |n: usize| -> alloc::vec::Vec<f64> {
+			(0..ldc * n)
+				.map(|idx| {
+					let (i, j) = (idx % ldc, idx / ldc);
+					if i < j || i >= n {
+						sentinel
+					} else {
+						((i * 3 + j * 5) % 11) as f64 / 8.0
+					}
+				})
+				.collect()
+		};
+		for (n, k, i0, rows) in [
+			(1usize, 1usize, 0usize, 1usize),
+			(13, 5, 0, 13),
+			(131, 1, 0, 131),
+			(200, 64, 0, 200),
+			(200, 64, 56, 77),
+			(517, 192, 0, 517),
+			(517, 32, 264, 253),
+		] {
+			let mut c = c0(n);
+			let ok = unsafe {
+				b::ungated_syrk_lower_block(
+					n,
+					k,
+					l.as_ptr(),
+					lda,
+					c.as_mut_ptr(),
+					ldc,
+					i0,
+					rows,
+				)
+			};
+			assert!(ok, "n={n} k={k}");
+			let want = c0(n);
+			for j in 0..n {
+				for i in 0..ldc {
+					let idx = i + j * ldc;
+					if i < j || i >= n || i < i0 || i >= i0 + rows {
+						assert!(
+							c[idx].to_bits() == want[idx].to_bits(),
+							"untouched entry written: n={n} k={k} ({i}, {j})"
+						);
+						continue;
+					}
+					let mut exact = want[idx];
+					let mut bound = 0.0f64;
+					for p in 0..k {
+						let (a, bb) = (l[i + p * lda], l[j + p * lda]);
+						exact -= a * bb;
+						bound += (a * bb).abs();
+					}
+					let tol = 4.0 * (k as f64) * f64::EPSILON * bound
+						+ f64::EPSILON * want[idx].abs();
+					assert!(
+						(c[idx] - exact).abs() <= tol,
+						"n={n} k={k} ({i}, {j}): {} vs {exact}",
+						c[idx]
+					);
+				}
+			}
+			if super::llt_packed_syrk_admitted() {
+				let mut g = c0(n);
+				let ran = unsafe {
+					private_gemm_x86::syrk_lower_block(
+						n,
+						k,
+						l.as_ptr(),
+						lda,
+						g.as_mut_ptr(),
+						ldc,
+						-1.0,
+						private_gemm_x86::Accum::Add,
+						i0,
+						rows,
+					)
+				};
+				assert!(ran);
+				assert!(
+					c.iter().zip(&g).all(|(x, y)| x.to_bits() == y.to_bits()),
+					"not bitwise the gated entry: n={n} k={k}"
+				);
+			}
+		}
+		for (n, k, i0, rows) in
+			[(200usize, 193usize, 0usize, 200usize), (200, 64, 0, 0), (200, 64, 150, 51)]
+		{
+			let mut c = c0(n);
+			let ok = unsafe {
+				b::ungated_syrk_lower_block(
+					n,
+					k,
+					l.as_ptr(),
+					lda,
+					c.as_mut_ptr(),
+					ldc,
+					i0,
+					rows,
+				)
+			};
+			assert!(!ok, "n={n} k={k} i0={i0} rows={rows}");
+			let want = c0(n);
+			assert!(c.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()));
 		}
 	}
 
