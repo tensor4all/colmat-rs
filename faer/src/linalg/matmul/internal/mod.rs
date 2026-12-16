@@ -123,15 +123,7 @@ pub fn spicy_matmul<I: Index, T: ComplexField>(
 			|| T::IS_NATIVE_C32
 	} {
 		use private_gemm_x86::*;
-		let feat = if std::arch::is_x86_feature_detected!("avx512f") {
-			Some(InstrSet::Avx512)
-		} else if std::arch::is_x86_feature_detected!("avx2")
-			&& std::arch::is_x86_feature_detected!("fma")
-		{
-			Some(InstrSet::Avx256)
-		} else {
-			None
-		};
+		let feat = crate::utils::x86_gemm_instr();
 		if let Some(feat) = feat {
 			let mut C = C;
 			let mut A = A;

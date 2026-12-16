@@ -1493,19 +1493,7 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 						#[cfg(all(target_arch = "x86_64", feature = "std"))]
 						{
 							use private_gemm_x86::*;
-							let feat = if std::arch::is_x86_feature_detected!(
-								"avx512f"
-							) {
-								Some(InstrSet::Avx512)
-							} else if std::arch::is_x86_feature_detected!(
-								"avx2"
-							) && std::arch::is_x86_feature_detected!(
-								"fma"
-							) {
-								Some(InstrSet::Avx256)
-							} else {
-								None
-							};
+							let feat = crate::utils::x86_gemm_instr();
 							if let Some(feat) = feat {
 								gemm(
 									DType::$kind,
@@ -1808,13 +1796,7 @@ fn matmul_uninit_imp<T: ComplexField>(
 			($kind:ident, $ty:ty) => {
 				unsafe {
 					use private_gemm_x86::*;
-					let feat = if std::arch::is_x86_feature_detected!("avx512f") {
-						Some(InstrSet::Avx512)
-					} else if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-						Some(InstrSet::Avx256)
-					} else {
-						None
-					};
+					let feat = crate::utils::x86_gemm_instr();
 					if let Some(feat) = feat {
 						let alpha: $ty = core::mem::transmute_copy(&alpha);
 						let dst = ptr as *mut $ty;

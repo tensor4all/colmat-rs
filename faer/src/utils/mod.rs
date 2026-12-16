@@ -8,6 +8,37 @@ pub(crate) mod partition;
 /// the parallel route onto a threadteam team, with [`team::with_team`] for the caller
 #[cfg(feature = "threadteam")]
 pub mod team;
+
+/// The instruction set the packed `x86_64` kernels of `t4a-private-gemm-x86` run with: AVX-512
+/// where `avx512f` is detected, else AVX2 where `avx2` and `fma` are, else none (the portable
+/// kernels). Every `private_gemm_x86` call site asks here, so a benchmark can force the AVX2
+/// kernels on an AVX-512 host (feature `bench-internals`, tensor4all/colmat-rs#253 E5).
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline]
+pub(crate) fn x86_gemm_instr() -> Option<private_gemm_x86::InstrSet> {
+	use private_gemm_x86::InstrSet;
+	let avx2 = || {
+		std::arch::is_x86_feature_detected!("avx2")
+			&& std::arch::is_x86_feature_detected!("fma")
+	};
+	#[cfg(feature = "bench-internals")]
+	if crate::bench_internals::x86_gemm_forced_avx2() && avx2() {
+		crate::bench_internals::count_x86_gemm(false);
+		return Some(InstrSet::Avx256);
+	}
+	let instr = if std::arch::is_x86_feature_detected!("avx512f") {
+		Some(InstrSet::Avx512)
+	} else if avx2() {
+		Some(InstrSet::Avx256)
+	} else {
+		None
+	};
+	#[cfg(feature = "bench-internals")]
+	if let Some(i) = instr {
+		crate::bench_internals::count_x86_gemm(matches!(i, InstrSet::Avx512));
+	}
+	instr
+}
 #[doc(hidden)]
 pub mod thread {
 	use crate::*;
