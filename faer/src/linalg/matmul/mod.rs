@@ -2449,7 +2449,7 @@ mod tests {
 	}
 	/// Below the flop floor `matmul` runs the sequential kernel whatever budget
 	/// the caller passes, above it the team splits the product into tiles, and above
-	/// `TILED_CEILING` it hands it to the kernel's own job grid: all three must compute
+	/// `cost::TILED_CEILING` it hands it to the kernel's own job grid: all three must compute
 	/// the same product, at a size in each regime.
 	#[test]
 	fn thread_budget_does_not_change_the_product() {
@@ -2459,7 +2459,7 @@ mod tests {
 			crate::utils::cost::serial_time(
 				640 * 640 * 640,
 				crate::utils::cost::gemm_ns_per_mac::<f64>(),
-			) > crate::utils::team::TILED_CEILING
+			) > crate::utils::cost::TILED_CEILING
 		);
 		for (m, k, n) in [
 			(32, 32, 32),
