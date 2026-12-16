@@ -3,6 +3,19 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Pending: short-destination GEMM tile route (#166)
+
+- **EXPERIMENT (route decision, no new timing)**: the team GEMM route decision lives in
+  `utils/cost.rs` (`gemm_tile_route`): products within the measured 8 ms `TILED_CEILING` take the
+  balanced tile route, and destinations at most 128 rows tall take it even above the ceiling so
+  they do not fall back to the whole-product blocked kernel route
+  ([#166](https://github.com/tensor4all/colmat-rs/issues/166)). The 128-row cap is inherited
+  from the tall-skinny record (`docs/worklogs/2026-11-11-faer-71-tall-skinny-reslab.md`), not
+  re-measured here. Exact unit `utils::cost::tests::gemm_tile_route_boundaries` pins both
+  boundaries, and `utils::team::tests::short_destination_above_the_ceiling_takes_the_tile_route`
+  pins the caller route. No new rate or timing claim; quiet-host acceptance remains open.
+  [Record](docs/worklogs/2026-12-16-short-destination-route-166.md).
+
 ## Pending: split-complex GEMM without FCMA
 
 - **EXPERIMENT (not measured)**: native `c32`/`c64` GEMM on std AArch64 with

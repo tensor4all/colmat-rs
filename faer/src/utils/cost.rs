@@ -1205,6 +1205,40 @@ pub(crate) fn serial_time(count: usize, ns: f64) -> Duration {
 	Duration::from_secs_f64(count as f64 * ns * 1e-9)
 }
 
+/// The serial time up to which a team product takes the balanced tile (short) route instead of
+/// the kernel's whole-product job grid. The kernel's grid is `ceil(m / (mf mr))` row bands by
+/// `ceil(n / 32)` column strips with `mf >= 2`, which is two jobs for eight members at `64^3`
+/// and balances only once the shape is large; a tile split is balanced at every size but packs
+/// every panel once per tile, so it loses once the product is long enough for that duplication
+/// to matter. Eight milliseconds is where the measured window closes on this host: `512^3`
+/// (`8.6 ms` of f64 work) is 17% slower split in `f` order because a 512-wide destination row
+/// stride lands on one L1 set, and the 3% that the split still wins at `480^3` is the last of
+/// it. That window is only 7% wide, so the bound is calibrated to this host's measured rates: a
+/// host class whose rate table understates the serial f64 rate by more than that puts `512^3`
+/// back on the split route and re-exposes the cliff. A complex MAC is 4.5 real ones in the rate
+/// table, so one bound in serial time covers every dtype (table:
+/// `docs/worklogs/2026-11-21-gemm-team-tile-split.md`).
+pub(crate) const TILED_CEILING: Duration = Duration::from_millis(8);
+
+/// The largest row count of a short destination: a destination this short cannot give the
+/// kernel's whole-product job grid enough row bands to cover the team, so even a product above
+/// [`TILED_CEILING`] takes the tile route and runs one sequential kernel call per output tile.
+///
+/// The cap is the inherited 128-row cap of the tall-skinny column-slab work recorded in
+/// `docs/worklogs/2026-11-11-faer-71-tall-skinny-reslab.md` (the destination above that cap in
+/// that record saw no slab). It is not re-measured on current main, so treat it as an inherited
+/// heuristic bounding the kernel's row tiling, which this crate cannot see.
+pub(crate) const SHORT_DESTINATION_MAX_ROWS: usize = 128;
+
+/// Whether a team product with an `m x n` destination and `estimate` serial time takes the
+/// short/tile route: products within [`TILED_CEILING`], or destinations at most
+/// [`SHORT_DESTINATION_MAX_ROWS`] rows tall, which must not fall back to the whole-product
+/// blocked kernel route just because their depth makes the product long (colmat-rs#166).
+/// The tile split still decides its own width and declines when no grid pays.
+pub(crate) fn gemm_tile_route(m: usize, estimate: Duration) -> bool {
+	estimate <= TILED_CEILING || m <= SHORT_DESTINATION_MAX_ROWS
+}
+
 impl ParShape {
 	/// The cost of one parallel section of `width` participants on this shape, in the steady
 	/// state (sections back to back); [`Duration::MAX`] for a sequential shape or `width < 2`.
@@ -2377,6 +2411,26 @@ mod tests {
 				assert!(work_ns >= want * 0.999, "{work_ns} {want}");
 			}
 		});
+	}
+
+	/// The short-destination route decision: the tile ceiling is exact at its nanosecond
+	/// boundary, and a destination at most 128 rows tall takes the short route even above the
+	/// ceiling while 129 rows follows the ceiling (colmat-rs#166).
+	#[test]
+	fn gemm_tile_route_boundaries() {
+		let below = TILED_CEILING - Duration::from_nanos(1);
+		let above = TILED_CEILING + Duration::from_nanos(1);
+		// exact ceiling boundary: `<=` takes the tile route
+		assert!(gemm_tile_route(129, TILED_CEILING));
+		assert!(!gemm_tile_route(129, above));
+		assert!(gemm_tile_route(129, below));
+		// row boundary: 128 rows is short, 129 is not
+		let long = Duration::from_secs(10);
+		assert!(gemm_tile_route(SHORT_DESTINATION_MAX_ROWS, long));
+		assert!(!gemm_tile_route(SHORT_DESTINATION_MAX_ROWS + 1, long));
+		// the cap itself is pinned, not inferred through the function
+		assert_eq!(SHORT_DESTINATION_MAX_ROWS, 128);
+		assert_eq!(TILED_CEILING, Duration::from_millis(8));
 	}
 
 	/// The column split of the block apply at the shapes of a `128 x 128` QR (block 8, target

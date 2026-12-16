@@ -446,22 +446,6 @@ impl<T> SendPtr<T> {
 	}
 }
 
-/// The serial time up to which [`gemm_team`] splits a product into balanced tiles instead of
-/// handing it to the `private_gemm_x86` kernel's own job grid. The kernel's grid is
-/// `ceil(m / (mf mr))` row bands by `ceil(n / 32)` column strips with `mf >= 2`, which is two
-/// jobs for eight members at `64^3` and balances only once the shape is large; a tile split is
-/// balanced at every size but packs every panel once per tile, so it loses once the product is
-/// long enough for that duplication to matter. Eight milliseconds is where the measured window
-/// closes on this host: `512^3` (`8.6 ms` of f64 work) is 17% slower split in `f` order because a
-/// 512-wide destination row stride lands on one L1 set, and the 3% that the split still wins at
-/// `480^3` is the last of it. That window is only 7% wide, so the bound is calibrated to this
-/// host's measured rates: a host class whose rate table understates the serial f64 rate by more
-/// than that puts `512^3` back on the split route and re-exposes the cliff. A complex MAC is 4.5
-/// real ones in the rate table, so one bound in serial time covers every dtype (table:
-/// `docs/worklogs/2026-11-21-gemm-team-tile-split.md`).
-pub(crate) const TILED_CEILING: core::time::Duration =
-	core::time::Duration::from_millis(8);
-
 /// Granularity of tile edges: a multiple of the register tile of the `gemm` micro kernels
 /// (f64 on aarch64: 8 rows, 4 columns), so a tile does not end in a partial micro panel unless
 /// the matrix does.
@@ -680,12 +664,15 @@ fn job_tables<R>(
 
 /// A plain product on a team token (`dst := alpha * dst + beta * lhs * rhs`, the contract of
 /// `gemm::gemm` as [`gemm_tiled`]): on x86_64 with AVX2 the `private_gemm_x86` kernel on the
-/// team's members. A product of at most [`TILED_CEILING`] serial work is cut into one tile per
-/// member, each a sequential kernel call ([`tile_split`], [`run_tiles`], one section); a longer
-/// one is handed to the kernel whole, which packs the shared panels once and runs its own job
-/// queue ([`kernel::with_fork`], width from the gate [`kernel::kernel_width`], two sections).
-/// Below both gates the same kernel runs on the calling thread. Other targets and dtypes take
-/// [`gemm_tiled`].
+/// team's members. A product of at most [`TILED_CEILING`](crate::utils::cost::TILED_CEILING)
+/// serial work, or one whose destination is short (at most
+/// [`SHORT_DESTINATION_MAX_ROWS`](crate::utils::cost::SHORT_DESTINATION_MAX_ROWS) rows), is cut
+/// into one tile per member, each a sequential kernel call ([`tile_split`], [`run_tiles`], one
+/// section); a longer one with a taller destination is handed to the kernel whole, which packs
+/// the shared panels once and runs its own job queue ([`kernel::with_fork`], width from the gate
+/// [`kernel::kernel_width`], two sections). The route decision lives in
+/// [`gemm_tile_route`](crate::utils::cost::gemm_tile_route). Below both gates the same kernel
+/// runs on the calling thread. Other targets and dtypes take [`gemm_tiled`].
 ///
 /// A product the kernel runs whole takes its parallel job tables from [`job_tables`], the calling
 /// thread's reusable workspace, so a warm product allocates nothing (faer#223); a product that
@@ -784,10 +771,11 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 		);
 		// The kernel's own grid of jobs is `ceil(m / (mf * mr)) * ceil(n / (nf * nr))` with
 		// `mf >= 2` and `nf * nr = 32`, which does not follow the team's width: at 64^3 it
-		// makes two jobs for eight members. A small product instead gives every member a tile
-		// of [`tile_grid`], each a sequential kernel call, which balances both dimensions and
-		// opens one section instead of two.
-		if estimate <= TILED_CEILING {
+		// makes two jobs for eight members, and a short destination leaves the grid without
+		// enough row bands. The cost model's route decision (`gemm_tile_route`) instead gives
+		// every member a tile of [`tile_grid`], each a sequential kernel call, which balances
+		// both dimensions and opens one section instead of two.
+		if crate::utils::cost::gemm_tile_route(m, estimate) {
 			if let Some(grid) = tile_split(&team, m, n, estimate) {
 				// SAFETY: `m`, `n` and the strides are the ones of this call.
 				unsafe {
@@ -3639,9 +3627,57 @@ mod tests {
 		.expect("a team token");
 	}
 
+	/// A short destination (`m <= SHORT_DESTINATION_MAX_ROWS`) takes the tile route even when
+	/// its serial estimate is above `cost::TILED_CEILING`; one row taller takes the kernel grid.
+	/// The synthetic rate makes the estimate exceed the ceiling with tiny operands.
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn short_destination_above_the_ceiling_takes_the_tile_route() {
+		if super::kernel::available::<f64>().is_none() {
+			return;
+		}
+		for (m, tiled) in [(128usize, true), (129usize, false)] {
+			let (n, k) = (8usize, 4usize);
+			let lhs = Mat::<f64>::from_fn(m, k, |i, j| (i + j) as f64 * 0.01);
+			let rhs = Mat::<f64>::from_fn(k, n, |i, j| (i + 2 * j) as f64 * 0.1);
+			let mut dst = Mat::<f64>::zeros(m, n);
+			let ns_per_mac = 1.0e9;
+			assert!(
+				crate::utils::cost::serial_time(
+					m * n * k,
+					ns_per_mac,
+				) > crate::utils::cost::TILED_CEILING
+			);
+			let ((), st) = counted(2, |par| {
+				let Par::Team(team) = par else {
+					unreachable!()
+				};
+				// SAFETY: the pointers and strides describe the live `dst`, `lhs` and `rhs`
+				// matrices of this call.
+				unsafe {
+					gemm_team::<f64>(
+						team, m, n, k, ns_per_mac,
+						dst.as_ptr_mut(), dst.col_stride(), dst.row_stride(), false,
+						lhs.as_ptr(), lhs.col_stride(), lhs.row_stride(),
+						rhs.as_ptr(), rhs.col_stride(), rhs.row_stride(),
+						1.0, 0.0, false, false,
+					)
+				};
+			});
+			if tiled {
+				assert_eq!(st.gemm_tiled, 1, "m={m}: {st:?}");
+				assert_eq!(st.gemm_team_kernel, 0, "m={m}: {st:?}");
+			} else {
+				assert_eq!(st.gemm_team_kernel, 1, "m={m}: {st:?}");
+				assert_eq!(st.gemm_tiled, 0, "m={m}: {st:?}");
+			}
+		}
+	}
+
 	/// Every route that reaches the kernel on a team agrees with sequential: below
-	/// [`TILED_CEILING`] the team cuts the product into tiles and above it the kernel runs its
-	/// own job grid (not an outside runtime, not a silent sequential call).
+	/// [`cost::TILED_CEILING`](crate::utils::cost::TILED_CEILING) the team cuts the product
+	/// into tiles and above it the kernel runs its own job grid (not an outside runtime, not a
+	/// silent sequential call).
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	#[test]
 	fn team_kernel_products_match_sequential_for_every_dtype() {
@@ -3656,14 +3692,14 @@ mod tests {
 			// the long shape is 1.5 times the ceiling of this dtype's own rate, so the
 			// kernel's grid is covered for the cheap (f32) and the expensive (c64) MAC too
 			let rate = crate::utils::cost::gemm_ns_per_mac::<T>();
-			let side = (1.5e9 * TILED_CEILING.as_secs_f64() / rate).cbrt()
+			let side = (1.5e9 * crate::utils::cost::TILED_CEILING.as_secs_f64() / rate).cbrt()
 				as usize
 				+ 8;
 			// `333 x 287 x 211` must stay below the ceiling for every dtype, or the
 			// tile route this case asserts is not the one that runs
 			assert!(
 				crate::utils::cost::serial_time(333 * 287 * 211, rate)
-					<= TILED_CEILING
+					<= crate::utils::cost::TILED_CEILING
 			);
 			for (m, n, k, kernel_grid) in [
 				(333usize, 287usize, 211usize, false),
@@ -3915,7 +3951,7 @@ mod tests {
 			lower_diff(&llt_with(Par::Seq, wide), &got) < 1e-8,
 			"llt 128"
 		);
-		// the 128-wide trailing products are below `TILED_CEILING`: the split route carries them
+		// the 128-wide trailing products are below `cost::TILED_CEILING`: the split route carries them
 		assert!(st.gemm_team_kernel + st.gemm_tiled > 0, "llt 128: {st:?}");
 		let ldlt = |par: Par| {
 			let mut f = spd.clone();
