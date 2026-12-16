@@ -67,7 +67,8 @@ fn factor(a: &Mat<f64>, bs: usize) -> (Mat<f64>, usize, usize) {
 
 fn residual(a: &Mat<f64>, l: &Mat<f64>) -> f64 {
 	let n = a.nrows();
-	let low = Mat::<f64>::from_fn(n, n, |i, j| if i >= j { l[(i, j)] } else { 0.0 });
+	let low =
+		Mat::<f64>::from_fn(n, n, |i, j| if i >= j { l[(i, j)] } else { 0.0 });
 	let llt = &low * low.transpose();
 	let (mut num, mut den) = (0.0f64, 0.0f64);
 	for j in 0..n {
@@ -93,7 +94,13 @@ fn forced_routes_run_what_they_say() {
 
 	// a 200 x 64 update alone: one packed block on `Par::Seq`, or the generic product
 	let l = Mat::<f64>::from_fn(200, 64, |i, j| ((i * 3 + j) % 7) as f64 / 7.0);
-	let c0 = Mat::<f64>::from_fn(200, 200, |i, j| if i >= j { 1.0 } else { f64::from_bits(SENTINEL) });
+	let c0 = Mat::<f64>::from_fn(200, 200, |i, j| {
+		if i >= j {
+			1.0
+		} else {
+			f64::from_bits(SENTINEL)
+		}
+	});
 	let mut updates = Vec::new();
 	for route in [LltUpdateRoute::Generic, LltUpdateRoute::Packed] {
 		if !set_llt_update_route(route) {
@@ -101,7 +108,10 @@ fn forced_routes_run_what_they_say() {
 		}
 		let mut c = c0.clone();
 		let blocks = llt_trailing_update(l.as_ref(), c.as_mut(), Par::Seq);
-		assert!(blocks == usize::from(route == LltUpdateRoute::Packed), "{route:?}");
+		assert!(
+			blocks == usize::from(route == LltUpdateRoute::Packed),
+			"{route:?}"
+		);
 		assert!(upper_untouched(&c), "{route:?}");
 		updates.push(c);
 	}
@@ -142,7 +152,10 @@ fn forced_routes_run_what_they_say() {
 			let (lk, packed_k, generic_k) = factor(&a, bs);
 			// the number of updates does not depend on the route; on `Par::Seq` every
 			// routed update is one block
-			assert!(packed_k > 0 && packed_k + generic_k == generic_g, "bs={bs}");
+			assert!(
+				packed_k > 0 && packed_k + generic_k == generic_g,
+				"bs={bs}"
+			);
 			assert!(residual(&a, &lk) < 1e-15, "bs={bs}");
 			assert!(upper_untouched(&lk), "bs={bs}");
 			if admitted {

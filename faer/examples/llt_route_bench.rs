@@ -57,8 +57,8 @@
 #[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
 mod imp {
 	use colmat::bench_internals::{
-		LltUpdateRoute, llt_packed_admitted_by_production,
-		llt_trailing_update, llt_update_counts, set_llt_update_route,
+		LltUpdateRoute, llt_packed_admitted_by_production, llt_trailing_update,
+		llt_update_counts, set_llt_update_route,
 	};
 	use colmat::dyn_stack::{MemBuffer, MemStack};
 	use colmat::linalg::cholesky::llt::factor::{
@@ -90,8 +90,16 @@ mod imp {
 			threads: args.get(2).map_or(1, |s| s.parse().expect("threads")),
 			reps: if route { 15 } else { 11 },
 			warmup: if route { 3 } else { 2 },
-			n: if route { vec![512, 1024, 2048] } else { vec![512, 1024] },
-			bs: if route { vec![32, 64] } else { vec![16, 32, 64, 128] },
+			n: if route {
+				vec![512, 1024, 2048]
+			} else {
+				vec![512, 1024]
+			},
+			bs: if route {
+				vec![32, 64]
+			} else {
+				vec![16, 32, 64, 128]
+			},
 		};
 		let mut i = 3;
 		while i + 1 < args.len() {
@@ -207,7 +215,11 @@ mod imp {
 	fn residual(a: &Mat<f64>, l: &Mat<f64>) -> f64 {
 		let n = a.nrows();
 		let low =
-			Mat::<f64>::from_fn(n, n, |i, j| if i >= j { l[(i, j)] } else { 0.0 });
+			Mat::<f64>::from_fn(
+				n,
+				n,
+				|i, j| if i >= j { l[(i, j)] } else { 0.0 },
+			);
 		let llt = &low * low.transpose();
 		let (mut num, mut den) = (0.0f64, 0.0f64);
 		for j in 0..n {
@@ -221,7 +233,8 @@ mod imp {
 
 	fn same_bits(x: &Mat<f64>, y: &Mat<f64>) -> bool {
 		let n = x.nrows();
-		(0..n).all(|j| (0..n).all(|i| x[(i, j)].to_bits() == y[(i, j)].to_bits()))
+		(0..n)
+			.all(|j| (0..n).all(|i| x[(i, j)].to_bits() == y[(i, j)].to_bits()))
 	}
 
 	fn rel_diff(x: &Mat<f64>, y: &Mat<f64>) -> f64 {
@@ -238,7 +251,12 @@ mod imp {
 
 	/// Asserts the routes and the numerics of one `(n, bs)` cell; returns the
 	/// production factor.
-	fn check_cell(n: usize, bs: usize, mut par: Par, threads: usize) -> Mat<f64> {
+	fn check_cell(
+		n: usize,
+		bs: usize,
+		mut par: Par,
+		threads: usize,
+	) -> Mat<f64> {
 		let a = spd(n);
 		let p = params::<f64>(bs);
 		let mut mem =
@@ -279,7 +297,8 @@ mod imp {
 						&& (packed_u > 0) == admitted),
 				"update set route {route:?} n={n} bs={bs}: {packed_u}"
 			);
-			let upper = (0..n).all(|j| (0..j).all(|i| l[(i, j)].to_bits() == SENTINEL));
+			let upper =
+				(0..n).all(|j| (0..j).all(|i| l[(i, j)].to_bits() == SENTINEL));
 			assert!(upper, "strict upper written: {route:?} n={n} bs={bs}");
 			let r = residual(&a, &l);
 			assert!(r < 1e-14, "residual {r:e}: {route:?} n={n} bs={bs}");
@@ -308,9 +327,9 @@ mod imp {
 		let cpu = std::fs::read_to_string("/proc/cpuinfo")
 			.ok()
 			.and_then(|s| {
-				s.lines()
-					.find(|l| l.starts_with("model name"))
-					.map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string())
+				s.lines().find(|l| l.starts_with("model name")).map(|l| {
+					l.split(':').nth(1).unwrap_or("").trim().to_string()
+				})
 			})
 			.unwrap_or_default();
 		println!(
@@ -331,11 +350,9 @@ mod imp {
 					}
 					let a = spd(n);
 					let p = params::<f64>(bs);
-					let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
-						n,
-						par.shape(),
-						p,
-					));
+					let mut mem = MemBuffer::new(cholesky_in_place_scratch::<
+						f64,
+					>(n, par.shape(), p));
 					let mut work = Mat::<f64>::zeros(n, n);
 					let bs_eff = bs.min(n.next_power_of_two() / 2).max(1);
 					let update_flops: f64 = steps(n, bs)
@@ -350,17 +367,35 @@ mod imp {
 								let arm = (rep + s) % ARMS.len();
 								assert!(set_llt_update_route(ARMS[arm]));
 								let ms = if kind == "update" {
-									update_set(&l, &a, &mut work, bs, par.reborrow())
+									update_set(
+										&l,
+										&a,
+										&mut work,
+										bs,
+										par.reborrow(),
+									)
 								} else {
-									factor_into(&a, &mut work, &mut mem, par.reborrow(), p)
+									factor_into(
+										&a,
+										&mut work,
+										&mut mem,
+										par.reborrow(),
+										p,
+									)
 								};
 								if rep >= o.warmup {
 									t[arm].push(ms);
 								}
 							}
 						}
-						assert!(set_llt_update_route(LltUpdateRoute::Production));
-						let flops = if kind == "update" { update_flops } else { factor_flops };
+						assert!(set_llt_update_route(
+							LltUpdateRoute::Production
+						));
+						let flops = if kind == "update" {
+							update_flops
+						} else {
+							factor_flops
+						};
 						let base = quartiles(t[0].clone()).0;
 						for (arm, samples) in t.into_iter().enumerate() {
 							let (med, q1, q3) = quartiles(samples);
@@ -425,11 +460,12 @@ mod imp {
 				}
 			});
 			let auto = <LltParams as Auto<T>>::auto();
-			let mut variants: Vec<(String, Spec<LltParams, T>)> = o
-				.bs
-				.iter()
-				.map(|&bs| (format!("bs={bs}/rt={}", bs.min(32)), params::<T>(bs)))
-				.collect();
+			let mut variants: Vec<(String, Spec<LltParams, T>)> =
+				o.bs.iter()
+					.map(|&bs| {
+						(format!("bs={bs}/rt={}", bs.min(32)), params::<T>(bs))
+					})
+					.collect();
 			variants.push((
 				format!(
 					"auto(bs={}/rt={})",
@@ -440,7 +476,11 @@ mod imp {
 			let mut mems: Vec<MemBuffer> = variants
 				.iter()
 				.map(|(_, p)| {
-					MemBuffer::new(cholesky_in_place_scratch::<T>(n, par.shape(), *p))
+					MemBuffer::new(cholesky_in_place_scratch::<T>(
+						n,
+						par.shape(),
+						*p,
+					))
 				})
 				.collect();
 			let mut work = Mat::<T>::zeros(n, n);
@@ -490,7 +530,9 @@ mod imp {
 			Some("route") => route_cmd(&parse(&args, true), false),
 			Some("blocks") => blocks_cmd(&parse(&args, false)),
 			_ => {
-				eprintln!("usage: llt_route_bench (check|route|blocks) <threads> [options]");
+				eprintln!(
+					"usage: llt_route_bench (check|route|blocks) <threads> [options]"
+				);
 				std::process::exit(2);
 			},
 		}

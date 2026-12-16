@@ -87,7 +87,11 @@ pub fn llt_packed_admitted_by_production() -> bool {
 /// One LLT trailing update `C -= L L^T` on the lower triangle of `c` (`l` is `n x k`, `c` is
 /// `n x n`), exactly as the factorization runs it under the current route. Returns the number of
 /// packed row blocks, `0` when the generic product ran.
-pub fn llt_trailing_update(l: MatRef<'_, f64>, c: MatMut<'_, f64>, par: Par) -> usize {
+pub fn llt_trailing_update(
+	l: MatRef<'_, f64>,
+	c: MatMut<'_, f64>,
+	par: Par,
+) -> usize {
 	crate::linalg::cholesky::ldlt::factor::llt_trailing_update(l, c, par)
 }
 

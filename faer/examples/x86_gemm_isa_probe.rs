@@ -26,7 +26,9 @@
 
 #[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
 mod imp {
-	use colmat::bench_internals::{set_x86_gemm_force_avx2, x86_gemm_dispatch_counts};
+	use colmat::bench_internals::{
+		set_x86_gemm_force_avx2, x86_gemm_dispatch_counts,
+	};
 	use colmat::{Accum, Mat, Par};
 	use std::time::Instant;
 
@@ -51,16 +53,21 @@ mod imp {
 
 	pub fn main() {
 		let args: Vec<String> = std::env::args().collect();
-		let threads: usize = args.get(1).map_or(1, |s| s.parse().expect("threads"));
+		let threads: usize =
+			args.get(1).map_or(1, |s| s.parse().expect("threads"));
 		let (mut reps, mut warmup) = (15usize, 3usize);
-		let mut sizes = vec![64usize, 128, 256, 511, 512, 513, 1023, 1024, 1025];
+		let mut sizes =
+			vec![64usize, 128, 256, 511, 512, 513, 1023, 1024, 1025];
 		let mut i = 2;
 		while i + 1 < args.len() {
 			let v = &args[i + 1];
 			match args[i].as_str() {
 				"--reps" => reps = v.parse().expect("reps"),
 				"--warmup" => warmup = v.parse().expect("warmup"),
-				"--n" => sizes = v.split(',').map(|x| x.parse().expect("n")).collect(),
+				"--n" => {
+					sizes =
+						v.split(',').map(|x| x.parse().expect("n")).collect()
+				},
 				other => panic!("unknown option {other}"),
 			}
 			i += 2;
@@ -76,8 +83,12 @@ mod imp {
 		colmat::team::with_team(threads, |mut par| {
 			for &n in &sizes {
 				// small integers: every product is exact, so both arms must match it bitwise
-				let a = Mat::<f64>::from_fn(n, n, |i, j| ((i * 3 + j * 5) % 7) as f64 - 3.0);
-				let b = Mat::<f64>::from_fn(n, n, |i, j| ((i * 11 + j) % 5) as f64 - 2.0);
+				let a = Mat::<f64>::from_fn(n, n, |i, j| {
+					((i * 3 + j * 5) % 7) as f64 - 3.0
+				});
+				let b = Mat::<f64>::from_fn(n, n, |i, j| {
+					((i * 11 + j) % 5) as f64 - 2.0
+				});
 				let mut c = Mat::<f64>::zeros(n, n);
 				let mut first: Option<Mat<f64>> = None;
 				for (name, force) in arms {
@@ -86,15 +97,27 @@ mod imp {
 					gemm(&mut c, &a, &b, par.reborrow());
 					let (x1, y1) = x86_gemm_dispatch_counts();
 					let (x, y) = (x1 - x0, y1 - y0);
-					let ok = if force || !avx512 { x == 0 && y > 0 } else { x > 0 && y == 0 };
-					assert!(ok, "arm {name} n={n}: avx512 {x}, avx2 {y} dispatches");
+					let ok = if force || !avx512 {
+						x == 0 && y > 0
+					} else {
+						x > 0 && y == 0
+					};
+					assert!(
+						ok,
+						"arm {name} n={n}: avx512 {x}, avx2 {y} dispatches"
+					);
 					match &first {
 						None => {
 							// spot-check the classical product on a few columns
 							for j in [0, n / 2, n - 1] {
 								for i in 0..n {
-									let e: f64 = (0..n).map(|p| a[(i, p)] * b[(p, j)]).sum();
-									assert!(c[(i, j)] == e, "arm {name} n={n} ({i}, {j})");
+									let e: f64 = (0..n)
+										.map(|p| a[(i, p)] * b[(p, j)])
+										.sum();
+									assert!(
+										c[(i, j)] == e,
+										"arm {name} n={n} ({i}, {j})"
+									);
 								}
 							}
 							first = Some(c.clone());
@@ -136,5 +159,7 @@ fn main() {
 
 #[cfg(not(all(target_arch = "x86_64", feature = "bench-internals")))]
 fn main() {
-	eprintln!("x86_gemm_isa_probe needs x86_64 and the `bench-internals` feature");
+	eprintln!(
+		"x86_gemm_isa_probe needs x86_64 and the `bench-internals` feature"
+	);
 }
