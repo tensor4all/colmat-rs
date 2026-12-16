@@ -127,7 +127,7 @@ fitted to measurements, not to peak arithmetic.
   `t4a-gemm` SME kernel wherever the `sme_thresholds` gate allows it for f32, f64, c32 and c64; at
   6T, products that the gate would send to SME as one call fall back to NEON because the team
   split creates smaller tile calls. `Rates::AARCH64_APPLE.gemm_mac` still prices the NEON rate and
-  overestimates SLA-routed products several-fold.
+  overestimates SME-routed products several-fold.
 - Needed on M5 Max (pinned conditions per the benchmark rules, no other load), recording
   `threads` and `sme_units` separately:
   - per-cluster SME throughput for f32, f64 and c64, super cluster vs performance clusters;
