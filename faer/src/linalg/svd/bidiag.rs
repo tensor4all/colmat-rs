@@ -625,20 +625,49 @@ fn bidiag_blocked_panel<T: ComplexField>(
 /// amplifying scale can expose products already lost to underflow; a non-finite
 /// accumulator can have overflowed before normalization. Recompute those products
 /// from the finished reflector rather than trying to repair lost information.
+///
+/// Underflow costs each of the `ncols` terms at most `min_positive * eps` (absolute, the
+/// spacing of the subnormals), so after the amplification by `|s|` the error is below
+/// `eps * max |x|` unless the finished product is itself as small as
+/// `|s| * ncols * min_positive`; only then is it recomputed (with headroom 4 for `abs1` and the
+/// two real products of a complex term). An amplifying scale is the common case -- it is any
+/// reflected row of norm below one, about nine steps in ten of a values-only SVD of a matrix with
+/// entries in `[-0.5, 0.5]` at `n = 1024` -- and the unconditional recompute it used to trigger
+/// was a second pass over the trailing block in each of them (tensor4all/colmat-rs#259).
+#[cfg(test)]
+std::thread_local! {
+	/// recomputed products of this thread, for the test that pins when the fused one is kept
+	static FINISH_RECOMPUTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 fn bidiag_panel_finish_product<T: ComplexField>(
 	B: MatRef<'_, T>,
 	w: ColRef<'_, T>,
 	mut x: ColMut<'_, T>,
 	w_scale: &T,
 ) {
-	let mut recompute = w_scale.abs() > one::<T::Real>();
-	if !recompute {
-		let s = w_scale.conj();
-		z!(x.rb_mut(), B.col(0)).for_each(|uz!(x, a)| {
-			recompute |= !x.is_finite();
-			*x = &s * &*x + a;
-			recompute |= !x.is_finite();
-		});
+	let s_abs = w_scale.abs();
+	let amplifies = s_abs > one::<T::Real>();
+	let s = w_scale.conj();
+	let mut recompute = false;
+	let mut max = zero::<T::Real>();
+	z!(x.rb_mut(), B.col(0)).for_each(|uz!(x, a)| {
+		recompute |= !x.is_finite();
+		*x = &s * &*x + a;
+		recompute |= !x.is_finite();
+		let abs = x.abs1();
+		if abs > max {
+			max = abs;
+		}
+	});
+	if amplifies && !recompute {
+		let floor = s_abs
+			* from_f64::<T::Real>(4.0 * B.ncols() as f64)
+			* min_positive::<T::Real>();
+		recompute = !(max >= floor);
+	}
+	#[cfg(test)]
+	if recompute {
+		FINISH_RECOMPUTES.with(|c| c.set(c.get() + 1));
 	}
 	if recompute {
 		matmul(x, Accum::Replace, B, w.conjugate(), one(), Par::Seq);
@@ -1574,6 +1603,47 @@ mod tests {
 			passed &= relative_error <= 4.0 * f64::EPSILON;
 		}
 		assert!(passed);
+	}
+
+	/// An amplifying reflector scale keeps the fused product when it is far above the underflow
+	/// floor (a row of norm below one, the common case), and recomputes it when the products
+	/// underflowed (tensor4all/colmat-rs#259).
+	#[test]
+	fn fused_product_recomputes_only_near_underflow() {
+		for (scale, recomputes) in [(0.05_f64, false), (1e-3, false), (1e-200, true)] {
+			let b = Mat::from_fn(3, 3, |i, j| scale * (1.0 + (i + 2 * j) as f64));
+			let u = Col::<f64>::zeros(3);
+			let mut y = Col::<f64>::zeros(3);
+			let mut w = Col::<f64>::zeros(3);
+			let mut acc = Col::<f64>::zeros(3);
+			bidiag_panel_fused_pass(
+				b.as_ref(),
+				u.as_ref(),
+				y.as_mut(),
+				w.as_mut(),
+				acc.as_mut(),
+				&1.0,
+			);
+			let (mut head, tail) = w.as_mut().split_at_row_mut(1);
+			let info = make_householder_in_place(&mut head[0], tail);
+			head[0] = 1.0;
+			assert!(info.head_with_beta_inv.abs() > 1.0, "scale={scale:e}");
+			let before = FINISH_RECOMPUTES.with(|c| c.get());
+			bidiag_panel_finish_product(
+				b.as_ref(),
+				w.as_ref(),
+				acc.as_mut(),
+				&info.head_with_beta_inv,
+			);
+			let recomputed = FINISH_RECOMPUTES.with(|c| c.get()) - before;
+			assert_eq!(recomputed == 1, recomputes, "scale={scale:e}");
+			for k in 1..3 {
+				let two_pass =
+					b[(k, 0)] + b[(k, 1)] * w[1] + b[(k, 2)] * w[2];
+				let err = ((acc[k] - two_pass) / two_pass).abs();
+				assert!(err <= 8.0 * f64::EPSILON, "scale={scale:e} k={k}: {err:e}");
+			}
+		}
 	}
 
 	#[test]
