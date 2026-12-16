@@ -1549,62 +1549,88 @@ mod llt_layout_tests {
 	}
 
 	/// The LLT default blocking per host class (#192, #257): 32/64 for `f64`/`c64` and the LDLT
-	/// defaults for `f32`/`c32` everywhere except AVX2-only `x86_64`, which gets 32/32 for all four
-	/// types, unless the `f64` update takes the packed kernel there (then 32/64). `auto` is the
-	/// table's row for this process.
+	/// defaults for `f32`/`c32` everywhere except AVX2-only `x86_64` with a small L2, which gets
+	/// 32/32 for all four types, unless the `f64` update takes the packed kernel there (then
+	/// 32/64). `auto` is the table's row for this process.
 	#[test]
 	fn llt_default_blocking() {
-		use crate::linalg::cholesky::llt::factor::{LltDtype, llt_blocking};
+		use crate::linalg::cholesky::llt::factor::{
+			LltDtype, llt_blocking, llt_small_l2,
+		};
 		use crate::utils::cost::HostClass;
 		let ldlt = <LdltParams as Auto<f32>>::auto();
 		let ldlt = (ldlt.recursion_threshold, ldlt.block_size);
 		assert!(ldlt == (64, 128));
 		for host in HostClass::ALL {
 			for packed in [false, true] {
-				let get = |d| llt_blocking(host, d, packed, ldlt);
-				assert!(get(LltDtype::Other) == ldlt, "{host:?}");
-				if host == HostClass::X86_64Avx2 {
-					let f64_want = if packed { (32, 64) } else { (32, 32) };
-					assert!(
-						get(LltDtype::F64) == f64_want,
-						"{host:?} {packed}"
-					);
-					for d in [LltDtype::C64, LltDtype::F32, LltDtype::C32] {
-						assert!(get(d) == (32, 32), "{host:?} {d:?} {packed}");
+				for small in [false, true] {
+					let get = |d| llt_blocking(host, d, packed, small, ldlt);
+					let at = (host, packed, small);
+					assert!(get(LltDtype::Other) == ldlt, "{at:?}");
+					if host == HostClass::X86_64Avx2 && small {
+						let f64_want = if packed { (32, 64) } else { (32, 32) };
+						assert!(get(LltDtype::F64) == f64_want, "{at:?}");
+						for d in [LltDtype::C64, LltDtype::F32, LltDtype::C32] {
+							assert!(get(d) == (32, 32), "{at:?} {d:?}");
+						}
+					} else {
+						assert!(get(LltDtype::F64) == (32, 64), "{at:?}");
+						assert!(get(LltDtype::C64) == (32, 64), "{at:?}");
+						assert!(get(LltDtype::F32) == ldlt, "{at:?}");
+						assert!(get(LltDtype::C32) == ldlt, "{at:?}");
 					}
-				} else {
-					assert!(
-						get(LltDtype::F64) == (32, 64),
-						"{host:?} {packed}"
-					);
-					assert!(
-						get(LltDtype::C64) == (32, 64),
-						"{host:?} {packed}"
-					);
-					assert!(get(LltDtype::F32) == ldlt, "{host:?} {packed}");
-					assert!(get(LltDtype::C32) == ldlt, "{host:?} {packed}");
 				}
 			}
 		}
 		let host = HostClass::detect();
+		let small = host == HostClass::X86_64Avx2 && llt_small_l2();
 		let packed = super::llt_packed_syrk_admitted();
 		let auto = |p: LltParams| (p.recursion_threshold, p.block_size);
 		assert!(
 			auto(<LltParams as Auto<f64>>::auto())
-				== llt_blocking(host, LltDtype::F64, packed, ldlt)
+				== llt_blocking(host, LltDtype::F64, packed, small, ldlt)
 		);
 		assert!(
 			auto(<LltParams as Auto<c64>>::auto())
-				== llt_blocking(host, LltDtype::C64, false, ldlt)
+				== llt_blocking(host, LltDtype::C64, false, small, ldlt)
 		);
 		assert!(
 			auto(<LltParams as Auto<f32>>::auto())
-				== llt_blocking(host, LltDtype::F32, false, ldlt)
+				== llt_blocking(host, LltDtype::F32, false, small, ldlt)
 		);
 		assert!(
 			auto(<LltParams as Auto<c32>>::auto())
-				== llt_blocking(host, LltDtype::C32, false, ldlt)
+				== llt_blocking(host, LltDtype::C32, false, small, ldlt)
 		);
+	}
+
+	/// The L2 probe reads this machine's CPUID: a reported size is a plausible L2 (64 KiB to
+	/// 64 MiB), and on Linux it is the L2 size sysfs gives for one of the CPUs (on a hybrid part
+	/// the core types differ, and the probe reads whichever core ran it).
+	#[cfg(target_arch = "x86_64")]
+	#[test]
+	fn llt_l2_probe() {
+		let got = crate::linalg::cholesky::llt::factor::l2_bytes_for_test();
+		if let Some(b) = got {
+			assert!((64 << 10..=64 << 20).contains(&b), "{b}");
+		}
+		#[cfg(all(target_os = "linux", feature = "std"))]
+		if let Some(b) = got {
+			let mut sizes = alloc::vec::Vec::new();
+			for cpu in 0..1024 {
+				let path =
+					std::format!("/sys/devices/system/cpu/cpu{cpu}/cache/index2/size");
+				let Ok(s) = std::fs::read_to_string(path) else {
+					continue;
+				};
+				if let Some(k) =
+					s.trim().strip_suffix('K').and_then(|k| k.parse::<usize>().ok())
+				{
+					sizes.push(k * 1024);
+				}
+			}
+			assert!(sizes.is_empty() || sizes.contains(&b), "cpuid {b} vs sysfs {sizes:?}");
+		}
 	}
 
 	/// The default LLT gives the same bits on every team width, column-major and row-major, at

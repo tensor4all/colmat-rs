@@ -6,16 +6,17 @@
 //!
 //! The default block size and recursion threshold depend on the host
 //! (`LltParams::auto`, [#257]). On AVX2-only `x86_64` (AVX2 and FMA, no
-//! AVX-512) every scalar type gets 32/32: on an i9-9900K with a small
-//! per-core L2, a 32-wide block reduced time by about 19% at 1 thread,
-//! n = 1024, `f64` column-major against the 64-wide one, and 20-27% for
-//! `c64` (n = 512), `f32` (n = 1024) and `c32` (n = 512, 1024) against their
-//! defaults; no measured cell lost more than a few percent. The exception
-//! there is `f64` on the CPUs whose trailing update takes the packed 8x6
-//! kernel (Haswell to Coffee Lake), where 64 measured fastest. Every other host keeps the Zen 5 tuned `f64`/`c64`
-//! values, block size 64 and recursion threshold 32 ([#192] and [#199]), and
-//! the LDLT defaults for `f32`/`c32`. A different blocking only changes
-//! rounding.
+//! AVX-512) with a per-core L2 of at most 512 KiB (Haswell to Coffee Lake),
+//! every scalar type gets 32/32: on an i9-9900K (256 KiB L2) a 32-wide block
+//! reduced time by about 19% at 1 thread, n = 1024, `f64` column-major against
+//! the 64-wide one, and by 20-27% for `c64` (n = 512), `f32` (n = 1024) and
+//! `c32` (n = 512, 1024) against their defaults. The exception there is `f64`
+//! on the CPUs whose trailing update takes the packed 8x6 kernel (the same
+//! Haswell to Coffee Lake cores), where 64 measured fastest. Every other host,
+//! an AVX2 core with a large L2 included (on an i9-13900HX P-core, 2 MiB L2,
+//! 32 was the slowest), keeps the Zen 5 tuned `f64`/`c64` values, block size 64
+//! and recursion threshold 32 ([#192] and [#199]), and the LDLT defaults for
+//! `f32`/`c32`. A different blocking only changes rounding.
 //!
 //! To choose another pair, override both fields through [`crate::Spec`] and
 //! pass the parameters to the low-level factorization and scratch-size routines:
