@@ -1610,8 +1610,11 @@ mod tests {
 	/// underflowed (tensor4all/colmat-rs#259).
 	#[test]
 	fn fused_product_recomputes_only_near_underflow() {
-		for (scale, recomputes) in [(0.05_f64, false), (1e-3, false), (1e-200, true)] {
-			let b = Mat::from_fn(3, 3, |i, j| scale * (1.0 + (i + 2 * j) as f64));
+		for (scale, recomputes) in
+			[(0.05_f64, false), (1e-3, false), (1e-200, true)]
+		{
+			let b =
+				Mat::from_fn(3, 3, |i, j| scale * (1.0 + (i + 2 * j) as f64));
 			let u = Col::<f64>::zeros(3);
 			let mut y = Col::<f64>::zeros(3);
 			let mut w = Col::<f64>::zeros(3);
@@ -1638,10 +1641,12 @@ mod tests {
 			let recomputed = FINISH_RECOMPUTES.with(|c| c.get()) - before;
 			assert_eq!(recomputed == 1, recomputes, "scale={scale:e}");
 			for k in 1..3 {
-				let two_pass =
-					b[(k, 0)] + b[(k, 1)] * w[1] + b[(k, 2)] * w[2];
+				let two_pass = b[(k, 0)] + b[(k, 1)] * w[1] + b[(k, 2)] * w[2];
 				let err = ((acc[k] - two_pass) / two_pass).abs();
-				assert!(err <= 8.0 * f64::EPSILON, "scale={scale:e} k={k}: {err:e}");
+				assert!(
+					err <= 8.0 * f64::EPSILON,
+					"scale={scale:e} k={k}: {err:e}"
+				);
 			}
 		}
 	}
