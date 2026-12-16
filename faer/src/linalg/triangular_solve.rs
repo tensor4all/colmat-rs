@@ -1310,8 +1310,7 @@ mod team_dispatch {
 							//      `matvec`; hits `nano_gemm` for `n <= 128` where `m * p <= 4096`
 							//      and exercises the strided `gemm_team` path for `n = 160` where
 							//      `80 * 80 * 1 = 6400 > NANO_GEMM_THRESHOLD`).
-							let layouts: &[u8] =
-								if k == 1 { &[0, 1, 2] } else { &[0, 1] };
+							let layouts: &[u8] = if k == 1 { &[0, 1, 2] } else { &[0, 1] };
 							for &layout in layouts {
 								let (a, b) = make_system(
 									n, k, upper, unit, 0x315_001, &mk,
@@ -1369,8 +1368,8 @@ mod team_dispatch {
 								let s = stats::take();
 								let regions = s.run[2..].iter().sum::<usize>()
 									+ s.split[2..].iter().sum::<usize>()
-									+ s.gemm_tiled + s
-									.gemm_team_kernel;
+									+ s.gemm_tiled
+									+ s.gemm_team_kernel;
 								core::assert_eq!(
 									regions,
 									0,
@@ -1458,10 +1457,7 @@ mod team_dispatch {
 			.team(|t| {
 				let par = Par::Team(t);
 				core::assert_eq!(par.degree(), 1);
-				core::assert!(matches!(
-					narrow_par::<f64>(par, 2048, 1),
-					Par::Seq
-				));
+				core::assert!(matches!(narrow_par::<f64>(par, 2048, 1), Par::Seq));
 			})
 			.expect("a team token for an idle team");
 
@@ -1698,7 +1694,8 @@ mod team_dispatch {
 				let s = stats::take();
 				let regions = s.run[2..].iter().sum::<usize>()
 					+ s.split[2..].iter().sum::<usize>()
-					+ s.gemm_tiled + s.gemm_team_kernel;
+					+ s.gemm_tiled
+					+ s.gemm_team_kernel;
 				core::assert!(
 					regions > 0,
 					"n={n} k={k} upper={upper} unit={unit} row_major={row_major}: stayed sequential ({s:?})"

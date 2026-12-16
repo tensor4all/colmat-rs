@@ -94,8 +94,7 @@ macro_rules! suite {
 					for (x, y) in eig.values().iter().zip(values.iter()) {
 						let (x, y) = (real(x.clone()), real(y.clone()));
 						assert!(
-							(x - y).abs()
-								<= 4.0 * n as f64 * f64::EPSILON * vmax,
+							(x - y).abs() <= 4.0 * n as f64 * f64::EPSILON * vmax,
 							"n = {n}: {x:?} vs {y:?}"
 						);
 					}

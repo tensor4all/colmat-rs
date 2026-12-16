@@ -107,8 +107,8 @@
 //!     }
 //! }
 //! ```
-pub mod banded;
 pub mod col_pivoting;
+pub mod banded;
 pub mod no_pivoting;
 #[cfg(test)]
 mod tests {

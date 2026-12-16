@@ -6213,7 +6213,10 @@ mod tests {
 			}
 		}
 		let arch = pulp::Arch::new();
-		assert_eq!(arch.dispatch(Load(c32::new(1.0, 2.0))), c32::new(1.0, 2.0));
+		assert_eq!(
+			arch.dispatch(Load(c32::new(1.0, 2.0))),
+			c32::new(1.0, 2.0)
+		);
 		assert_eq!(
 			arch.dispatch(Store(c32::new(0.0, 0.0), c32::new(3.0, 4.0))),
 			c32::new(3.0, 4.0)

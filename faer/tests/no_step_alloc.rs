@@ -172,13 +172,10 @@ fn parallel_regions_allocate_nothing() {
 				);
 
 				use colmat::linalg::cholesky::banded as banded_llt;
-				let original =
-					Mat::from_fn(3, n, |i, _| if i == 0 { 6.0 } else { 1.0 });
+				let original = Mat::from_fn(3, n, |i, _| if i == 0 { 6.0 } else { 1.0 });
 				let mut band = original.clone();
-				let mut factor_mem =
-					MemBuffer::new(banded_llt::cholesky_in_place_scratch());
-				let mut solve_mem =
-					MemBuffer::new(banded_llt::solve_in_place_scratch());
+				let mut factor_mem = MemBuffer::new(banded_llt::cholesky_in_place_scratch());
+				let mut solve_mem = MemBuffer::new(banded_llt::solve_in_place_scratch());
 				let (allocations, parallel) = counted(|| {
 					band.copy_from(&original);
 					rhs.copy_from(&b);
@@ -195,10 +192,7 @@ fn parallel_regions_allocate_nothing() {
 						MemStack::new(&mut solve_mem),
 					);
 				});
-				assert_eq!(
-					allocations, 0,
-					"banded Cholesky or solve allocated"
-				);
+				assert_eq!(allocations, 0, "banded Cholesky or solve allocated");
 				assert!(
 					parallel > 0,
 					"banded Cholesky solve did not dispatch to the held team"
@@ -695,11 +689,12 @@ fn parallel_regions_allocate_nothing() {
 					sparse_sparse_matmul_symbolic(a.symbolic(), a.symbolic())
 						.unwrap();
 				let mut vals = vec![0.0f64; sym.row_idx().len()];
-				let mut mem =
-					MemBuffer::new(sparse_sparse_matmul_numeric_scratch::<
-						usize,
-						f64,
-					>(sym.as_ref(), par.shape()));
+				let mut mem = MemBuffer::new(
+					sparse_sparse_matmul_numeric_scratch::<usize, f64>(
+						sym.as_ref(),
+						par.shape(),
+					),
+				);
 				let (allocs, parallel) = counted(|| {
 					sparse_sparse_matmul_numeric(
 						SparseColMatMut::new(sym.as_ref(), &mut vals),
@@ -724,23 +719,18 @@ fn parallel_regions_allocate_nothing() {
 				// Small product on a wide team (`m = 100_000`): the allocating wrapper must
 				// request an `m x 1` workspace (`~800 KiB`), not `m x width` (`~3.2-56 MiB`).
 				let m_big = 100_000usize;
-				let a_small =
-					SparseColMat::<usize, f64>::try_new_from_triplets(
-						m_big,
-						2,
-						&[
-							Triplet::new(0, 0, 1.0),
-							Triplet::new(m_big - 1, 1, 2.0),
-						],
-					)
-					.unwrap();
-				let b_small =
-					SparseColMat::<usize, f64>::try_new_from_triplets(
-						2,
-						2,
-						&[Triplet::new(0, 0, 3.0), Triplet::new(1, 1, 4.0)],
-					)
-					.unwrap();
+				let a_small = SparseColMat::<usize, f64>::try_new_from_triplets(
+					m_big,
+					2,
+					&[Triplet::new(0, 0, 1.0), Triplet::new(m_big - 1, 1, 2.0)],
+				)
+				.unwrap();
+				let b_small = SparseColMat::<usize, f64>::try_new_from_triplets(
+					2,
+					2,
+					&[Triplet::new(0, 0, 3.0), Triplet::new(1, 1, 4.0)],
+				)
+				.unwrap();
 				let (_, largest, parallel) = counted_bytes(|| {
 					let _ = sparse_sparse_matmul(
 						a_small.as_ref(),

@@ -10,15 +10,15 @@
 //! per-core L2, a 32-wide block reduced time by about 19% at 1 thread,
 //! n = 1024, `f64` column-major against the 64-wide one, and 20-27% for
 //! `c64` (n = 512), `f32` (n = 1024) and `c32` (n = 512, 1024) against their
-//! defaults; no measured cell lost more than a few percent. The exception there is `f64` on the CPUs whose
-//! trailing update takes the packed 8x6 kernel (Haswell to Coffee Lake), where
-//! 64 measured fastest. Every other host keeps the Zen 5 tuned `f64`/`c64`
+//! defaults; no measured cell lost more than a few percent. The exception
+//! there is `f64` on the CPUs whose trailing update takes the packed 8x6
+//! kernel (Haswell to Coffee Lake), where 64 measured fastest. Every other host keeps the Zen 5 tuned `f64`/`c64`
 //! values, block size 64 and recursion threshold 32 ([#192] and [#199]), and
 //! the LDLT defaults for `f32`/`c32`. A different blocking only changes
 //! rounding.
 //!
-//! To choose another pair, override both fields through [`crate::Spec`] and pass the
-//! parameters to the low-level factorization and scratch-size routines:
+//! To choose another pair, override both fields through [`crate::Spec`] and
+//! pass the parameters to the low-level factorization and scratch-size routines:
 //!
 //! ```no_run
 //! use colmat::{Spec, linalg::cholesky::llt::factor::LltParams};

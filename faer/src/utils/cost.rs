@@ -16,11 +16,7 @@ use crate::ParShape;
 	target_arch = "x86_64",
 	not(feature = "std"),
 	not(feature = "assume-target-is-the-build-host"),
-	any(
-		target_feature = "avx2",
-		target_feature = "fma",
-		target_feature = "avx512f"
-	)
+	any(target_feature = "avx2", target_feature = "fma", target_feature = "avx512f")
 ))]
 compile_error!(
 	"colmat without the `std` feature decides the ISA at BUILD time (no run time detection), \
