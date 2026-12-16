@@ -4,8 +4,8 @@
 //! accurate and leaves the strict upper triangle untouched on either route,
 //! and on a CPU the kernel's gate admits, the forced packed route gives the
 //! production factor bit for bit. One test function, because the route is
-//! process-wide state.
-#![cfg(feature = "bench-internals")]
+//! process-wide state. The counters exist only on x86_64.
+#![cfg(all(feature = "bench-internals", target_arch = "x86_64"))]
 
 use colmat::bench_internals::{
 	LltUpdateRoute, llt_packed_admitted_by_production, llt_trailing_update,
