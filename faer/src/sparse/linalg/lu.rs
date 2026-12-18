@@ -2182,9 +2182,10 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 	///   estimate of $\|A^{-1}\|_1$ overflows, and NaN if either norm is NaN.
 	///
 	/// # cost
-	/// one pass over the values of `A`, and between 3 and 11 solves with a
-	/// single right-hand side (with $A$ and $A^H$), typically 4 or 5. it
-	/// allocates nothing; see [`SymbolicLu::rcond_estimate_scratch`].
+	/// one pass over the values of `A`, and between 4 and 11 solves with a
+	/// single right-hand side (with $A$ and $A^H$; one solve for $n = 1$),
+	/// typically 4 to 6. it allocates nothing; see
+	/// [`SymbolicLu::rcond_estimate_scratch`].
 	///
 	/// # limitations
 	/// an estimate, not a bound: specially constructed matrices can make it
