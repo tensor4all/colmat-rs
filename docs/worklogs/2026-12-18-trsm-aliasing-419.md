@@ -89,8 +89,8 @@ What stays open after the change above was re-checked; no code change came out o
 - **`syrk` is still flat here, whichever operand is padded.** `tri_matmul` lower, `A * A^T`, 1T:
   n = 512, ld of the lhs and dst / ld of the `A^T` storage 512/512 2.889 ms, 520/520 2.863,
   512/520 2.869, 520/512 2.874. It was flat before the change too (above); at `091d12d9` the plain
-  ld 512 / 520 pair is 2.862 / 2.829 ms (the `syrk` row of the PR's before/after table), inside
-  that sweep's spread. n = 1024: 23.21, 22.87, 22.93, 23.09 ms. `gemmt` 2.853/2.846 ms
+  ld 512 / 520 pair is 2.862 / 2.829 ms (the `syrk` row of the PR's before/after table). n = 1024:
+  23.21, 22.87, 22.93, 23.09 ms. `gemmt` 2.853/2.846 ms
   and 22.70/22.58 ms. The same `syrk` takes 2.86 ms here against 1.65 ms padded on evo2 at
   3 GHz. This mobile Zen 5 most likely runs AVX-512 on 256-bit datapaths, so the kernel is
   compute-bound and hides the L1 misses. `perf_event_paranoid = 4` on this host, so the misses
