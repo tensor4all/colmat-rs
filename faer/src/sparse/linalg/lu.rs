@@ -15,7 +15,8 @@ use linalg_sp::cholesky::simplicial::EliminationTreeRef;
 use linalg_sp::{
 	LuError, SupernodalThreshold, SymbolicSupernodalParams, colamd,
 };
-/// maximum number of Hager iterations spent by `LuRef::rcond_estimate`
+/// maximum number of Hager iterations spent by `LuRef::rcond_estimate` from
+/// each of its two starting vectors
 const RCOND_ESTIMATE_MAX_ITER: usize = 5;
 /// the $1$-norm of a sparse matrix: the largest column sum of moduli
 ///
@@ -35,6 +36,99 @@ fn matrix_norm_1<I: Index, T: ComplexField>(
 		}
 	}
 	norm
+}
+/// one Hager step from the vector in `x`, whose $1$-norm is `x_norm`
+///
+/// returns $\|A^{-1} x\|_1 / \|x\|_1$, the largest modulus of
+/// $A^{-\top} \operatorname{phase}(A^{-1} x)$ and the index where it occurs.
+/// the ratio is $\|A^{-1}\|_1$ for the maximizing column when that index is a
+/// unit vector and the modulus does not exceed the ratio, and a lower bound of
+/// $\|A^{-1}\|_1$ otherwise: $\|A^{-1} x\|_1 \le \|A^{-1}\|_1 \|x\|_1$ holds
+/// for every $x$
+fn hager_step<I: Index, T: ComplexField>(
+	lu: LuRef<'_, I, T>,
+	x: &[T],
+	y: &mut [T],
+	x_norm: T::Real,
+	mut par: Par<'_>,
+	stack: &mut MemStack,
+) -> (T::Real, T::Real, usize) {
+	let n = x.len();
+	for (y_i, x_i) in y.iter_mut().zip(x.iter()) {
+		*y_i = x_i.clone();
+	}
+	// y = A^-1 x
+	lu.solve_in_place_with_conj(
+		Conj::No,
+		MatMut::from_column_major_slice_mut(&mut y[..], n, 1),
+		par.reborrow(),
+		stack,
+	);
+	let mut y_norm = zero::<T::Real>();
+	for y_i in y.iter() {
+		y_norm += y_i.abs();
+	}
+	let ratio = y_norm * x_norm.recip();
+	// the phase of `y`, so that `z^T y = ||y||_1`: the transpose solve
+	// then needs no rescaling by `|y|`
+	for y_i in y.iter_mut() {
+		let abs = y_i.abs();
+		let conj_y = conj(y_i);
+		*y_i = if abs == zero::<T::Real>() {
+			one::<T>()
+		} else {
+			mul_real(&conj_y, &abs.recip())
+		};
+	}
+	// y = A^-T z
+	lu.solve_transpose_in_place_with_conj(
+		Conj::No,
+		MatMut::from_column_major_slice_mut(&mut y[..], n, 1),
+		par.reborrow(),
+		stack,
+	);
+	let mut argmax = 0usize;
+	let mut w_max = zero::<T::Real>();
+	for (i, y_i) in y.iter().enumerate() {
+		let abs = y_i.abs();
+		if abs > w_max {
+			w_max = abs;
+			argmax = i;
+		}
+	}
+	(ratio, w_max, argmax)
+}
+/// Hager iterations from the starting vector in `x`, whose $1$-norm is
+/// `x_norm`: the largest $\|A^{-1} x\|_1 / \|x\|_1$ seen, which is a lower
+/// bound of $\|A^{-1}\|_1$
+fn hager_estimate<I: Index, T: ComplexField>(
+	lu: LuRef<'_, I, T>,
+	x: &mut [T],
+	y: &mut [T],
+	mut x_norm: T::Real,
+	mut par: Par<'_>,
+	stack: &mut MemStack,
+) -> T::Real {
+	let mut est = zero::<T::Real>();
+	for _ in 0..RCOND_ESTIMATE_MAX_ITER {
+		let (ratio, w_max, argmax) =
+			hager_step(lu, x, y, x_norm, par.reborrow(), stack);
+		if ratio <= est {
+			break;
+		}
+		est = ratio;
+		// `w^T x` divided by `||x||_1` equals `est` in exact arithmetic, so the
+		// exact first-order condition is `w_max <= est`
+		if w_max <= est {
+			break;
+		}
+		for x_i in x.iter_mut() {
+			*x_i = zero::<T>();
+		}
+		x[argmax] = one::<T>();
+		x_norm = one::<T::Real>();
+	}
+	est
 }
 #[inline(never)]
 fn resize_vec<T: Clone>(
@@ -2195,14 +2289,25 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 	///
 	/// $\|A\|_1$ is the largest column sum of moduli of the matrix that was
 	/// factorized, computed directly from its entries.
-	/// $\|A^{-1}\|_1$ is estimated from at most five Hager iterations, each a
-	/// solve with $A$ and a solve with $A^\top$ (a pair of triangular sweeps and
-	/// two permutations each). Every iterate is $\|A^{-1} x\|_1$ for a unit
-	/// vector $x$, so in exact arithmetic the result is a lower bound of
-	/// $\|A^{-1}\|_1$ and this value an upper bound on the true reciprocal
-	/// condition number: it is exact whenever an iterate reaches the maximizing
-	/// column of $A^{-1}$, usually within a small factor otherwise, and up to
-	/// about the dimension of the matrix too large in the worst case.
+	/// $\|A^{-1}\|_1$ is estimated by Hager iterations from two starting
+	/// vectors: the uniform vector and Higham's alternating-sign vector
+	/// $x_j = (-1)^{j+1} (1 + (j-1)/(n-1))$. Each iteration is one solve with
+	/// $A$ and one with $A^\top$ (a pair of triangular sweeps and two
+	/// permutations each), at most five iterations from each start. Every
+	/// quantity compared is $\|A^{-1} x\|_1 / \|x\|_1$, so in exact arithmetic
+	/// it is a lower bound of $\|A^{-1}\|_1$ and this value an upper bound on
+	/// the true reciprocal condition number.
+	///
+	/// the estimate is a heuristic: it is what it is because an iterate reached
+	/// or nearly reached the maximizing column of $A^{-1}$, and neither start
+	/// guarantees that. A large value therefore does not establish good
+	/// conditioning; only the lower-bound direction above is guaranteed, and
+	/// only in exact arithmetic. The alternating-sign start is there because
+	/// the uniform one alone can miss arbitrarily severe ill-conditioning: for
+	/// $A = \mathrm{diag}(0.25, B)$ with $B = \left[\begin{smallmatrix}1 & 1-d
+	/// \\ 1-d & 1\end{smallmatrix}\right]$ and $d = 10^{-8}$, the uniform start
+	/// selects the $0.25$ block, stops at $\|A^{-1} x\|_1 = 4$ and reports
+	/// $1/(4(2-d))$ against a true $d/(2-d)$, already at $n = 3$.
 	///
 	/// a value close to $1$ means a well-conditioned matrix, and a value close
 	/// to (or below) the working precision means that the factorization is
@@ -2230,67 +2335,39 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 		}
 		let (mut x, stack) = stack.make_with::<T>(n, |_| zero::<T>());
 		let (mut y, stack) = stack.make_with::<T>(n, |_| zero::<T>());
+		// the uniform start, of 1-norm one
 		let inv_n = from_f64::<T>(1.0 / n as f64);
 		for x_i in x.iter_mut() {
 			*x_i = inv_n.clone();
 		}
-		let mut est = zero::<T::Real>();
-		for _ in 0..RCOND_ESTIMATE_MAX_ITER {
-			for (y_i, x_i) in y.iter_mut().zip(x.iter()) {
-				*y_i = x_i.clone();
+		let est = hager_estimate(
+			self,
+			&mut x,
+			&mut y,
+			one::<T::Real>(),
+			par.reborrow(),
+			stack,
+		);
+		// the alternating-sign start, of 1-norm `(n + 1) / 2 + n / 2 = 3 n / 2`
+		let mut probe_est = zero::<T::Real>();
+		if n > 1 {
+			let nm1 = (n - 1) as f64;
+			let mut probe_norm = zero::<T::Real>();
+			for (i, x_i) in x.iter_mut().enumerate() {
+				let mag = 1.0 + i as f64 / nm1;
+				probe_norm += from_f64::<T::Real>(mag);
+				*x_i = from_f64::<T>(if i % 2 == 0 { mag } else { -mag });
 			}
-			// y = A^-1 x
-			self.solve_in_place_with_conj(
-				Conj::No,
-				MatMut::from_column_major_slice_mut(&mut y[..], n, 1),
+			probe_est = hager_estimate(
+				self,
+				&mut x,
+				&mut y,
+				probe_norm,
 				par.reborrow(),
 				stack,
 			);
-			let mut y_norm = zero::<T::Real>();
-			for y_i in y.iter() {
-				y_norm += y_i.abs();
-			}
-			if y_norm <= est {
-				break;
-			}
-			est = y_norm;
-			// the phase of `y`, so that `z^T y = ||y||_1`: the transpose solve
-			// then needs no rescaling by `|y|`
-			for y_i in y.iter_mut() {
-				let abs = y_i.abs();
-				let conj_y = conj(y_i);
-				*y_i = if abs == zero::<T::Real>() {
-					one::<T>()
-				} else {
-					mul_real(&conj_y, &abs.recip())
-				};
-			}
-			// y = A^-T z
-			self.solve_transpose_in_place_with_conj(
-				Conj::No,
-				MatMut::from_column_major_slice_mut(&mut y[..], n, 1),
-				par.reborrow(),
-				stack,
-			);
-			let mut j = 0usize;
-			let mut w_max = zero::<T::Real>();
-			for (i, y_i) in y.iter().enumerate() {
-				let abs = y_i.abs();
-				if abs > w_max {
-					w_max = abs;
-					j = i;
-				}
-			}
-			// `w^T x` equals `est` in exact arithmetic, so the exact
-			// first-order condition is `w_max <= est`
-			if w_max <= est {
-				break;
-			}
-			for x_i in x.iter_mut() {
-				*x_i = zero::<T>();
-			}
-			x[j] = one::<T>();
 		}
+		let est = if probe_est > est { probe_est } else { est };
 		let denom = a_norm_1 * est;
 		if denom == zero::<T::Real>() {
 			// the estimate collapsed, so report the singular end rather than

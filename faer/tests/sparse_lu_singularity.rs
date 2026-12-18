@@ -242,9 +242,10 @@ fn alternating_sign_probe_catches_a_missed_maximizing_column() {
 	for threshold in BACKENDS {
 		let est = estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		// the estimate is an upper bound of the true reciprocal condition
-		// number, so it may not fall below it by more than the rounding of
-		// the reference
-		assert!(est >= reference * (1.0 - 1e-10), "{est:?} vs {reference:?}");
+		// number, so it may not fall below it by more than rounding: both the
+		// dense reference and the triangular solves carry a relative error of
+		// order `kappa * eps` here, which is `1e-8` for `kappa ~ 1e8`
+		assert!(est >= reference * (1.0 - 1e-6), "{est:?} vs {reference:?}");
 		// and the probe removes the old `1 / (4 d)` factor: the estimate stays
 		// within a small factor of the reference
 		assert!(est <= reference * 4.0, "{est:?} vs {reference:?}");
@@ -345,12 +346,14 @@ fn complex_estimate_matches_dense_reference() {
 		[c64::new(0.0, 0.0), c64::new(1.0, 1.0), c64::new(4.0, 0.0)],
 	];
 	let a = csc::<c64>(3, |i, j| entries[i][j]);
-	let n = a.nrows();
 	for threshold in BACKENDS {
 		let est = estimate(&a, threshold).unwrap();
 		let reference = exact_rcond(&a);
-		assert!(est <= reference * 1.0001);
-		assert!(est >= reference / n as f64, "{est:?} vs {reference:?}");
+		// the estimate is an upper bound of the reference, and this fixture is
+		// one where the probe reaches the maximizing column, so the comparison
+		// is tight in both directions
+		assert!(est <= reference * 1.0001, "{est:?} vs {reference:?}");
+		assert!(est >= reference * 0.9999, "{est:?} vs {reference:?}");
 		assert!(est > 0.01);
 	}
 	// the norm and the phase both use the complex modulus, so a 1x1 matrix is
