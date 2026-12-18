@@ -299,24 +299,22 @@ fn qr_in_place_small<T: ComplexField>(
 /// the recommended block size to use for a $QR$ decomposition of a matrix with
 /// the given shape.
 ///
-/// A tall matrix of 64..=256 columns and aspect at least two gets 16 columns
-/// (tensor4all/colmat-rs#430: the 36-cell `compact_factor` grid on n = 64/128/256,
-/// m/n = 2/4/8, f64/c64, one and eight participants). The shape-alone rule below
-/// gives 8 at `128x64`, 32 at `256x128` and `512x256`, and 48 at `2048x256`, so
-/// the fixed width widens the first cell and narrows the others; that is the
-/// measured policy, not a monotone narrowing. Every other shape keeps the
-/// shape-alone rule, and the caller still owns the width of `H`.
+/// A tall matrix of 64..=256 columns and aspect at least two caps the width at
+/// 16 columns without widening (tensor4all/colmat-rs#430: the 36-cell
+/// `compact_factor` grid on n = 64/128/256, m/n = 2/4/8, f64/c64, one and eight
+/// participants). The shape-alone rule below gives 8 at `128x64`, 32 at
+/// `256x128` and `512x256`, and 48 at `2048x256`, so the cap leaves `128x64` at
+/// 8 and narrows the others to 16; that is the measured policy, not a monotone
+/// narrowing. Every other shape keeps the shape-alone rule, and the caller still
+/// owns the width of `H`.
 #[inline]
 pub fn recommended_block_size<T: ComplexField>(
 	nrows: usize,
 	ncols: usize,
 ) -> usize {
-	if (64..=256).contains(&ncols) && nrows >= ncols.saturating_mul(2) {
-		return Ord::min(16, ncols);
-	}
 	let prod = nrows * ncols;
 	let size = nrows.min(ncols);
-	(if prod > 8192 * 8192 {
+	let shape_alone = (if prod > 8192 * 8192 {
 		256
 	} else if prod > 2048 * 2048 {
 		128
@@ -334,7 +332,11 @@ pub fn recommended_block_size<T: ComplexField>(
 		1
 	})
 	.min(size)
-	.max(1)
+	.max(1);
+	if (64..=256).contains(&ncols) && nrows >= ncols.saturating_mul(2) {
+		return Ord::min(16, shape_alone);
+	}
+	shape_alone
 }
 /// [`recommended_block_size`] for a caller that knows its participant count.
 ///
@@ -1160,15 +1162,15 @@ mod tests {
 		}
 	}
 
-	/// The `qr_in_place` default is 16 for a tall matrix of 64..=256 columns and
-	/// aspect at least two (tensor4all/colmat-rs#430). The shape-alone width is 8
-	/// at 128x64, 32 at 256x128 and 512x256, and 48 at 2048x256: the rule widens
-	/// the first and narrows the rest, and the caller still owns `H`. Every other
-	/// shape keeps the shape-alone or square-participant value, and a narrow tall
-	/// matrix returns at most its column count.
+	/// The `qr_in_place` default is capped at 16 for a tall matrix of 64..=256
+	/// columns and aspect at least two (tensor4all/colmat-rs#430). The shape-alone
+	/// width is 8 at 128x64, 32 at 256x128 and 512x256, and 48 at 2048x256: the
+	/// cap keeps 128x64 at 8 and narrows the rest, and the caller still owns `H`.
+	/// Every other shape keeps the shape-alone or square-participant value, and a
+	/// narrow tall matrix returns at most its column count.
 	#[test]
 	fn qr_in_place_tall_default_is_16_up_to_256_columns() {
-		for (m, n) in [(128, 64), (256, 128), (512, 256), (2048, 256)] {
+		for (m, n) in [(256, 128), (512, 256), (2048, 256)] {
 			assert_eq!(recommended_block_size::<f64>(m, n), 16, "{m}x{n}");
 			for degree in [1, 4, 8] {
 				assert_eq!(
@@ -1181,6 +1183,7 @@ mod tests {
 		// Pin the old widths just outside both column bounds and the aspect bound.
 		for degree in [1, 4, 8] {
 			for (m, n, want) in [
+				(128, 64, 8),
 				(126, 63, 8),
 				(514, 257, 32),
 				(511, 256, 32),
@@ -1259,7 +1262,7 @@ mod tests {
 		for j in 0..n {
 			let mut c = T::zero_impl();
 			for k in 0..m {
-				c = c + q_old[(k, j)].conj() * q_new[(k, j)].clone();
+				c += q_old[(k, j)].conj() * q_new[(k, j)].clone();
 			}
 			// |phase| is 1 unless a column is exactly zero, which random input
 			// does not produce; the assertion below would then fail loudly.
@@ -1268,7 +1271,7 @@ mod tests {
 				mag > eps,
 				"{m}x{n}, width 16: column {j} has no measurable overlap"
 			);
-			let phase = c.mul_real(&mag.recip());
+			let phase = c.mul_real(mag.recip());
 			for k in 0..m {
 				let d = (q_old[(k, j)].clone()
 					- q_new[(k, j)].clone() * phase.conj())
@@ -1300,7 +1303,7 @@ mod tests {
 	fn qr_in_place_tall_width_16_preserves_factorization() {
 		let mut rng = StdRng::seed_from_u64(146);
 		for (m, n, old_width, small) in
-			[(128, 64, 8, true), (256, 128, 32, false)]
+			[(256, 128, 32, false), (2048, 256, 48, false)]
 		{
 			let A = Mat::from_fn(m, n, |_, _| {
 				c64::new(rng.random::<f64>() - 0.5, rng.random::<f64>() - 0.5)
@@ -1310,7 +1313,7 @@ mod tests {
 		}
 		// the same comparison on the `f64` path
 		let A = Mat::<f64>::from_fn(512, 256, |_, _| rng.random::<f64>() - 0.5);
-		assert_eq!(small_path(A.as_ref(), &Par::Seq), false);
+		assert!(!small_path(A.as_ref(), &Par::Seq));
 		assert_width_16_matches_old_width(A, 32);
 	}
 
