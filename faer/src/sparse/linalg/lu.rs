@@ -2243,7 +2243,11 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 
 	/// Hager-Higham estimate of $\|A^{-1}\|_1$ (LAPACK `?lacn2`, the complex
 	/// variant: the moduli, not the signs, decide convergence)
-	fn inv_norm_1_estimate(self, mut par: Par, stack: &mut MemStack) -> T::Real {
+	fn inv_norm_1_estimate(
+		self,
+		mut par: Par,
+		stack: &mut MemStack,
+	) -> T::Real {
 		const ITMAX: usize = 5;
 		let n = self.symbolic.nrows();
 		let (mut x, stack) = temp_mat_zeroed::<T, _, _>(n, 1, stack);
@@ -2340,7 +2344,8 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 		// iteration misses: $x_i = (-1)^i (1 + i / (n - 1))$
 		let n_1 = from_f64::<T::Real>((n - 1) as f64);
 		for i in 0..n {
-			let v = one::<T::Real>() + from_f64::<T::Real>(i as f64) / n_1.clone();
+			let v =
+				one::<T::Real>() + from_f64::<T::Real>(i as f64) / n_1.clone();
 			x[(i, 0)] = from_real::<T>(&if i % 2 == 0 { v } else { -v });
 		}
 		self.solve_in_place_with_conj(
@@ -3363,7 +3368,10 @@ mod tests {
 		for &(i, j, v) in entries {
 			A[(i, j)] += v;
 		}
-		let inv = linalg::solvers::DenseSolveCore::inverse(&A.partial_piv_lu(Par::Seq), Par::Seq);
+		let inv = linalg::solvers::DenseSolveCore::inverse(
+			&A.partial_piv_lu(Par::Seq),
+			Par::Seq,
+		);
 		let norm_1 = |M: MatRef<'_, f64>| {
 			(0..n)
 				.map(|j| (0..n).map(|i| M[(i, j)].abs()).sum::<f64>())
@@ -3388,30 +3396,49 @@ mod tests {
 		A
 	}
 	/// fixed well conditioned, graded and nearly singular matrices
-	fn rcond_cases() -> alloc::vec::Vec<(usize, alloc::vec::Vec<(usize, usize, f64)>)> {
+	fn rcond_cases()
+	-> alloc::vec::Vec<(usize, alloc::vec::Vec<(usize, usize, f64)>)> {
 		alloc::vec![
 			(6, tridiagonal(6)),
 			// graded diagonal: the exact value is 2^-20 / 3
-			(3, alloc::vec![(0, 0, 1.0), (1, 1, 1.0 / 1048576.0), (2, 2, 3.0)]),
+			(
+				3,
+				alloc::vec![(0, 0, 1.0), (1, 1, 1.0 / 1048576.0), (2, 2, 3.0)]
+			),
 			// nonsymmetric with fill and a row exchange
-			(4, alloc::vec![
-				(0, 0, 1.0), (1, 0, 4.0), (3, 0, -2.0),
-				(1, 1, 2.0), (2, 1, 1.0),
-				(0, 2, 3.0), (2, 2, -5.0),
-				(1, 3, 1.0), (3, 3, 6.0), (0, 3, 0.5),
-			]),
+			(
+				4,
+				alloc::vec![
+					(0, 0, 1.0),
+					(1, 0, 4.0),
+					(3, 0, -2.0),
+					(1, 1, 2.0),
+					(2, 1, 1.0),
+					(0, 2, 3.0),
+					(2, 2, -5.0),
+					(1, 3, 1.0),
+					(3, 3, 6.0),
+					(0, 3, 0.5),
+				]
+			),
 			// nearly singular: `[[1, 1], [1, 1 + 2^-10]]`, rcond about 2^-12
-			(2, alloc::vec![
-				(0, 0, 1.0), (1, 0, 1.0), (0, 1, 1.0), (1, 1, 1.0 + 1.0 / 1024.0),
-			]),
+			(
+				2,
+				alloc::vec![
+					(0, 0, 1.0),
+					(1, 0, 1.0),
+					(0, 1, 1.0),
+					(1, 1, 1.0 + 1.0 / 1024.0),
+				]
+			),
 		]
 	}
 	fn check_rcond_cases<T: ComplexField>(s: T, tol: f64) {
 		for (n, A) in rcond_cases() {
 			let expected = dense_rcond(n, &A);
 			for threshold in BACKENDS {
-				let got = rcond_estimate_of::<T>(n, &A, s.copy(), threshold)
-					.unwrap();
+				let got =
+					rcond_estimate_of::<T>(n, &A, s.copy(), threshold).unwrap();
 				// a lower bound on the norm of the inverse is an upper bound
 				// on the reciprocal condition number; these small cases are
 				// estimated exactly
