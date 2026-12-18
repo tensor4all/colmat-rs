@@ -77,6 +77,10 @@ pub struct LltParams {
 /// A different blocking is a different summation order: the factor differs from the 128/64 one by
 /// rounding, and it is the same at every team width. These values are not universal host optima;
 /// [`llt_blocking`] says which host gets which pair.
+///
+/// `LLT_BLOCK_SIZE = 64` is the default because it is tuned for Zen 5. On AVX2 machines with a
+/// small L2 (Skylake), 32 was faster; that is the report in colmat-rs#257. The block size can be
+/// overridden per call through the `block_size` field of [`Spec<LltParams>`](crate::Spec).
 const LLT_BLOCK_SIZE: usize = 64;
 /// Zen 5 tuned recursion threshold (evo2; #192/#199); see [`LLT_BLOCK_SIZE`].
 const LLT_RECURSION_THRESHOLD: usize = 32;
