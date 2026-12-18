@@ -1,0 +1,25 @@
+host cpu="AMD Ryzen AI 9 HX 470 w/ Radeon 890M" threads=1 avx512f=true packed_admitted_by_production=false
+check n=512 bs=32 threads=1 arm=generic packed_blocks=0 planned=12 residual=3.78e-16
+check n=512 bs=32 threads=1 arm=packed packed_blocks=12 planned=12 residual=3.78e-16
+check n=512 bs=32 threads=1 arm=production packed_blocks=0 planned=12 residual=3.78e-16
+check n=512 bs=32 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+check n=512 bs=64 threads=1 arm=generic packed_blocks=0 planned=6 residual=3.53e-16
+check n=512 bs=64 threads=1 arm=packed packed_blocks=6 planned=6 residual=3.53e-16
+check n=512 bs=64 threads=1 arm=production packed_blocks=0 planned=6 residual=3.53e-16
+check n=512 bs=64 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+check n=1024 bs=32 threads=1 arm=generic packed_blocks=0 planned=28 residual=4.87e-16
+check n=1024 bs=32 threads=1 arm=packed packed_blocks=28 planned=28 residual=4.87e-16
+check n=1024 bs=32 threads=1 arm=production packed_blocks=0 planned=28 residual=4.87e-16
+check n=1024 bs=32 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+check n=1024 bs=64 threads=1 arm=generic packed_blocks=0 planned=14 residual=4.63e-16
+check n=1024 bs=64 threads=1 arm=packed packed_blocks=14 planned=14 residual=4.63e-16
+check n=1024 bs=64 threads=1 arm=production packed_blocks=0 planned=14 residual=4.63e-16
+check n=1024 bs=64 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+check n=2048 bs=32 threads=1 arm=generic packed_blocks=0 planned=60 residual=6.19e-16
+check n=2048 bs=32 threads=1 arm=packed packed_blocks=60 planned=60 residual=6.19e-16
+check n=2048 bs=32 threads=1 arm=production packed_blocks=0 planned=60 residual=6.19e-16
+check n=2048 bs=32 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+check n=2048 bs=64 threads=1 arm=generic packed_blocks=0 planned=30 residual=5.89e-16
+check n=2048 bs=64 threads=1 arm=packed packed_blocks=30 planned=30 residual=5.89e-16
+check n=2048 bs=64 threads=1 arm=production packed_blocks=0 planned=30 residual=5.89e-16
+check n=2048 bs=64 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
