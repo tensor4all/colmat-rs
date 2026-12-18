@@ -2211,7 +2211,7 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 		for j in 0..n {
 			let mut sum = zero::<T::Real>();
 			for v in A.val_of_col(j) {
-				sum = sum + abs(v);
+				sum += abs(v);
 			}
 			if is_nan(&sum) {
 				return sum;
@@ -2256,7 +2256,7 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 		let norm_1 = |x: MatRef<'_, T>| {
 			let mut s = zero::<T::Real>();
 			for i in 0..n {
-				s = s + abs(&x[(i, 0)]);
+				s += abs(&x[(i, 0)]);
 			}
 			s
 		};
@@ -2318,11 +2318,11 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 			);
 			let est_old = est.clone();
 			est = norm_1(x.rb());
-			if !(est > est_old) {
-				// no growth (or NaN): keep the larger, earlier estimate
-				if is_nan(&est) {
-					return est;
-				}
+			if is_nan(&est) {
+				return est;
+			}
+			if est <= est_old {
+				// no growth: keep the earlier estimate
 				est = est_old;
 				break;
 			}
@@ -3396,9 +3396,10 @@ mod tests {
 		}
 		A
 	}
+	/// a fixed test matrix: its dimension and its `(row, col, value)` entries
+	type Case = (usize, alloc::vec::Vec<(usize, usize, f64)>);
 	/// fixed well conditioned, graded and nearly singular matrices
-	fn rcond_cases()
-	-> alloc::vec::Vec<(usize, alloc::vec::Vec<(usize, usize, f64)>)> {
+	fn rcond_cases() -> alloc::vec::Vec<Case> {
 		alloc::vec![
 			(6, tridiagonal(6)),
 			// graded diagonal: the exact value is 2^-20 / 3
@@ -3503,9 +3504,9 @@ mod tests {
 		fn check<T: ComplexField>(u: &[f64], v: &[f64], s: T, eps: f64) {
 			let n = u.len();
 			let mut A = alloc::vec::Vec::new();
-			for j in 0..n {
-				for i in 0..n {
-					A.push((i, j, u[i] * v[j]));
+			for (j, vj) in v.iter().enumerate() {
+				for (i, ui) in u.iter().enumerate() {
+					A.push((i, j, ui * vj));
 				}
 			}
 			for threshold in BACKENDS {
