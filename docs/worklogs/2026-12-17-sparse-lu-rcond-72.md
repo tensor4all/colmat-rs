@@ -27,10 +27,12 @@
 - The estimate is an upper bound on the true reciprocal condition number and can be off by about the
   matrix dimension in the worst case; it is tight when an iterate reaches the maximizing column of
   `A^{-1}`, which the dense-reference tests check to a factor of `n`, not equality.
-- Covered by `faer/tests/sparse_lu_singularity.rs`: the estimate against an exact reference computed
-  from the same factorization by solving against the identity (real `f32`/`f64` and `c64`), the
-  exactly singular integer matrix, exact-zero pivots still erroring in both backends, a near-singular
-  2×2 and 3×3, an exact power-of-two rescaling, and well-conditioned controls.
+- Covered by `faer/tests/sparse_lu_singularity.rs`: the estimate against the dense partial-pivoting LU's
+  inverse (a different code path, not the sparse factors' own solves) for real `f32`/`f64` and `c64`,
+  two exact values where `\|.\|_1 != \|.\|_inf` so a transposed estimate would fail, the exactly
+  singular integer matrix, exact-zero pivots still erroring in both backends, a near-singular 2×2 and
+  3×3, an exact power-of-two rescaling, and well-conditioned controls.
+- A denominator that collapses to zero is reported as `0` (the singular end), not as `1`.
 - Not verified: the effect of FMA contraction on x86_64 and any target other than aarch64 macOS. The
   tests accept either signal for the exactly singular cases, so a target where the pivot rounds to an
   exact zero passes through the `NumericSingular` branch instead of asserting the estimate.

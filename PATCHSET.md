@@ -340,9 +340,11 @@ upstream `faer`.
   pivot still returns `LuError::NumericSingular`, and the cutoff for a near-singular matrix is the
   caller's. The `NumericLu`, `LuRef` and `sparse::solvers::Lu` types now carry a `T: ComplexField`
   bound, because the stored norm has type `T::Real`; that is the only breaking signature change.
-  Evidence: `faer/tests/sparse_lu_singularity.rs` (dense-reference comparisons for `f32`, `f64` and
-  `c64`, an exactly singular integer matrix, exact-zero pivots in both backends, a near-singular 2x2
-  and 3x3, an exact power-of-two rescaling, well-conditioned controls). No performance claim.
+  One extra `O(nnz(A))` pass records `||A||_1` at factorization time. Evidence:
+  `faer/tests/sparse_lu_singularity.rs` (the estimate against the dense partial-pivoting LU's inverse
+  for `f32`, `f64` and `c64`, two asymmetric exact values, an exactly singular integer matrix,
+  exact-zero pivots in both backends, a near-singular 2x2 and 3x3, an exact power-of-two rescaling,
+  well-conditioned controls). No performance claim.
   Record: [worklog](docs/worklogs/2026-12-17-sparse-lu-rcond-72.md).
 
 ## Status legend

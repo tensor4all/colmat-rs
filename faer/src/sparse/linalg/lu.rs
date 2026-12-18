@@ -2186,14 +2186,8 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 		T: ComplexField,
 	{
 		let n = self.symbolic.nrows();
-		let solve = self.symbolic.solve_in_place_scratch::<T>(1, par);
-		let solve_transpose =
-			self.symbolic.solve_transpose_in_place_scratch::<T>(1, par);
-		let mut req = StackReq::new::<T>(3 * n);
-		for _ in 0..RCOND_ESTIMATE_MAX_ITER {
-			req = req.and(solve).and(solve_transpose);
-		}
-		req
+		StackReq::new::<T>(3 * n)
+			.and(self.symbolic.solve_in_place_scratch::<T>(1, par))
 	}
 
 	/// estimates the reciprocal $1$-norm condition number
@@ -2299,7 +2293,9 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 		}
 		let denom = a_norm_1 * est;
 		if denom == zero::<T::Real>() {
-			return one::<T::Real>();
+			// the estimate collapsed, so report the singular end rather than
+			// the well-conditioned one
+			return zero::<T::Real>();
 		}
 		let rcond = denom.recip();
 		if rcond > one::<T::Real>() {

@@ -1,12 +1,13 @@
-//! tolerance-based detection of numeric singularity in the sparse LU paths
+//! a reciprocal condition estimate as the numeric-singularity signal of the
+//! sparse LU paths
 //!
 //! see tensor4all/colmat-rs#72: the factorizations report
 //! [`LuError::NumericSingular`] only for an exactly zero pivot, so an exactly
 //! singular matrix whose pivot rounds to a tiny nonzero value factors as `Ok`.
 //! the chosen signal is the reciprocal condition estimate
 //! [`LuRef::rcond_estimate`], whose cutoff belongs to the caller. these tests
-//! pin the exact-zero behaviour that stays and check the estimate against
-//! small dense references.
+//! pin the exact-zero behaviour that stays and check the estimate against a
+//! dense reference.
 use colmat::dyn_stack::{MemBuffer, MemStack};
 use colmat::sparse::SparseColMat;
 use colmat::sparse::Triplet;
@@ -14,8 +15,9 @@ use colmat::sparse::linalg::LuError;
 use colmat::sparse::linalg::{SupernodalThreshold, lu::*};
 use colmat::traits::ComplexField;
 use colmat::traits::ext::ComplexFieldExt;
+use colmat::linalg::solvers::DenseSolveCore;
 use colmat::traits::math_utils::from_f64;
-use colmat::{Mat, Par, ParShape};
+use colmat::{Par, ParShape};
 
 const BACKENDS: [SupernodalThreshold; 2] = [
 	SupernodalThreshold::FORCE_SIMPLICIAL,
@@ -97,52 +99,30 @@ fn singular_index<T: ComplexField>(
 	})
 }
 
-fn norm_1<T: ComplexField>(a: &SparseColMat<usize, T>) -> T::Real {
-	let mut norm = from_f64::<T::Real>(0.0);
-	for j in 0..a.ncols() {
-		let mut sum = from_f64::<T::Real>(0.0);
-		for v in a.as_ref().val_of_col(j) {
-			sum += v.abs1();
+/// the exact reciprocal $1$-norm condition number of the dense matrix, with
+/// $\|A^{-1}\|_1$ from the dense partial-pivoting LU: an implementation that
+/// shares no code with the sparse estimator
+fn exact_rcond<T: ComplexField>(a: &SparseColMat<usize, T>) -> T::Real {
+	let n = a.nrows();
+	let dense = a.to_dense();
+	let inv = dense.partial_piv_lu(Par::Seq).inverse(Par::Seq);
+	let mut a_norm = from_f64::<T::Real>(0.0);
+	let mut inv_norm = from_f64::<T::Real>(0.0);
+	for j in 0..n {
+		let mut a_sum = from_f64::<T::Real>(0.0);
+		let mut inv_sum = from_f64::<T::Real>(0.0);
+		for i in 0..n {
+			a_sum += dense[(i, j)].abs1();
+			inv_sum += inv[(i, j)].abs1();
 		}
-		if sum > norm {
-			norm = sum;
+		if a_sum > a_norm {
+			a_norm = a_sum;
+		}
+		if inv_sum > inv_norm {
+			inv_norm = inv_sum;
 		}
 	}
-	norm
-}
-
-/// the exact reciprocal $1$-norm condition number, with $\|A^{-1}\|_1$ obtained
-/// from the same factorization by solving against the identity: an independent
-/// reference for the estimate, not a re-derivation of it
-fn exact_rcond<T: ComplexField>(
-	a: &SparseColMat<usize, T>,
-	threshold: SupernodalThreshold,
-) -> T::Real {
-	with_lu(a, threshold, |res| {
-		let f = res.expect("expected a successful factorization");
-		let n = a.nrows();
-		let mut inv = Mat::<T>::identity(n, n);
-		let mut mem = MemBuffer::new(
-			f.symbolic().solve_in_place_scratch::<T>(n, ParShape::Seq),
-		);
-		f.solve_in_place_with_conj(
-			colmat::Conj::No,
-			inv.as_mut(),
-			Par::Seq,
-			MemStack::new(&mut mem),
-		);
-		let mut inv_norm = from_f64::<T::Real>(0.0);
-		for j in 0..n {
-			let mut sum = from_f64::<T::Real>(0.0);
-			for i in 0..n {
-				sum += inv[(i, j)].abs1();
-			}
-			if sum > inv_norm {
-				inv_norm = sum;
-			}
-		}
-		(norm_1(a) * inv_norm).recip()
-	})
+	(a_norm * inv_norm).recip()
 }
 
 fn assert_estimate_matches_reference<T: ComplexField>() {
@@ -156,7 +136,7 @@ fn assert_estimate_matches_reference<T: ComplexField>() {
 	let n = a.nrows();
 	for threshold in BACKENDS {
 		let est = rcond(&a, threshold).expect("well-conditioned matrix must factor");
-		let reference = exact_rcond(&a, threshold);
+		let reference = exact_rcond(&a);
 		// the estimate never exceeds the reference, and stays within the
 		// classical factor `n` of it
 		let slack = from_f64::<T::Real>(1e-5);
@@ -186,8 +166,12 @@ fn exactly_singular_matrix_is_reported() {
 		&[7.0, 8.0, 9.0],
 	]);
 	for threshold in BACKENDS {
-		if let Some(rc) = rcond(&a, threshold) {
-			assert!(rc < 1e-14, "rcond {rc:?} should be at rounding level");
+		match rcond(&a, threshold) {
+			Some(rc) => {
+				assert!(rc < 1e-14, "rcond {rc:?} should be at rounding level")
+			},
+			// a target whose code generation leaves an exact zero pivot
+			None => assert!(singular_index(&a, threshold).is_some()),
 		}
 	}
 }
@@ -267,6 +251,18 @@ fn well_conditioned_control_is_not_flagged() {
 }
 
 #[test]
+fn asymmetric_exact_estimate() {
+	// ||A||_1 = 6 and ||A^{-1}||_1 = 3.5 for A = [[1, 2], [3, 4]], so
+	// rcond = 1 / 21 = 1 / (6 * 3.5); a transposed estimate would give
+	// 1 / (4 + 2 / ...) instead, and ||.||_1 != ||.||_inf here
+	let a = from_rows::<f64>(&[&[1.0, 2.0], &[3.0, 4.0]]);
+	for threshold in BACKENDS {
+		let rc = rcond(&a, threshold).expect("a nonsingular matrix must factor");
+		assert!((rc - 1.0 / 21.0).abs() < 1e-15, "rcond {rc:?}");
+	}
+}
+
+#[test]
 fn rescaling_does_not_change_the_estimate() {
 	// a power of two scales every entry exactly, so the estimate is unchanged
 	let rows: [&[f64]; 3] = [
@@ -299,7 +295,7 @@ fn complex_estimate_matches_dense_reference() {
 	let n = a.nrows();
 	for threshold in BACKENDS {
 		let est = rcond(&a, threshold).unwrap();
-		let reference = exact_rcond(&a, threshold);
+		let reference = exact_rcond(&a);
 		assert!(est <= reference * 1.0001);
 		assert!(est >= reference / n as f64, "{est:?} vs {reference:?}");
 		assert!(est > 0.01);
@@ -309,8 +305,9 @@ fn complex_estimate_matches_dense_reference() {
 		c64::new(1.0 + i as f64, 1.0) * c64::new(1.0, 2.0 + j as f64)
 	});
 	for threshold in BACKENDS {
-		if let Some(rc) = rcond(&singular, threshold) {
-			assert!(rc < 1e-14, "rcond {rc:?}");
+		match rcond(&singular, threshold) {
+			Some(rc) => assert!(rc < 1e-14, "rcond {rc:?}"),
+			None => assert!(singular_index(&singular, threshold).is_some()),
 		}
 	}
 }
