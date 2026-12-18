@@ -25,7 +25,7 @@ fn matrix_norm_1<I: Index, T: ComplexField>(
 	for j in 0..A.ncols() {
 		let mut sum = zero::<T::Real>();
 		for v in A.val_of_col(j) {
-			sum = sum + v.abs1();
+			sum += v.abs1();
 		}
 		if sum > norm {
 			norm = sum;
@@ -2235,7 +2235,6 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 		let (mut x, stack) = stack.make_with::<T>(n, |_| zero::<T>());
 		let (mut y, stack) = stack.make_with::<T>(n, |_| zero::<T>());
 		let (mut w, stack) = stack.make_with::<T>(n, |_| zero::<T>());
-		let mut stack = stack;
 		let inv_n = from_f64::<T>(1.0 / n as f64);
 		for x_i in x.iter_mut() {
 			*x_i = inv_n.clone();
@@ -2253,7 +2252,7 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 			);
 			let mut y_norm = zero::<T::Real>();
 			for y_i in y.iter() {
-				y_norm = y_norm + y_i.abs1();
+				y_norm += y_i.abs1();
 			}
 			if y_norm <= est {
 				break;
@@ -2288,7 +2287,7 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 			// only breaks an exact tie the same way
 			let mut wx = zero::<T>();
 			for i in 0..n {
-				wx = wx + w[i].clone() * x[i].clone();
+				wx += w[i].clone() * x[i].clone();
 			}
 			if w_max <= wx.abs1() {
 				break;

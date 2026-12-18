@@ -13,7 +13,7 @@ use colmat::sparse::Triplet;
 use colmat::sparse::linalg::LuError;
 use colmat::sparse::linalg::{SupernodalThreshold, lu::*};
 use colmat::traits::ComplexField;
-use colmat::traits::ext::{ComplexFieldExt, RealFieldExt};
+use colmat::traits::ext::ComplexFieldExt;
 use colmat::traits::math_utils::from_f64;
 use colmat::{Mat, Par, ParShape};
 
@@ -102,7 +102,7 @@ fn norm_1<T: ComplexField>(a: &SparseColMat<usize, T>) -> T::Real {
 	for j in 0..a.ncols() {
 		let mut sum = from_f64::<T::Real>(0.0);
 		for v in a.as_ref().val_of_col(j) {
-			sum = sum + v.abs1();
+			sum += v.abs1();
 		}
 		if sum > norm {
 			norm = sum;
@@ -119,7 +119,7 @@ fn exact_rcond<T: ComplexField>(
 	threshold: SupernodalThreshold,
 ) -> T::Real {
 	with_lu(a, threshold, |res| {
-		let f = res.ok().expect("expected a successful factorization");
+		let f = res.expect("expected a successful factorization");
 		let n = a.nrows();
 		let mut inv = Mat::<T>::identity(n, n);
 		let mut mem = MemBuffer::new(
@@ -135,7 +135,7 @@ fn exact_rcond<T: ComplexField>(
 		for j in 0..n {
 			let mut sum = from_f64::<T::Real>(0.0);
 			for i in 0..n {
-				sum = sum + inv[(i, j)].abs1();
+				sum += inv[(i, j)].abs1();
 			}
 			if sum > inv_norm {
 				inv_norm = sum;
