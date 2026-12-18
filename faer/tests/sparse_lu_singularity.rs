@@ -220,6 +220,38 @@ fn uniform_probe_blind_spot_is_not_a_false_positive() {
 }
 
 #[test]
+fn alternating_sign_probe_catches_a_missed_maximizing_column() {
+	// A = diag(0.25, B) with B = [[1, 1-d], [1-d, 1]] and d = 1e-8. in exact
+	// arithmetic the uniform probe picks the 0.25 block, the next Hager
+	// iteration reproduces `est = 4` and stops, so the estimate is
+	// `1 / (4 (2-d))` while the true reciprocal condition number is
+	// `d / (2-d)`: already at n = 3 the Hager estimate alone is too large by
+	// a factor of order `1/d`. the alternating-sign probe sees the `B` block
+	let d = 1e-8;
+	let a = from_rows::<f64>(&[
+		&[0.25, 0.0, 0.0],
+		&[0.0, 1.0, 1.0 - d],
+		&[0.0, 1.0 - d, 1.0],
+	]);
+	let reference = exact_rcond(&a);
+	let true_rcond = d / (2.0 - d);
+	assert!(
+		(reference - true_rcond).abs() < 1e-2 * true_rcond,
+		"dense reference {reference:?} vs {true_rcond:?}"
+	);
+	for threshold in BACKENDS {
+		let est = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		// the estimate is an upper bound of the true reciprocal condition
+		// number, so it may not fall below it by more than the rounding of
+		// the reference
+		assert!(est >= reference * (1.0 - 1e-10), "{est:?} vs {reference:?}");
+		// and the probe removes the old `1 / (4 d)` factor: the estimate stays
+		// within a small factor of the reference
+		assert!(est <= reference * 4.0, "{est:?} vs {reference:?}");
+	}
+}
+
+#[test]
 fn ill_conditioned_three_by_three_estimate() {
 	// rows 2 and 3 differ by `eps` in the last entry, so the last pivot is of
 	// order `eps` and the estimate must follow it
