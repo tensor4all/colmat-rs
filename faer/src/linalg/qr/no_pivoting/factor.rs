@@ -303,27 +303,7 @@ pub fn recommended_block_size<T: ComplexField>(
 	nrows: usize,
 	ncols: usize,
 ) -> usize {
-	let prod = nrows * ncols;
-	let size = nrows.min(ncols);
-	(if prod > 8192 * 8192 {
-		256
-	} else if prod > 2048 * 2048 {
-		128
-	} else if prod > 1024 * 1024 {
-		64
-	} else if prod > 512 * 512 {
-		48
-	} else if prod > 128 * 128 {
-		32
-	} else if prod > 32 * 32 {
-		8
-	} else if prod > 16 * 16 {
-		4
-	} else {
-		1
-	})
-	.min(size)
-	.max(1)
+	16usize.min(nrows.min(ncols)).max(1)
 }
 /// [`recommended_block_size`] for a caller that knows its participant count.
 ///
