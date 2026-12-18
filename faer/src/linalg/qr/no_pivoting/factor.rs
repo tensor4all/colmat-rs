@@ -298,11 +298,22 @@ fn qr_in_place_small<T: ComplexField>(
 }
 /// the recommended block size to use for a $QR$ decomposition of a matrix with
 /// the given shape.
+///
+/// A tall matrix of 64..=256 columns and aspect at least two gets 16 columns
+/// (tensor4all/colmat-rs#430: the 36-cell `compact_factor` grid on n = 64/128/256,
+/// m/n = 2/4/8, f64/c64, one and eight participants). The shape-alone rule below
+/// gives 8 at `128x64`, 32 at `256x128` and `512x256`, and 64 at `2048x256`, so
+/// the fixed width widens the first cell and narrows the others; that is the
+/// measured policy, not a monotone narrowing. Every other shape keeps the
+/// shape-alone rule, and the caller still owns the width of `H`.
 #[inline]
 pub fn recommended_block_size<T: ComplexField>(
 	nrows: usize,
 	ncols: usize,
 ) -> usize {
+	if (64..=256).contains(&ncols) && nrows >= ncols.saturating_mul(2) {
+		return Ord::min(16, ncols);
+	}
 	let prod = nrows * ncols;
 	let size = nrows.min(ncols);
 	(if prod > 8192 * 8192 {
@@ -328,28 +339,19 @@ pub fn recommended_block_size<T: ComplexField>(
 /// [`recommended_block_size`] for a caller that knows its participant count.
 ///
 /// The caller owns the width of `H`, and the compact factors the caller later applies are laid out
-/// at that width, so the factorization cannot choose a different one internally.
-///
-/// For `qr_in_place`, a tall matrix of at most 256 columns and aspect at least two reduces best
-/// with a fixed 16-column block, regardless of the participant count (tensor4all/colmat-rs#430:
-/// the 36-cell `compact_factor` grid on n = 64/128/256, m/n = 2/4/8, f64/c64, one and eight
-/// participants). The shape-alone recommendation is 8/8/32 there and leaves the tall panel's
-/// recursive sub-blocks wide; 16 narrows the recursion without disabling it.
-///
-/// A participant count of eight or more and a square of 129..640 rows also reduce best with 16
-/// columns (511/513: `qr_factor` 1.29 ms against 1.42/1.57 at the 32/48 the shape-alone
-/// recommendation gives, local median of 9; factor + thin Q 2.9%/8.3% ahead). Below 129 rows the
-/// shape-alone width is at most 8, so 16 would be wider than the shape calls for (and can exceed
-/// `n`) and is not used. At one or four participants the wider block wins (1.49/1.41 against
-/// 1.54/1.57 at four), so the shape-alone value is kept there too.
+/// at that width, so the factorization cannot choose a different one internally. A participant
+/// count of eight or more and a square of 129..640 rows reduce best with 16 columns (511/513:
+/// `qr_factor` 1.29 ms against 1.42/1.57 at the 32/48 the shape-alone recommendation gives, local
+/// median of 9; factor + thin Q 2.9%/8.3% ahead). Below 129 rows the shape-alone width is at
+/// most 8, so 16 would be wider than the shape calls for (and can exceed `n`) and is not used.
+/// At one or four participants the wider block wins (1.49/1.41 against 1.54/1.57 at four), so the
+/// shape-alone value is kept there too. Tall shapes take [`recommended_block_size`]'s own rule.
 pub fn recommended_block_size_with_degree<T: ComplexField>(
 	nrows: usize,
 	ncols: usize,
 	degree: usize,
 ) -> usize {
-	if ncols > 0 && ncols <= 256 && nrows >= ncols.saturating_mul(2) {
-		Ord::min(16, ncols)
-	} else if degree >= 8 && nrows == ncols && (129..=640).contains(&nrows) {
+	if degree >= 8 && nrows == ncols && (129..=640).contains(&nrows) {
 		16
 	} else {
 		recommended_block_size::<T>(nrows, ncols)
@@ -1110,12 +1112,13 @@ mod tests {
 	use crate::{Mat, Row, assert, c64};
 	use dyn_stack::MemBuffer;
 
-	/// The participant-aware recommendation may only narrow a square: 16
-	/// columns pays off at eight or more participants from 129 rows (where the
-	/// shape-alone width is already 32 or more) through 640. Below 129 rows the
-	/// shape-alone width is at most 8, so 16 would be wider than the shape calls
-	/// for and can exceed `n`; outside the square-and-range gate the function
-	/// must return the shape-alone value exactly.
+	/// The square participant-aware recommendation may only narrow: 16 columns
+	/// pays off at eight or more participants from 129 rows (where the shape-alone
+	/// width is already 32 or more) through 640. Below 129 rows the shape-alone
+	/// width is at most 8, so 16 would be wider than the shape calls for and can
+	/// exceed `n`; the near-square shapes here are outside the square-and-range
+	/// gate and must return the shape-alone value exactly. Tall shapes have their
+	/// own rule in `qr_in_place_tall_default_is_16_up_to_256_columns`.
 	#[test]
 	fn participant_aware_block_size_only_narrows_129_to_640() {
 		for degree in [1, 4, 8] {
@@ -1146,7 +1149,7 @@ mod tests {
 					"degree = {degree}, {n}x{n}: got = {got} exceeds n"
 				);
 			}
-			// only squares take the participant-aware width
+			// near-square shapes stay outside the square participant-aware rule
 			for (m, n) in [(128, 129), (129, 128), (129, 130), (130, 129)] {
 				assert_eq!(
 					recommended_block_size_with_degree::<f64>(m, n, degree),
@@ -1157,22 +1160,26 @@ mod tests {
 		}
 	}
 
-	/// The `qr_in_place` default is 16 for a tall matrix of at most 256 columns
-	/// and aspect at least two (tensor4all/colmat-rs#430). The shape-alone
-	/// recommendation is 8/8/32 at n = 64/128/256, so the first two cells widen
-	/// and the last narrows; the caller still owns `H`, and every other shape
-	/// keeps the shape-alone or square-participant value.
+	/// The `qr_in_place` default is 16 for a tall matrix of 64..=256 columns and
+	/// aspect at least two (tensor4all/colmat-rs#430). The shape-alone width is 8
+	/// at 128x64, 32 at 256x128 and 512x256, and 64 at 2048x256: the rule widens
+	/// the first and narrows the rest, and the caller still owns `H`. Every other
+	/// shape keeps the shape-alone or square-participant value, and a narrow tall
+	/// matrix returns at most its column count.
 	#[test]
 	fn qr_in_place_tall_default_is_16_up_to_256_columns() {
-		for degree in [1, 4, 8] {
-			for (m, n) in [(128, 64), (256, 128), (512, 256), (2048, 256)] {
+		for (m, n) in [(128, 64), (256, 128), (512, 256), (2048, 256)] {
+			assert_eq!(recommended_block_size::<f64>(m, n), 16, "{m}x{n}");
+			for degree in [1, 4, 8] {
 				assert_eq!(
 					recommended_block_size_with_degree::<f64>(m, n, degree),
 					16,
 					"{m}x{n}, degree = {degree}"
 				);
 			}
-			// one column past the column bound and one below the aspect bound
+		}
+		// one column past the column bound and one below the aspect bound
+		for degree in [1, 4, 8] {
 			for (m, n) in [(514, 257), (511, 256)] {
 				assert_eq!(
 					recommended_block_size_with_degree::<f64>(m, n, degree),
@@ -1180,6 +1187,10 @@ mod tests {
 					"{m}x{n}, degree = {degree}"
 				);
 			}
+		}
+		// below the column bound and narrower than 16 columns
+		for (m, n, want) in [(256, 8, 8), (256, 4, 4), (2048, 1, 1)] {
+			assert_eq!(recommended_block_size::<f64>(m, n), want, "{m}x{n}");
 		}
 	}
 
