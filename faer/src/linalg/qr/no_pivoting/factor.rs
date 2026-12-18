@@ -299,14 +299,12 @@ fn qr_in_place_small<T: ComplexField>(
 /// the recommended block size to use for a $QR$ decomposition of a matrix with
 /// the given shape.
 ///
-/// A tall matrix of 64..=256 columns and aspect at least two caps the width at
-/// 16 columns without widening (tensor4all/colmat-rs#430: the 36-cell
-/// `compact_factor` grid on n = 64/128/256, m/n = 2/4/8, f64/c64, one and eight
-/// participants). The shape-alone rule below gives 8 at `128x64`, 32 at
-/// `256x128` and `512x256`, and 48 at `2048x256`, so the cap leaves `128x64` at
-/// 8 and narrows the others to 16; that is the measured policy, not a monotone
-/// narrowing. Every other shape keeps the shape-alone rule, and the caller still
-/// owns the width of `H`.
+/// For a tall matrix of 64..=256 columns and aspect at least two, the width is
+/// `min(16, shape-alone width)` (tensor4all/colmat-rs#430). The same cap applies
+/// when the participant-aware helper uses this rule. It never widens a block:
+/// `128x64` stays at 8, while `256x128` and `512x256` narrow from 32 to 16 and
+/// `2048x256` narrows from 48 to 16. Every other shape keeps the shape-alone
+/// rule here, and the caller still owns the width of `H`.
 #[inline]
 pub fn recommended_block_size<T: ComplexField>(
 	nrows: usize,
