@@ -1,6 +1,6 @@
-host        : shinaoka-EVO-X1Pro (evo), AMD Ryzen AI 9 HX 470 w/ Radeon 890M, 12 CPUs, SMT off
+host        : AMD Ryzen AI 9 HX 470 w/ Radeon 890M, 12 CPUs, SMT off
 date        : 2026-12-18 (UTC)
-slot        : worker evo-w5, inherited affinity mask 4-11 (cgroup cpuset 0-11)
+affinity    : inherited mask 4-11 (cgroup cpuset 0-11)
 cache       : cpu0-3 index3 = 16 MiB shared 0-3 (full Zen 5); cpu4-11 index3 = 8 MiB shared 4-11 (Zen 5c)
 clocks      : governor performance, EPP performance, /sys/devices/system/cpu/cpufreq/boost = 1
 boost write : `echo 0 > /sys/devices/system/cpu/cpufreq/boost` -> "Permission denied" (uid 1000, no sudo)

@@ -12,8 +12,8 @@ established.
 
 | item | value |
 | --- | --- |
-| host | `shinaoka-EVO-X1Pro` (`evo`), AMD Ryzen AI 9 HX 470 w/ Radeon 890M, 12 CPUs, SMT off |
-| slot affinity | worker `evo-w5`, inherited mask **4-11** (cgroup `cpuset.cpus.effective` is `0-11`) |
+| host | AMD Ryzen AI 9 HX 470 w/ Radeon 890M, 12 CPUs, SMT off |
+| affinity | inherited mask **4-11** (cgroup `cpuset.cpus.effective` is `0-11`) |
 | cache | `cpu0-3` index3 = **16 MiB**, shared `0-3` (full Zen 5 cores) · `cpu4-11` index3 = **8 MiB**, shared `4-11` (Zen 5c cores) |
 | governor / EPP | `performance` / `performance` |
 | `cpufreq/boost` | **1**; `echo 0 > /sys/devices/system/cpu/cpufreq/boost` gives `Permission denied` (uid 1000, no passwordless sudo) |
@@ -70,8 +70,11 @@ taskset -c 0     target/release/examples/llt_route_bench route 1 --reps 15 --war
 taskset -c 0-3   target/release/examples/llt_route_bench route 4 --reps 15 --warmup 3
 ```
 
-Three arms interleaved with a rotating order, median of 15 after 3 warm-up rounds. `production`
-equals `generic` bitwise here, so the ratio below is packed/generic and packed/production at once.
+Three arms interleaved with a rotating order, median of 15 after 3 warm-up rounds. The ratio column
+is packed/generic. `production` is timed as its own arm, not derived from `generic`: its factors
+are bitwise equal to `generic`'s, but a bitwise-equal factor does not imply equal timings, and the
+captures show different `generic` and `production` medians (e.g. n = 2048, bs = 32, 4T: 13.0983
+against 13.1976 ms for the update).
 `update` is the trailing update including packing, `factor` the whole `cholesky_in_place`.
 Two identical 1T processes are shown to give the run-to-run spread.
 
@@ -90,17 +93,18 @@ Two identical 1T processes are shown to give the run-to-run spread.
 | 4 | 2048 | 32 | **0.895** | **0.915** | — |
 | 4 | 2048 | 64 | **0.910** | **0.944** | — |
 
-Secondary, for the record: the same two commands under the slot's own mask (`taskset -c 4` and
-`-c 4-7`, the 8 MiB Zen 5c domain, other slots sharing the cache — the non-conforming direction is
-the same and the spread is up to 5 % between two consecutive processes, which is the size of the
-n <= 1024 effect).
+Secondary, for the record: one 1T and one 4T capture under the slot's own mask (`taskset -c 4` and
+`-c 4-7`, the 8 MiB Zen 5c domain, other slots sharing the cache). Only one capture exists per
+thread count, so its run-to-run spread is not known, and its n <= 1024 cells disagree in sign with
+the primary table's (packed is faster there at n = 1024). It is recorded, not used for a conclusion.
 
-What both show: the packed 8x6 AVX2 kernel is **neutral to slower for every trailing block under
-about 1000 rows** (1.004-1.062) and wins **6-11 %** only at n = 2048, whose top-level trailing
-blocks are ~2000 rows and no longer fit the 16 MiB L3. This is the shape of the earlier `evo`
-boost-on run in #281 (0.915-0.918 full Cholesky at n = 2048, bs = 64) and it is also what the
-boost-off 2.0 GHz run found (0.951-0.977 at n = 2048). Boost-on widens the n = 2048 win, so the
-boost-on ratios here are an upper bound on it, not a decision.
+In the primary table, the packed 8x6 AVX2 kernel is **neutral to slower for every trailing block
+under about 1000 rows** (factor 1.004-1.037, update 1.013-1.062) and wins **6-11 %** only at
+n = 2048 (0.889-0.944 across update and factor), whose top-level trailing blocks are ~2000 rows
+and no longer fit the 16 MiB L3. This is the shape of the earlier boost-on run in #281
+(0.915-0.918 full Cholesky at n = 2048, bs = 64) and it is also what the boost-off 2.0 GHz run
+found (0.951-0.977 at n = 2048). The boost-on ratios here are a single capture under a clock state
+the measurement rule excludes, so they are neither a decision nor an upper bound on one.
 
 Nothing here justifies a production change on its own. A shape-gated route — a row floor near the
 top-level block size instead of the current `MIN_ROWS = 128` — would take the n = 2048 win and skip
@@ -111,4 +115,4 @@ itself lives in `t4a-private-gemm-x86`, not here.
 
 - The conforming run needs `cpufreq/boost = 0` (root) and a quiet host, on `cpu0-3` (the only L3
   domain here that admits an observer outside it), i.e. a slot mask that contains `0-3`.
-- No PR is opened on the numbers above and no library code is changed.
+- No library code is changed; the numbers above are recorded in this PR's worklog and evidence only.
