@@ -1178,12 +1178,12 @@ mod tests {
 				);
 			}
 		}
-		// one column past the column bound and one below the aspect bound
+		// Pin the old widths just outside both column bounds and the aspect bound.
 		for degree in [1, 4, 8] {
-			for (m, n) in [(514, 257), (511, 256)] {
+			for (m, n, want) in [(126, 63, 8), (514, 257, 32), (511, 256, 32)] {
 				assert_eq!(
 					recommended_block_size_with_degree::<f64>(m, n, degree),
-					recommended_block_size::<f64>(m, n),
+					want,
 					"{m}x{n}, degree = {degree}"
 				);
 			}
@@ -1191,6 +1191,62 @@ mod tests {
 		// below the column bound and narrower than 16 columns
 		for (m, n, want) in [(256, 8, 8), (256, 4, 4), (2048, 1, 1)] {
 			assert_eq!(recommended_block_size::<f64>(m, n), want, "{m}x{n}");
+		}
+	}
+
+	#[test]
+	fn qr_in_place_tall_width_16_preserves_factorization() {
+		let mut rng = StdRng::seed_from_u64(146);
+		for (m, n, old_width, small) in
+			[(128, 64, 8, true), (256, 128, 32, false)]
+		{
+			let A = Mat::from_fn(m, n, |_, _| {
+				c64::new(rng.random::<f64>() - 0.5, rng.random::<f64>() - 0.5)
+			});
+			let identity = Mat::<c64>::identity(n, n);
+			let tol = 16.0 * m as f64 * f64::EPSILON;
+			for bs in [old_width, 16] {
+				let mut storage = vec![c64::new(0.0, 0.0); m * n];
+				let mut QR =
+					MatMut::from_column_major_slice_mut(&mut storage, m, n);
+				QR.copy_from(&A);
+				assert_eq!(QR.col_stride(), m as isize);
+				assert_eq!(small_path(QR.rb(), &Par::Seq), small);
+				let mut H = Mat::<c64>::zeros(bs, n);
+				let req = qr_in_place_scratch::<c64>(
+					m,
+					n,
+					bs,
+					ParShape::Seq,
+					default(),
+				);
+				qr_in_place(
+					QR.rb_mut(),
+					H.as_mut(),
+					Par::Seq,
+					MemStack::new(&mut MemBuffer::new(req)),
+					default(),
+				);
+				let mut R = Mat::<c64>::zeros(n, n);
+				R.as_mut().copy_from_triangular_upper(QR.rb().get(..n, ..));
+				let mut Q = Mat::<c64>::identity(m, n);
+				let req = householder::apply_block_householder_sequence_on_the_left_in_place_scratch::<c64>(m, bs, n);
+				householder::apply_block_householder_sequence_on_the_left_in_place_with_conj(
+					QR.rb(), H.as_ref(), Conj::No, Q.as_mut(), Par::Seq,
+					MemStack::new(&mut MemBuffer::new(req)),
+				);
+				let residual = (&A - &Q * &R).norm_l2() / A.norm_l2();
+				let orthogonality = (Q.adjoint() * &Q - &identity).norm_l2()
+					/ identity.norm_l2();
+				assert!(
+					residual <= tol,
+					"{m}x{n}, width {bs}: residual {residual:e}"
+				);
+				assert!(
+					orthogonality <= tol,
+					"{m}x{n}, width {bs}: orthogonality {orthogonality:e}"
+				);
+			}
 		}
 	}
 

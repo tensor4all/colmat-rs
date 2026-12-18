@@ -36,6 +36,8 @@ tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
 
 ## Performance
 
+- The recommended QR block width is 16 when `64 <= n <= 256` and `m >= 2n` (#430).
+  Tall-shape LQ, SVD, and polar callers that use `recommended_block_size` also adopt this width.
 - LAHQR builds its 2- and 3-entry reflectors (the backward `istart2` probe and the bulge step) in
   registers instead of through the generic `make_householder_in_place` dispatch (#390, #395).
   Results are bit-identical, selection and Schur form included; timing on one pinned core, branch
