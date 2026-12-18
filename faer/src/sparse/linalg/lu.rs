@@ -15,6 +15,24 @@ use linalg_sp::cholesky::simplicial::EliminationTreeRef;
 use linalg_sp::{
 	LuError, SupernodalThreshold, SymbolicSupernodalParams, colamd,
 };
+/// maximum number of Hager iterations spent by [`LuRef::rcond_estimate`]
+pub const RCOND_ESTIMATE_MAX_ITER: usize = 5;
+/// the $1$-norm of a sparse matrix: the largest column sum of absolute values
+fn matrix_norm_1<I: Index, T: ComplexField>(
+	A: SparseColMatRef<'_, I, T>,
+) -> T::Real {
+	let mut norm = zero::<T::Real>();
+	for j in 0..A.ncols() {
+		let mut sum = zero::<T::Real>();
+		for v in A.val_of_col(j) {
+			sum = sum + v.abs1();
+		}
+		if sum > norm {
+			norm = sum;
+		}
+	}
+	norm
+}
 #[inline(never)]
 fn resize_vec<T: Clone>(
 	v: &mut alloc::vec::Vec<T>,
@@ -1934,17 +1952,20 @@ enum NumericLuRaw<I: Index, T> {
 /// structure that contains the numerical values and row pivoting permutation of
 /// the lu decomposition
 #[derive(Debug, Clone)]
-pub struct NumericLu<I: Index, T> {
+pub struct NumericLu<I: Index, T: ComplexField> {
 	raw: NumericLuRaw<I, T>,
 	row_perm_fwd: alloc::vec::Vec<I>,
 	row_perm_inv: alloc::vec::Vec<I>,
+	/// $\|A\|_1$ of the matrix that produced these factors, used as the scale of
+	/// [`LuRef::rcond_estimate`]
+	a_norm_1: T::Real,
 }
-impl<I: Index, T> Default for NumericLu<I, T> {
+impl<I: Index, T: ComplexField> Default for NumericLu<I, T> {
 	fn default() -> Self {
 		Self::new()
 	}
 }
-impl<I: Index, T> NumericLu<I, T> {
+impl<I: Index, T: ComplexField> NumericLu<I, T> {
 	/// creates a new $LU$ of a $0\times 0$ matrix
 	#[inline]
 	pub fn new() -> Self {
@@ -1952,22 +1973,23 @@ impl<I: Index, T> NumericLu<I, T> {
 			raw: NumericLuRaw::None,
 			row_perm_fwd: alloc::vec::Vec::new(),
 			row_perm_inv: alloc::vec::Vec::new(),
+			a_norm_1: zero::<T::Real>(),
 		}
 	}
 }
 /// sparse $LU$ factorization wrapper
 #[derive(Debug)]
-pub struct LuRef<'a, I: Index, T> {
+pub struct LuRef<'a, I: Index, T: ComplexField> {
 	symbolic: &'a SymbolicLu<I>,
 	numeric: &'a NumericLu<I, T>,
 }
-impl<I: Index, T> Copy for LuRef<'_, I, T> {}
-impl<I: Index, T> Clone for LuRef<'_, I, T> {
+impl<I: Index, T: ComplexField> Copy for LuRef<'_, I, T> {}
+impl<I: Index, T: ComplexField> Clone for LuRef<'_, I, T> {
 	fn clone(&self) -> Self {
 		*self
 	}
 }
-impl<'a, I: Index, T> LuRef<'a, I, T> {
+impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 	/// creates $LU$ factors from their components
 	///
 	/// # Safety
@@ -2156,6 +2178,137 @@ impl<'a, I: Index, T> LuRef<'a, I, T> {
 			_ => unreachable!(),
 		}
 	}
+
+	/// computes the layout of the workspace required by
+	/// [`Self::rcond_estimate`]
+	pub fn rcond_estimate_scratch(&self, par: ParShape) -> StackReq
+	where
+		T: ComplexField,
+	{
+		let n = self.symbolic.nrows();
+		let solve = self.symbolic.solve_in_place_scratch::<T>(1, par);
+		let solve_transpose =
+			self.symbolic.solve_transpose_in_place_scratch::<T>(1, par);
+		let mut req = StackReq::new::<T>(3 * n);
+		for _ in 0..RCOND_ESTIMATE_MAX_ITER {
+			req = req.and(solve).and(solve_transpose);
+		}
+		req
+	}
+
+	/// estimates the reciprocal $1$-norm condition number
+	/// $\kappa_1(A)^{-1} = 1/(\|A\|_1 \|A^{-1}\|_1)$ of the factorized matrix
+	///
+	/// $\|A\|_1$ is computed exactly from the matrix that was factorized.
+	/// $\|A^{-1}\|_1$ is estimated from at most [`RCOND_ESTIMATE_MAX_ITER`]
+	/// Hager iterations, each a solve with $A$ and a solve with $A^\top$, so the
+	/// result is an upper bound on the true reciprocal condition number that is
+	/// exact whenever an iterate reaches the maximizing column of $A^{-1}$ and
+	/// otherwise rarely more than a small factor too large, but it can be off by
+	/// up to about the dimension of the matrix in the worst case.
+	///
+	/// a value close to $1$ means a well-conditioned matrix, and a value close
+	/// to (or below) the working precision means that the factorization is
+	/// numerically singular. deciding where the cutoff is belongs to the
+	/// caller: an exactly singular matrix whose pivot rounds to a tiny nonzero
+	/// value factors successfully and reports a tiny value here, while an
+	/// exactly zero pivot is still reported as [`LuError::NumericSingular`].
+	///
+	/// the estimate costs up to `2 * RCOND_ESTIMATE_MAX_ITER` triangular solves
+	/// and returns $1$ (the largest possible value) for a $0\times 0$ matrix.
+	///
+	/// # panics
+	/// - panics if `self.nrows() != self.ncols()`
+	pub fn rcond_estimate(
+		self,
+		mut par: Par<'_>,
+		stack: &mut MemStack,
+	) -> T::Real
+	where
+		T: ComplexField,
+	{
+		let n = self.symbolic.nrows();
+		let a_norm_1 = self.numeric.a_norm_1.clone();
+		if n == 0 {
+			return one::<T::Real>();
+		}
+		let (mut x, stack) = stack.make_with::<T>(n, |_| zero::<T>());
+		let (mut y, stack) = stack.make_with::<T>(n, |_| zero::<T>());
+		let (mut w, stack) = stack.make_with::<T>(n, |_| zero::<T>());
+		let mut stack = stack;
+		let inv_n = from_f64::<T>(1.0 / n as f64);
+		for x_i in x.iter_mut() {
+			*x_i = inv_n.clone();
+		}
+		let mut est = zero::<T::Real>();
+		for _ in 0..RCOND_ESTIMATE_MAX_ITER {
+			for (y_i, x_i) in y.iter_mut().zip(x.iter()) {
+				*y_i = x_i.clone();
+			}
+			self.solve_in_place_with_conj(
+				Conj::No,
+				MatMut::from_column_major_slice_mut(&mut y[..], n, 1),
+				par.reborrow(),
+				stack,
+			);
+			let mut y_norm = zero::<T::Real>();
+			for y_i in y.iter() {
+				y_norm = y_norm + y_i.abs1();
+			}
+			if y_norm <= est {
+				break;
+			}
+			est = y_norm;
+			// `z` is the dual vector of `y`, with unit modulus entries: the
+			// transpose solve then needs no rescaling by `|y|`
+			for i in 0..n {
+				let abs = y[i].abs1();
+				w[i] = if abs == zero::<T::Real>() {
+					one::<T>()
+				} else {
+					mul_real(&conj(&y[i]), &abs.recip())
+				};
+			}
+			self.solve_transpose_in_place_with_conj(
+				Conj::No,
+				MatMut::from_column_major_slice_mut(&mut w[..], n, 1),
+				par.reborrow(),
+				stack,
+			);
+			let mut j = 0usize;
+			let mut w_max = zero::<T::Real>();
+			for (i, w_i) in w.iter().enumerate() {
+				let abs = w_i.abs1();
+				if abs > w_max {
+					w_max = abs;
+					j = i;
+				}
+			}
+			// `w^T x` equals `est` in exact arithmetic; the computed value
+			// only breaks an exact tie the same way
+			let mut wx = zero::<T>();
+			for i in 0..n {
+				wx = wx + w[i].clone() * x[i].clone();
+			}
+			if w_max <= wx.abs1() {
+				break;
+			}
+			for x_i in x.iter_mut() {
+				*x_i = zero::<T>();
+			}
+			x[j] = one::<T>();
+		}
+		let denom = a_norm_1 * est;
+		if denom == zero::<T::Real>() {
+			return one::<T::Real>();
+		}
+		let rcond = denom.recip();
+		if rcond > one::<T::Real>() {
+			one::<T::Real>()
+		} else {
+			rcond
+		}
+	}
 }
 impl<I: Index> SymbolicLu<I> {
 	/// returns the number of rows of $A$
@@ -2283,6 +2436,7 @@ impl<I: Index> SymbolicLu<I> {
 			numeric.raw =
 				NumericLuRaw::Supernodal(supernodal::SupernodalLu::new());
 		}
+		numeric.a_norm_1 = matrix_norm_1(A);
 		let nrows = self.nrows();
 		numeric
 			.row_perm_fwd
