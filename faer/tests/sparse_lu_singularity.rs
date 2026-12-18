@@ -72,31 +72,32 @@ fn with_lu<T: ComplexField, R>(
 	f(res)
 }
 
-/// the estimate for a successful factorization, `None` if the factorization
-/// reported a singular pivot
-fn rcond<T: ComplexField>(
+/// the estimate, or the error the factorization itself returned: the same
+/// factorization is used for both branches, so a target that reports an exact
+/// zero pivot is observed on the failure it actually produced
+fn estimate<T: ComplexField>(
 	a: &SparseColMat<usize, T>,
 	threshold: SupernodalThreshold,
-) -> Option<T::Real> {
-	with_lu(a, threshold, |res| {
-		res.ok().map(|f| {
+) -> Result<T::Real, LuError> {
+	with_lu(a, threshold, |res| match res {
+		Ok(f) => {
 			let mut mem = MemBuffer::new(f.rcond_estimate_scratch(ParShape::Seq));
-			f.rcond_estimate(Par::Seq, MemStack::new(&mut mem))
-		})
+			Ok(f.rcond_estimate(Par::Seq, MemStack::new(&mut mem)))
+		},
+		Err(e) => Err(e),
 	})
 }
 
-/// the pivot index the factorization reported as singular, if any
-fn singular_index<T: ComplexField>(
+/// asserts that the factorization reported an exactly zero pivot
+fn assert_numeric_singular<T: ComplexField>(
 	a: &SparseColMat<usize, T>,
 	threshold: SupernodalThreshold,
-) -> Option<usize> {
-	with_lu(a, threshold, |res| match res {
-		Err(LuError::NumericSingular { index }) => Some(index),
-		Err(LuError::SymbolicSingular { index }) => Some(index),
-		Err(_) => panic!("unexpected factorization error"),
-		Ok(_) => None,
-	})
+) {
+	match estimate(a, threshold) {
+		Err(LuError::NumericSingular { .. }) => {},
+		Err(e) => panic!("expected a numeric singularity, got {e:?}"),
+		Ok(rc) => panic!("expected a numeric singularity, got rcond {rc:?}"),
+	}
 }
 
 /// the exact reciprocal $1$-norm condition number of the dense matrix, with
@@ -112,8 +113,8 @@ fn exact_rcond<T: ComplexField>(a: &SparseColMat<usize, T>) -> T::Real {
 		let mut a_sum = from_f64::<T::Real>(0.0);
 		let mut inv_sum = from_f64::<T::Real>(0.0);
 		for i in 0..n {
-			a_sum += dense[(i, j)].abs1();
-			inv_sum += inv[(i, j)].abs1();
+			a_sum += dense[(i, j)].abs();
+			inv_sum += inv[(i, j)].abs();
 		}
 		if a_sum > a_norm {
 			a_norm = a_sum;
@@ -133,19 +134,17 @@ fn assert_estimate_matches_reference<T: ComplexField>() {
 		&[2.0, 0.0, 1.0, 6.0],
 	];
 	let a = from_rows::<T>(&rows);
-	let n = a.nrows();
 	for threshold in BACKENDS {
-		let est = rcond(&a, threshold).expect("well-conditioned matrix must factor");
+		let est = estimate(&a, threshold).expect("well-conditioned matrix must factor");
 		let reference = exact_rcond(&a);
-		// the estimate never exceeds the reference, and stays within the
-		// classical factor `n` of it
+		// an upper bound, so `est` sits above the reference by at most the
+		// rounding slack; an overly optimistic estimate would fall below it
 		let slack = from_f64::<T::Real>(1e-5);
-		let bound = reference.clone() * (from_f64::<T::Real>(1.0) + slack);
-		assert!(est <= bound);
-		assert!(
-			est >= reference.clone() / from_f64::<T::Real>(n as f64),
-			"{est:?} vs {reference:?}"
-		);
+		let lower = reference.clone() * (from_f64::<T::Real>(1.0) - slack.clone());
+		let upper = reference.clone() * (from_f64::<T::Real>(1.0) + slack);
+		assert!(est >= lower, "{est:?} vs {reference:?}");
+		// and this fixture is not a Hager counterexample: the estimate is tight
+		assert!(est <= upper, "{est:?} vs {reference:?}");
 	}
 }
 
@@ -166,12 +165,14 @@ fn exactly_singular_matrix_is_reported() {
 		&[7.0, 8.0, 9.0],
 	]);
 	for threshold in BACKENDS {
-		match rcond(&a, threshold) {
-			Some(rc) => {
+		match estimate(&a, threshold) {
+			// the pivot rounds to a tiny nonzero value on this target
+			Ok(rc) => {
 				assert!(rc < 1e-14, "rcond {rc:?} should be at rounding level")
 			},
 			// a target whose code generation leaves an exact zero pivot
-			None => assert!(singular_index(&a, threshold).is_some()),
+			Err(LuError::NumericSingular { .. }) => {},
+			Err(e) => panic!("unexpected factorization error {e:?}"),
 		}
 	}
 }
@@ -183,12 +184,12 @@ fn exact_zero_pivot_is_still_an_error() {
 	let a =
 		from_rows::<f64>(&[&[1.0, 1.0, 1.0], &[1.0, 2.0, 3.0], &[2.0, 3.0, 4.0]]);
 	for threshold in BACKENDS {
-		assert!(singular_index(&a, threshold).is_some());
+		assert_numeric_singular(&a, threshold);
 	}
 	let diagonal =
 		from_rows::<f64>(&[&[1.0, 0.0, 0.0], &[0.0, 0.0, 0.0], &[0.0, 0.0, 1.0]]);
 	for threshold in BACKENDS {
-		assert!(singular_index(&diagonal, threshold).is_some());
+		assert_numeric_singular(&diagonal, threshold);
 	}
 }
 
@@ -197,10 +198,24 @@ fn near_singular_matrix_has_a_small_estimate() {
 	let eps = 1e-13;
 	let a = from_rows::<f64>(&[&[1.0, 1.0], &[1.0, 1.0 + eps]]);
 	for threshold in BACKENDS {
-		let rc = rcond(&a, threshold).expect("a nonsingular matrix must factor");
+		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		// kappa_1 = 1 / rcond is of the order 4 / eps
 		assert!(rc < 1e-11, "rcond {rc:?}");
 		assert!(rc > 1e-15, "rcond {rc:?}");
+	}
+}
+
+#[test]
+fn uniform_probe_blind_spot_is_not_a_false_positive() {
+	// a matrix whose rows are nearly identical and whose inverse is nearly
+	// constant-signed: the uniform starting probe does not hide the near
+	// singularity, the estimate follows `delta / (2 - delta)`
+	let delta = 1e-8;
+	let a = from_rows::<f64>(&[&[1.0, 1.0 - delta], &[1.0 - delta, 1.0]]);
+	for threshold in BACKENDS {
+		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		let expected = delta / (2.0 - delta);
+		assert!((rc - expected).abs() < 1e-3 * expected, "rcond {rc:?}");
 	}
 }
 
@@ -215,13 +230,13 @@ fn ill_conditioned_three_by_three_estimate() {
 		&[4.0, 3.0, 1.0 + eps],
 	]);
 	for threshold in BACKENDS {
-		let rc = rcond(&a, threshold).expect("a nonsingular matrix must factor");
+		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		assert!(rc < 1e-9, "rcond {rc:?}");
 	}
 	let well =
 		from_rows::<f64>(&[&[2.0, 1.0, 1.0], &[4.0, 3.0, 1.0], &[4.0, 3.0, 2.0]]);
 	for threshold in BACKENDS {
-		let rc = rcond(&well, threshold).expect("a nonsingular matrix must factor");
+		let rc = estimate(&well, threshold).expect("a nonsingular matrix must factor");
 		assert!(rc > 1e-2, "rcond {rc:?}");
 	}
 }
@@ -230,8 +245,7 @@ fn ill_conditioned_three_by_three_estimate() {
 fn well_conditioned_control_is_not_flagged() {
 	let a = from_rows::<f64>(&[&[4.0, 1.0], &[1.0, 3.0]]);
 	for threshold in BACKENDS {
-		assert!(singular_index(&a, threshold).is_none());
-		let rc = rcond(&a, threshold).expect("well-conditioned matrix must factor");
+		let rc = estimate(&a, threshold).expect("well-conditioned matrix must factor");
 		// exact value: 1 / (5 * 5 / 11) = 11 / 25
 		assert!((rc - 0.44).abs() < 1e-12, "rcond {rc:?}");
 	}
@@ -245,19 +259,26 @@ fn well_conditioned_control_is_not_flagged() {
 	];
 	let a = from_rows::<f64>(&rows);
 	for threshold in BACKENDS {
-		let rc = rcond(&a, threshold).expect("well-conditioned matrix must factor");
+		let rc = estimate(&a, threshold).expect("well-conditioned matrix must factor");
 		assert!(rc > 0.1, "rcond {rc:?}");
 	}
 }
 
 #[test]
 fn asymmetric_exact_estimate() {
-	// ||A||_1 = 6 and ||A^{-1}||_1 = 3.5 for A = [[1, 2], [3, 4]], so
-	// rcond = 1 / 21 = 1 / (6 * 3.5); a transposed estimate would give
-	// 1 / (4 + 2 / ...) instead, and ||.||_1 != ||.||_inf here
-	let a = from_rows::<f64>(&[&[1.0, 2.0], &[3.0, 4.0]]);
+	// A = [[1, 1, 1], [0, 1, 0], [0, 0, 1]] has ||A||_1 = 2 and
+	// ||A^{-1}||_1 = 2, so rcond = 1/4, while the same computation on the
+	// transpose would give 1/(3*3) = 1/9: a transposed estimate fails here
+	let a =
+		from_rows::<f64>(&[&[1.0, 1.0, 1.0], &[0.0, 1.0, 0.0], &[0.0, 0.0, 1.0]]);
 	for threshold in BACKENDS {
-		let rc = rcond(&a, threshold).expect("a nonsingular matrix must factor");
+		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		assert!((rc - 0.25).abs() < 1e-15, "rcond {rc:?}");
+	}
+	// A = [[1, 2], [3, 4]]: 1 / (6 * 3.5) = 1/21
+	let small = from_rows::<f64>(&[&[1.0, 2.0], &[3.0, 4.0]]);
+	for threshold in BACKENDS {
+		let rc = estimate(&small, threshold).expect("a nonsingular matrix must factor");
 		assert!((rc - 1.0 / 21.0).abs() < 1e-15, "rcond {rc:?}");
 	}
 }
@@ -273,8 +294,8 @@ fn rescaling_does_not_change_the_estimate() {
 	let a = from_rows::<f64>(&rows);
 	let scaled = csc(3, |i, j| rows[i][j] * 1024.0);
 	for threshold in BACKENDS {
-		let rc = rcond(&a, threshold).unwrap();
-		let rc_scaled = rcond(&scaled, threshold).unwrap();
+		let rc = estimate(&a, threshold).unwrap();
+		let rc_scaled = estimate(&scaled, threshold).unwrap();
 		assert!((rc - rc_scaled).abs() < 1e-12, "{rc:?} vs {rc_scaled:?}");
 	}
 }
@@ -294,20 +315,29 @@ fn complex_estimate_matches_dense_reference() {
 	let a = csc::<c64>(3, |i, j| entries[i][j]);
 	let n = a.nrows();
 	for threshold in BACKENDS {
-		let est = rcond(&a, threshold).unwrap();
+		let est = estimate(&a, threshold).unwrap();
 		let reference = exact_rcond(&a);
 		assert!(est <= reference * 1.0001);
 		assert!(est >= reference / n as f64, "{est:?} vs {reference:?}");
 		assert!(est > 0.01);
+	}
+	// the norm and the phase both use the complex modulus, so a 1x1 matrix is
+	// perfectly conditioned (the 1-norm of |1+i| is sqrt(2), not 2)
+	let scalar = csc::<c64>(1, |_, _| c64::new(1.0, 1.0));
+	for threshold in BACKENDS {
+		let rc = estimate(&scalar, threshold).unwrap();
+		assert!((rc - 1.0).abs() < 1e-15, "rcond {rc:?}");
 	}
 	// a rank-one complex matrix: exactly singular, tiny estimate
 	let singular = csc::<c64>(2, |i, j| {
 		c64::new(1.0 + i as f64, 1.0) * c64::new(1.0, 2.0 + j as f64)
 	});
 	for threshold in BACKENDS {
-		match rcond(&singular, threshold) {
-			Some(rc) => assert!(rc < 1e-14, "rcond {rc:?}"),
-			None => assert!(singular_index(&singular, threshold).is_some()),
+		match estimate(&singular, threshold) {
+			Ok(rc) => assert!(rc < 1e-14, "rcond {rc:?}"),
+			Err(LuError::NumericSingular { .. }) => {},
+			Err(e) => panic!("unexpected factorization error {e:?}"),
 		}
 	}
 }
+
