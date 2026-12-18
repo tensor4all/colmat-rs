@@ -31,7 +31,7 @@ pub struct SymbolicLu<I: Index> {
 }
 /// sparse $QR$ factorization
 #[derive(Debug, Clone)]
-pub struct Lu<I: Index, T> {
+pub struct Lu<I: Index, T: ComplexField> {
 	symbolic: SymbolicLu<I>,
 	numeric: linalg_sp::lu::NumericLu<I, T>,
 }

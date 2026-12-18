@@ -330,6 +330,26 @@ upstream `faer`.
   - No performance claim.
   Record: [worklog](docs/worklogs/2026-12-02-svd-lstsq-347.md).
 
+- EXPERIMENT: sparse LU reciprocal condition estimate, `LuRef::rcond_estimate` and
+  `LuRef::rcond_estimate_scratch`, with `RCOND_ESTIMATE_MAX_ITER = 5`
+  ([#72](https://github.com/tensor4all/colmat-rs/issues/72)). `NumericLu` keeps
+  `||A||_1` of the factorized matrix, and the estimate is
+  `1 / (||A||_1 * est ||A^{-1}||_1)`, both norms the largest column sum of moduli, with `||A^{-1}||_1`
+  from Hager iterations that only use the existing solves, so the simplicial backend, the supernodal backend and the dense
+  partial-pivoting panel it calls share one definition. The iterations run from two starting vectors —
+  the uniform one and Higham's alternating-sign probe — and the estimate is the larger of the two runs,
+  because the uniform start alone misses arbitrarily severe ill-conditioning. No tolerance-based rejection: an exact-zero
+  pivot still returns `LuError::NumericSingular`, and the cutoff for a near-singular matrix is the
+  caller's. The `NumericLu`, `LuRef` and `sparse::solvers::Lu` types now carry a `T: ComplexField`
+  bound, because the stored norm has type `T::Real`; that is the only breaking signature change.
+  One extra `O(nnz(A))` pass records `||A||_1` at factorization time. Evidence:
+  `faer/tests/sparse_lu_singularity.rs` (the estimate against the dense partial-pivoting LU's inverse
+  for `f32`, `f64` and `c64`, two asymmetric exact values, an exactly singular integer matrix,
+  exact-zero pivots in both backends, a near-singular 2x2 and 3x3, an exact power-of-two rescaling,
+  well-conditioned controls, and the `diag(0.25, B)` block matrix that the uniform start alone hides).
+  The estimate is a heuristic, not a bound: no worst-case accuracy is claimed. No performance claim.
+  Record: [worklog](docs/worklogs/2026-12-17-sparse-lu-rcond-72.md).
+
 ## Status legend
 
 - **TODO** — not started. The issue column names the driving issue, or `—`.
