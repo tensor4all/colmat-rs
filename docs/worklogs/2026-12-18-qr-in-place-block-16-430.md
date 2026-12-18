@@ -19,10 +19,12 @@
 
 ## Verification conclusions and constraints
 
-- The 36-cell grid was re-run on the minisforum worker (i9-13900HX, 1T CPU 4 / 8T CPUs 4-11,
-  observer on CPUs 0-3) with the stage-1 harness (`diag/qr146`, `2fdfe71`), one warm-up and nine
-  samples per arm, median of three process runs. The table is in the PR body; it is non-certified
-  and the host's boost state is recorded there.
+- 記録済み・未再測: the 36-cell grid was recorded on the minisforum worker (i9-13900HX,
+  1T CPU 4 / 8T CPUs 4-11, observer on CPUs 0-3) with the stage-1 harness (`diag/qr146`,
+  `2fdfe71`), one warm-up and nine samples per arm, median of three process runs. It was not
+  run as a Slurm job (no job id or log path), and the numbers were not re-measured at the
+  current head; the table is in the PR body, is non-certified, and the host's boost state is
+  recorded there.
 - The gap is not closed on this host: `compact_factor` is faster in 25 of 36 cells and 19 cells
   are below the issue's 0.952 ratio, with the minimum 0.635 (`c64`, 8T, n = 64, m/n = 2).
   Against `main`, block 16 helps most 8T cells at n >= 128 (0.77-0.95 of the previous
@@ -31,8 +33,11 @@
 - Not measured: upstream faer (Codeberg), any other host, the certified acceptance campaign, the
   large and square shapes outside the gate, and the LQ/SVD/polar/other tall-shape callers that
   share the shape rule.
-- Gate: the focused test `qr_in_place_tall_default_is_16_up_to_256_columns`, `cargo test
-  --profile ci -p colmat --lib` (1142 passed, 207 ignored), `cargo clippy --workspace
+- Gate: at `17641b96` (the last source change; later commits only extend `#[cfg(test)]` tests)
+  `cargo test --profile ci -p colmat --lib` (1142 passed, 207 ignored), `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo doc --workspace --no-deps` (four pre-existing unresolved
-  intra-doc links). `cargo fmt --all -- --check` still reports the pre-existing formatting diffs
-  outside the touched file; the touched file is `rustfmt --check` clean.
+  intra-doc links). The focused `cargo test --profile ci -p colmat --lib qr_in_place_tall`
+  (two tests, including the phase-normalized old-width comparison and the `f64` case) is
+  re-run at the branch head. `cargo fmt --all -- --check` still reports the
+  pre-existing formatting diffs outside the touched file; the touched file is `rustfmt --check`
+  clean.
