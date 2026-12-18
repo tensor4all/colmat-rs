@@ -1003,7 +1003,7 @@ pub(crate) fn qr_in_place_packed<T: ComplexField>(
 			par,
 			stack,
 			params,
-			true,
+			false,
 			stage_panels,
 		)
 	};
