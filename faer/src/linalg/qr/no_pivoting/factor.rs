@@ -362,7 +362,7 @@ impl<T: ComplexField> Auto<T> for QrParams {
 	fn auto() -> Self {
 		Self {
 			blocking_threshold: 48 * 48,
-			recursion_leaf_size: 1,
+			recursion_leaf_size: usize::MAX,
 			non_exhaustive: NonExhaustive(()),
 		}
 	}
