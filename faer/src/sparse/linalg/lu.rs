@@ -3312,4 +3312,197 @@ mod tests {
 			assert!(factorize_lu_error(A.as_ref(), threshold).is_ok());
 		}
 	}
+	/// factors `s * A` and returns its 1-norm reciprocal condition estimate,
+	/// or the factorization's error
+	fn rcond_estimate_of<T: ComplexField>(
+		n: usize,
+		entries: &[(usize, usize, f64)],
+		s: T,
+		supernodal_flop_ratio_threshold: SupernodalThreshold,
+	) -> Result<T::Real, LuError> {
+		let triplets = entries
+			.iter()
+			.map(|&(i, j, v)| Triplet::new(i, j, from_f64::<T>(v) * &s))
+			.collect::<alloc::vec::Vec<_>>();
+		let A =
+			SparseColMat::<usize, T>::try_new_from_triplets(n, n, &triplets)
+				.unwrap();
+		let symbolic = factorize_symbolic_lu(
+			A.symbolic(),
+			LuSymbolicParams {
+				supernodal_flop_ratio_threshold,
+				..Default::default()
+			},
+		)
+		.unwrap();
+		let mut numeric = NumericLu::<usize, T>::new();
+		let lu = symbolic.factorize_numeric_lu(
+			&mut numeric,
+			A.as_ref(),
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(
+				symbolic.factorize_numeric_lu_scratch::<T>(
+					ParShape::Seq,
+					Default::default(),
+				),
+			)),
+			Default::default(),
+		)?;
+		Ok(lu.rcond_estimate(
+			A.as_ref(),
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(
+				symbolic.rcond_estimate_scratch::<T>(ParShape::Seq),
+			)),
+		))
+	}
+	/// $1 / (\|A\|_1 \|A^{-1}\|_1)$ from an explicit dense inverse, the
+	/// independent reference
+	fn dense_rcond(n: usize, entries: &[(usize, usize, f64)]) -> f64 {
+		let mut A = Mat::<f64>::zeros(n, n);
+		for &(i, j, v) in entries {
+			A[(i, j)] += v;
+		}
+		let inv = linalg::solvers::DenseSolveCore::inverse(&A.partial_piv_lu(Par::Seq), Par::Seq);
+		let norm_1 = |M: MatRef<'_, f64>| {
+			(0..n)
+				.map(|j| (0..n).map(|i| M[(i, j)].abs()).sum::<f64>())
+				.fold(0.0, f64::max)
+		};
+		1.0 / (norm_1(A.as_ref()) * norm_1(inv.as_ref()))
+	}
+	const BACKENDS: [SupernodalThreshold; 2] = [
+		SupernodalThreshold::FORCE_SIMPLICIAL,
+		SupernodalThreshold::FORCE_SUPERNODAL,
+	];
+	/// a nonsymmetric, diagonally dominant tridiagonal matrix
+	fn tridiagonal(n: usize) -> alloc::vec::Vec<(usize, usize, f64)> {
+		let mut A = alloc::vec::Vec::new();
+		for i in 0..n {
+			A.push((i, i, 4.0 + i as f64));
+			if i + 1 < n {
+				A.push((i + 1, i, -2.0));
+				A.push((i, i + 1, 1.0));
+			}
+		}
+		A
+	}
+	/// fixed well conditioned, graded and nearly singular matrices
+	fn rcond_cases() -> alloc::vec::Vec<(usize, alloc::vec::Vec<(usize, usize, f64)>)> {
+		alloc::vec![
+			(6, tridiagonal(6)),
+			// graded diagonal: the exact value is 2^-20 / 3
+			(3, alloc::vec![(0, 0, 1.0), (1, 1, 1.0 / 1048576.0), (2, 2, 3.0)]),
+			// nonsymmetric with fill and a row exchange
+			(4, alloc::vec![
+				(0, 0, 1.0), (1, 0, 4.0), (3, 0, -2.0),
+				(1, 1, 2.0), (2, 1, 1.0),
+				(0, 2, 3.0), (2, 2, -5.0),
+				(1, 3, 1.0), (3, 3, 6.0), (0, 3, 0.5),
+			]),
+			// nearly singular: `[[1, 1], [1, 1 + 2^-10]]`, rcond about 2^-12
+			(2, alloc::vec![
+				(0, 0, 1.0), (1, 0, 1.0), (0, 1, 1.0), (1, 1, 1.0 + 1.0 / 1024.0),
+			]),
+		]
+	}
+	fn check_rcond_cases<T: ComplexField>(s: T, tol: f64) {
+		for (n, A) in rcond_cases() {
+			let expected = dense_rcond(n, &A);
+			for threshold in BACKENDS {
+				let got = rcond_estimate_of::<T>(n, &A, s.copy(), threshold)
+					.unwrap();
+				// a lower bound on the norm of the inverse is an upper bound
+				// on the reciprocal condition number; these small cases are
+				// estimated exactly
+				assert!(
+					abs(&(got.clone() - from_f64::<T::Real>(expected)))
+						<= from_f64::<T::Real>(tol * expected),
+					"n = {n}: estimate {got:?}, dense reference {expected:e}",
+				);
+			}
+		}
+	}
+	#[test]
+	fn rcond_estimate_matches_dense_reference() {
+		check_rcond_cases::<f64>(1.0, 1e-12);
+		check_rcond_cases::<f32>(1.0, 1e-4);
+		// a unit-modulus complex factor does not change the condition number
+		check_rcond_cases::<c64>(c64::new(0.6, 0.8), 1e-12);
+		check_rcond_cases::<c32>(c32::new(0.6, 0.8), 1e-4);
+	}
+	#[test]
+	fn rcond_estimate_is_scale_invariant() {
+		// powers of two scale exactly; `1e100` checks the non-exact case
+		for s in [2f64.powi(60), 2f64.powi(-60), 1e100, 1e-100] {
+			check_rcond_cases::<f64>(s, 1e-12);
+			check_rcond_cases::<c64>(c64::new(0.6 * s, -0.8 * s), 1e-12);
+		}
+		for s in [2f32.powi(60), 2f32.powi(-60)] {
+			check_rcond_cases::<f32>(s, 1e-4);
+			check_rcond_cases::<c32>(c32::new(-0.8 * s, 0.6 * s), 1e-4);
+		}
+	}
+	#[test]
+	fn rcond_estimate_trivial_sizes() {
+		for threshold in BACKENDS {
+			assert!(
+				rcond_estimate_of::<f64>(1, &[(0, 0, -4.0)], 1.0, threshold)
+					.unwrap() == 1.0
+			);
+			assert!(
+				rcond_estimate_of::<f64>(0, &[], 1.0, threshold).unwrap()
+					== 1.0
+			);
+		}
+	}
+	#[test]
+	fn rank_one_family_is_rejected_or_flagged() {
+		// tensor4all/colmat-rs#72: an exactly singular `u v^T` either meets an
+		// exactly zero pivot, or (when a fused multiply-add rounds the pivot to
+		// a tiny nonzero value, as the supernodal panel does on x86_64 with FMA
+		// and on aarch64) factors with a reciprocal condition estimate at
+		// rounding level. `[[1, 1], [3, 3]]` is the issue's example
+		let mut us: alloc::vec::Vec<alloc::vec::Vec<f64>> = alloc::vec![
+			alloc::vec![1.0, 3.0],
+			alloc::vec![1.0, 5.0],
+			alloc::vec![2.0, 3.0],
+			alloc::vec![1.0, 3.0, 9.0],
+		];
+		for n in 2..=8 {
+			us.push((1..=n).map(|i| i as f64).collect());
+		}
+		fn check<T: ComplexField>(u: &[f64], v: &[f64], s: T, eps: f64) {
+			let n = u.len();
+			let mut A = alloc::vec::Vec::new();
+			for j in 0..n {
+				for i in 0..n {
+					A.push((i, j, u[i] * v[j]));
+				}
+			}
+			for threshold in BACKENDS {
+				match rcond_estimate_of::<T>(n, &A, s.copy(), threshold) {
+					Err(LuError::NumericSingular { index }) => {
+						assert!(index < n)
+					},
+					Ok(rcond) => {
+						assert!(
+							rcond <= from_f64::<T::Real>(4.0 * n as f64 * eps),
+							"u = {u:?}: rank one factored with rcond {rcond:?}"
+						);
+					},
+					Err(e) => panic!("unexpected error {e:?}"),
+				}
+			}
+		}
+		for u in &us {
+			let ones = alloc::vec![1.0; u.len()];
+			for v in [&ones, u] {
+				check::<f64>(u, v, 1.0, f64::EPSILON);
+				check::<f32>(u, v, 1.0, f32::EPSILON as f64);
+				check::<c64>(u, v, c64::new(0.6, 0.8), f64::EPSILON);
+				check::<c32>(u, v, c32::new(0.6, 0.8), f32::EPSILON as f64);
+			}
+		}
+	}
 }

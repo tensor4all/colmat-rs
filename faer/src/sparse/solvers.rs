@@ -230,6 +230,43 @@ impl<I: Index, T: ComplexField> Lu<I, T> {
 		)?;
 		Ok(Self { symbolic, numeric })
 	}
+
+	/// estimates the reciprocal condition number of `mat`, the matrix these
+	/// factors were computed from, in the 1-norm; see
+	/// [`LuRef::rcond_estimate`](linalg_sp::lu::LuRef::rcond_estimate) for
+	/// its interpretation, cost and limitations
+	///
+	/// # Errors
+	/// Returns an allocation error if the workspace cannot be allocated.
+	///
+	/// # Panics
+	/// Panics if `mat` does not have the dimensions of the factorized matrix.
+	///
+	/// # Examples
+	/// ```
+	/// use colmat::{Par, sparse::{SparseColMat, Triplet}};
+	/// let a = SparseColMat::<usize, f64>::try_new_from_triplets(2, 2, &[
+	///     Triplet { row: 0, col: 0, val: 1.0 }, Triplet { row: 1, col: 1, val: 1e-8 }])?;
+	/// let lu = a.sp_lu(Par::Seq)?;
+	/// let rcond = lu.rcond_estimate(a.as_ref(), Par::Seq)?;
+	/// assert!((rcond - 1e-8).abs() <= 1e-20);
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// ```
+	#[track_caller]
+	pub fn rcond_estimate(
+		&self,
+		mat: SparseColMatRef<'_, I, T>,
+		par: Par<'_>,
+	) -> Result<T::Real, FaerError> {
+		let par_shape = par.shape();
+		Ok(self.as_ref().rcond_estimate(
+			mat,
+			par,
+			MemStack::new(&mut MemBuffer::try_new(
+				self.symbolic.inner.rcond_estimate_scratch::<T>(par_shape),
+			)?),
+		))
+	}
 }
 impl<I: Index, T: ComplexField> Qr<I, T> {
 	/// returns the $QR$ factorization of the input matrix with the same
