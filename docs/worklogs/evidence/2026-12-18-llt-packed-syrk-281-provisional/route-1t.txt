@@ -1,0 +1,61 @@
+host cpu="AMD Ryzen AI 9 HX 470 w/ Radeon 890M" threads=1 avx512f=true packed_admitted_by_production=false
+check n=512 bs=32 threads=1 arm=generic packed_blocks=0 planned=12 residual=3.78e-16
+check n=512 bs=32 threads=1 arm=packed packed_blocks=12 planned=12 residual=3.78e-16
+check n=512 bs=32 threads=1 arm=production packed_blocks=0 planned=12 residual=3.78e-16
+check n=512 bs=32 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+route threads=1 n=512 bs=32 kind=update arm=generic median_ms=0.9489 iqr_ms=[0.9487,0.9494] gflops=42.95 ratio_to_generic=1.0000
+route threads=1 n=512 bs=32 kind=update arm=packed median_ms=0.9756 iqr_ms=[0.9750,0.9779] gflops=41.77 ratio_to_generic=1.0282
+route threads=1 n=512 bs=32 kind=update arm=production median_ms=0.9494 iqr_ms=[0.9488,0.9506] gflops=42.93 ratio_to_generic=1.0005
+route threads=1 n=512 bs=32 kind=factor arm=generic median_ms=1.1147 iqr_ms=[1.1144,1.1159] gflops=40.13 ratio_to_generic=1.0000
+route threads=1 n=512 bs=32 kind=factor arm=packed median_ms=1.1459 iqr_ms=[1.1440,1.1504] gflops=39.04 ratio_to_generic=1.0279
+route threads=1 n=512 bs=32 kind=factor arm=production median_ms=1.1154 iqr_ms=[1.1146,1.1167] gflops=40.11 ratio_to_generic=1.0006
+check n=512 bs=64 threads=1 arm=generic packed_blocks=0 planned=6 residual=3.53e-16
+check n=512 bs=64 threads=1 arm=packed packed_blocks=6 planned=6 residual=3.53e-16
+check n=512 bs=64 threads=1 arm=production packed_blocks=0 planned=6 residual=3.53e-16
+check n=512 bs=64 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+route threads=1 n=512 bs=64 kind=update arm=generic median_ms=0.8399 iqr_ms=[0.8397,0.8418] gflops=43.83 ratio_to_generic=1.0000
+route threads=1 n=512 bs=64 kind=update arm=packed median_ms=0.8541 iqr_ms=[0.8540,0.8548] gflops=43.10 ratio_to_generic=1.0168
+route threads=1 n=512 bs=64 kind=update arm=production median_ms=0.8397 iqr_ms=[0.8382,0.8403] gflops=43.84 ratio_to_generic=0.9997
+route threads=1 n=512 bs=64 kind=factor arm=generic median_ms=1.0936 iqr_ms=[1.0932,1.0940] gflops=40.91 ratio_to_generic=1.0000
+route threads=1 n=512 bs=64 kind=factor arm=packed median_ms=1.1060 iqr_ms=[1.1049,1.1066] gflops=40.45 ratio_to_generic=1.0113
+route threads=1 n=512 bs=64 kind=factor arm=production median_ms=1.0936 iqr_ms=[1.0924,1.0995] gflops=40.91 ratio_to_generic=1.0000
+check n=1024 bs=32 threads=1 arm=generic packed_blocks=0 planned=28 residual=4.87e-16
+check n=1024 bs=32 threads=1 arm=packed packed_blocks=28 planned=28 residual=4.87e-16
+check n=1024 bs=32 threads=1 arm=production packed_blocks=0 planned=28 residual=4.87e-16
+check n=1024 bs=32 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+route threads=1 n=1024 bs=32 kind=update arm=generic median_ms=8.4293 iqr_ms=[8.2872,8.5657] gflops=40.55 ratio_to_generic=1.0000
+route threads=1 n=1024 bs=32 kind=update arm=packed median_ms=8.0668 iqr_ms=[8.0176,8.1026] gflops=42.37 ratio_to_generic=0.9570
+route threads=1 n=1024 bs=32 kind=update arm=production median_ms=8.4140 iqr_ms=[8.2999,8.5721] gflops=40.63 ratio_to_generic=0.9982
+route threads=1 n=1024 bs=32 kind=factor arm=generic median_ms=8.7569 iqr_ms=[8.7202,8.8906] gflops=40.87 ratio_to_generic=1.0000
+route threads=1 n=1024 bs=32 kind=factor arm=packed median_ms=8.4919 iqr_ms=[8.4655,8.5454] gflops=42.15 ratio_to_generic=0.9697
+route threads=1 n=1024 bs=32 kind=factor arm=production median_ms=8.7815 iqr_ms=[8.7226,8.8903] gflops=40.76 ratio_to_generic=1.0028
+check n=1024 bs=64 threads=1 arm=generic packed_blocks=0 planned=14 residual=4.63e-16
+check n=1024 bs=64 threads=1 arm=packed packed_blocks=14 planned=14 residual=4.63e-16
+check n=1024 bs=64 threads=1 arm=production packed_blocks=0 planned=14 residual=4.63e-16
+check n=1024 bs=64 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+route threads=1 n=1024 bs=64 kind=update arm=generic median_ms=8.5817 iqr_ms=[8.4547,8.7491] gflops=37.94 ratio_to_generic=1.0000
+route threads=1 n=1024 bs=64 kind=update arm=packed median_ms=8.0117 iqr_ms=[7.9519,8.0960] gflops=40.63 ratio_to_generic=0.9336
+route threads=1 n=1024 bs=64 kind=update arm=production median_ms=8.6478 iqr_ms=[8.4579,8.7350] gflops=37.65 ratio_to_generic=1.0077
+route threads=1 n=1024 bs=64 kind=factor arm=generic median_ms=8.9478 iqr_ms=[8.8607,9.7979] gflops=40.00 ratio_to_generic=1.0000
+route threads=1 n=1024 bs=64 kind=factor arm=packed median_ms=8.4569 iqr_ms=[8.3726,8.9398] gflops=42.32 ratio_to_generic=0.9451
+route threads=1 n=1024 bs=64 kind=factor arm=production median_ms=9.1365 iqr_ms=[8.8777,9.8604] gflops=39.17 ratio_to_generic=1.0211
+check n=2048 bs=32 threads=1 arm=generic packed_blocks=0 planned=60 residual=6.19e-16
+check n=2048 bs=32 threads=1 arm=packed packed_blocks=60 planned=60 residual=6.19e-16
+check n=2048 bs=32 threads=1 arm=production packed_blocks=0 planned=60 residual=6.19e-16
+check n=2048 bs=32 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+route threads=1 n=2048 bs=32 kind=update arm=generic median_ms=76.9873 iqr_ms=[76.9315,77.1146] gflops=36.35 ratio_to_generic=1.0000
+route threads=1 n=2048 bs=32 kind=update arm=packed median_ms=64.7320 iqr_ms=[64.5573,65.2345] gflops=43.23 ratio_to_generic=0.8408
+route threads=1 n=2048 bs=32 kind=update arm=production median_ms=77.2533 iqr_ms=[76.8766,77.5078] gflops=36.23 ratio_to_generic=1.0035
+route threads=1 n=2048 bs=32 kind=factor arm=generic median_ms=79.4976 iqr_ms=[79.2164,79.6686] gflops=36.02 ratio_to_generic=1.0000
+route threads=1 n=2048 bs=32 kind=factor arm=packed median_ms=65.8296 iqr_ms=[65.8279,66.2497] gflops=43.50 ratio_to_generic=0.8281
+route threads=1 n=2048 bs=32 kind=factor arm=production median_ms=79.3792 iqr_ms=[79.2728,79.6287] gflops=36.07 ratio_to_generic=0.9985
+check n=2048 bs=64 threads=1 arm=generic packed_blocks=0 planned=30 residual=5.89e-16
+check n=2048 bs=64 threads=1 arm=packed packed_blocks=30 planned=30 residual=5.89e-16
+check n=2048 bs=64 threads=1 arm=production packed_blocks=0 planned=30 residual=5.89e-16
+check n=2048 bs=64 threads=1 max|L_packed - L_generic|/max|L|=0.00e0 production==(generic) bitwise
+route threads=1 n=2048 bs=64 kind=update arm=generic median_ms=65.9313 iqr_ms=[65.7759,66.3955] gflops=41.45 ratio_to_generic=1.0000
+route threads=1 n=2048 bs=64 kind=update arm=packed median_ms=60.8004 iqr_ms=[60.7420,60.9800] gflops=44.94 ratio_to_generic=0.9222
+route threads=1 n=2048 bs=64 kind=update arm=production median_ms=66.1356 iqr_ms=[65.8220,66.3616] gflops=41.32 ratio_to_generic=1.0031
+route threads=1 n=2048 bs=64 kind=factor arm=generic median_ms=69.7524 iqr_ms=[69.3820,72.0141] gflops=41.05 ratio_to_generic=1.0000
+route threads=1 n=2048 bs=64 kind=factor arm=packed median_ms=63.9817 iqr_ms=[63.8910,66.1563] gflops=44.75 ratio_to_generic=0.9173
+route threads=1 n=2048 bs=64 kind=factor arm=production median_ms=70.7664 iqr_ms=[69.4849,71.3396] gflops=40.46 ratio_to_generic=1.0145
