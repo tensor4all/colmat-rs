@@ -302,7 +302,7 @@ fn qr_in_place_small<T: ComplexField>(
 /// A tall matrix of 64..=256 columns and aspect at least two gets 16 columns
 /// (tensor4all/colmat-rs#430: the 36-cell `compact_factor` grid on n = 64/128/256,
 /// m/n = 2/4/8, f64/c64, one and eight participants). The shape-alone rule below
-/// gives 8 at `128x64`, 32 at `256x128` and `512x256`, and 64 at `2048x256`, so
+/// gives 8 at `128x64`, 32 at `256x128` and `512x256`, and 48 at `2048x256`, so
 /// the fixed width widens the first cell and narrows the others; that is the
 /// measured policy, not a monotone narrowing. Every other shape keeps the
 /// shape-alone rule, and the caller still owns the width of `H`.
@@ -1162,7 +1162,7 @@ mod tests {
 
 	/// The `qr_in_place` default is 16 for a tall matrix of 64..=256 columns and
 	/// aspect at least two (tensor4all/colmat-rs#430). The shape-alone width is 8
-	/// at 128x64, 32 at 256x128 and 512x256, and 64 at 2048x256: the rule widens
+	/// at 128x64, 32 at 256x128 and 512x256, and 48 at 2048x256: the rule widens
 	/// the first and narrows the rest, and the caller still owns `H`. Every other
 	/// shape keeps the shape-alone or square-participant value, and a narrow tall
 	/// matrix returns at most its column count.
@@ -1180,7 +1180,12 @@ mod tests {
 		}
 		// Pin the old widths just outside both column bounds and the aspect bound.
 		for degree in [1, 4, 8] {
-			for (m, n, want) in [(126, 63, 8), (514, 257, 32), (511, 256, 32)] {
+			for (m, n, want) in [
+				(126, 63, 8),
+				(514, 257, 32),
+				(511, 256, 32),
+				(2048, 257, 48),
+			] {
 				assert_eq!(
 					recommended_block_size_with_degree::<f64>(m, n, degree),
 					want,
@@ -1194,6 +1199,103 @@ mod tests {
 		}
 	}
 
+	fn qr_parts<T: ComplexField>(A: Mat<T>, bs: usize) -> (Mat<T>, Mat<T>) {
+		let (m, n) = A.shape();
+		let mut QR = Mat::<T>::zeros(m, n);
+		QR.as_mut().copy_from(A.as_ref());
+		assert_eq!(QR.col_stride(), m as isize);
+		let mut H = Mat::<T>::zeros(bs, n);
+		let req = qr_in_place_scratch::<T>(m, n, bs, ParShape::Seq, default());
+		qr_in_place(
+			QR.as_mut(),
+			H.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(req)),
+			default(),
+		);
+		let mut R = Mat::<T>::zeros(n, n);
+		R.as_mut()
+			.copy_from_triangular_upper(QR.as_ref().get(..n, ..));
+		let mut Q = Mat::<T>::identity(m, n);
+		let req = householder::apply_block_householder_sequence_on_the_left_in_place_scratch::<T>(m, bs, n);
+		householder::apply_block_householder_sequence_on_the_left_in_place_with_conj(
+			QR.as_ref(), H.as_ref(), Conj::No, Q.as_mut(), Par::Seq,
+			MemStack::new(&mut MemBuffer::new(req)),
+		);
+		(Q, R)
+	}
+
+	/// Two valid factorizations of the same input can differ by a per-column
+	/// phase. Normalize `Q`/`R` of the width-16 arm against the old-width arm and
+	/// require both factors to agree to rounding tolerance, on top of each arm
+	/// reconstructing the input.
+	fn assert_width_16_matches_old_width<T: ComplexField>(
+		A: Mat<T>,
+		old_width: usize,
+	) {
+		let (m, n) = A.shape();
+		let (q_old, r_old) = qr_parts(A.clone(), old_width);
+		let (q_new, r_new) = qr_parts(A.clone(), 16);
+		let eps = T::Real::epsilon_impl();
+		let tol = eps.clone() * T::Real::from_f64(64.0 * m as f64);
+		let identity = Mat::<T>::identity(n, n);
+		for (Q, R, bs) in
+			[(&q_old, &r_old, old_width), (&q_new, &r_new, 16usize)]
+		{
+			let residual = (A.as_ref() - Q * R).norm_l2() / A.norm_l2();
+			let orthogonality =
+				(Q.adjoint() * Q - &identity).norm_l2() / identity.norm_l2();
+			assert!(
+				residual <= tol,
+				"{m}x{n}, width {bs}: residual exceeds tolerance"
+			);
+			assert!(
+				orthogonality <= tol,
+				"{m}x{n}, width {bs}: orthogonality exceeds tolerance"
+			);
+		}
+		let mut dq = T::Real::zero_impl();
+		let mut dr = T::Real::zero_impl();
+		for j in 0..n {
+			let mut c = T::zero_impl();
+			for k in 0..m {
+				c = c + q_old[(k, j)].conj() * q_new[(k, j)].clone();
+			}
+			// |phase| is 1 unless a column is exactly zero, which random input
+			// does not produce; the assertion below would then fail loudly.
+			let mag = c.abs();
+			assert!(
+				mag > eps,
+				"{m}x{n}, width 16: column {j} has no measurable overlap"
+			);
+			let phase = c.mul_real(&mag.recip());
+			for k in 0..m {
+				let d = (q_old[(k, j)].clone()
+					- q_new[(k, j)].clone() * phase.conj())
+				.abs();
+				if d > dq {
+					dq = d;
+				}
+			}
+			for k in j..n {
+				let d = (r_old[(j, k)].clone()
+					- r_new[(j, k)].clone() * phase.clone())
+				.abs();
+				if d > dr {
+					dr = d;
+				}
+			}
+		}
+		assert!(
+			dq <= tol,
+			"{m}x{n}: Q differs between width {old_width} and 16 after phase normalization"
+		);
+		assert!(
+			dr <= tol,
+			"{m}x{n}: R differs between width {old_width} and 16 after phase normalization"
+		);
+	}
+
 	#[test]
 	fn qr_in_place_tall_width_16_preserves_factorization() {
 		let mut rng = StdRng::seed_from_u64(146);
@@ -1203,51 +1305,13 @@ mod tests {
 			let A = Mat::from_fn(m, n, |_, _| {
 				c64::new(rng.random::<f64>() - 0.5, rng.random::<f64>() - 0.5)
 			});
-			let identity = Mat::<c64>::identity(n, n);
-			let tol = 16.0 * m as f64 * f64::EPSILON;
-			for bs in [old_width, 16] {
-				let mut storage = vec![c64::new(0.0, 0.0); m * n];
-				let mut QR =
-					MatMut::from_column_major_slice_mut(&mut storage, m, n);
-				QR.copy_from(&A);
-				assert_eq!(QR.col_stride(), m as isize);
-				assert_eq!(small_path(QR.rb(), &Par::Seq), small);
-				let mut H = Mat::<c64>::zeros(bs, n);
-				let req = qr_in_place_scratch::<c64>(
-					m,
-					n,
-					bs,
-					ParShape::Seq,
-					default(),
-				);
-				qr_in_place(
-					QR.rb_mut(),
-					H.as_mut(),
-					Par::Seq,
-					MemStack::new(&mut MemBuffer::new(req)),
-					default(),
-				);
-				let mut R = Mat::<c64>::zeros(n, n);
-				R.as_mut().copy_from_triangular_upper(QR.rb().get(..n, ..));
-				let mut Q = Mat::<c64>::identity(m, n);
-				let req = householder::apply_block_householder_sequence_on_the_left_in_place_scratch::<c64>(m, bs, n);
-				householder::apply_block_householder_sequence_on_the_left_in_place_with_conj(
-					QR.rb(), H.as_ref(), Conj::No, Q.as_mut(), Par::Seq,
-					MemStack::new(&mut MemBuffer::new(req)),
-				);
-				let residual = (&A - &Q * &R).norm_l2() / A.norm_l2();
-				let orthogonality = (Q.adjoint() * &Q - &identity).norm_l2()
-					/ identity.norm_l2();
-				assert!(
-					residual <= tol,
-					"{m}x{n}, width {bs}: residual {residual:e}"
-				);
-				assert!(
-					orthogonality <= tol,
-					"{m}x{n}, width {bs}: orthogonality {orthogonality:e}"
-				);
-			}
+			assert_eq!(small_path(A.as_ref(), &Par::Seq), small);
+			assert_width_16_matches_old_width(A, old_width);
 		}
+		// the same comparison on the `f64` path
+		let A = Mat::<f64>::from_fn(512, 256, |_, _| rng.random::<f64>() - 0.5);
+		assert_eq!(small_path(A.as_ref(), &Par::Seq), false);
+		assert_width_16_matches_old_width(A, 32);
 	}
 
 	/// [`copy_r`] reaches the tiled gate of `copy_lower_across_layouts` the long
