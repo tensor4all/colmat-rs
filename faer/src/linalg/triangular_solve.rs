@@ -469,13 +469,17 @@ pub fn solve_unit_upper_triangular_in_place<
 ///
 /// The triangle's stride does not matter (it is read through the products' packing and a few
 /// scalars). A node of at most 128 rows and 64 columns whose columns crowd one L1 set
-/// (`stage::conflicts`: at least 24 lines per set, which a 1 KiB stride never reaches and a 4 KiB
-/// stride reaches at 24 columns) therefore copies its right hand side into a per-thread buffer
-/// with a stride that does not alias, solves it there with the unchanged recursion, and copies it
-/// back: the same operations in the same order, so the
+/// (`stage::conflicts`: at least 24 lines per set, which a 1 KiB stride never reaches, or more
+/// than the 12 ways at a 4 KiB multiple, which 13 columns reach) therefore copies its right hand
+/// side into a per-thread buffer with a stride that does not alias, solves it there with the
+/// unchanged recursion, and copies it back: the same operations in the same order, so the
 /// result is bitwise the same, for `O(n k)` copies against `O(n^2 k)` work. The buffer belongs to
 /// the thread, grows once to at most `128 x 64` elements and is reused (AGENTS.md, working memory
 /// in parallel code), so a steady-state call allocates nothing.
+///
+/// Since colmat-rs#419 the non-unit lower solve stages the same way (a power-of-two `trsm` was
+/// 1.47x slower at 512 than at a padded stride, 1.24x at 1024; evo, 1T), and so do the two upper
+/// solves, which reach the lower ones with their rows reversed (row stride -1).
 #[cfg(feature = "std")]
 mod stage {
 	use crate::internal_prelude::*;
@@ -519,7 +523,28 @@ mod stage {
 		}) && core::mem::align_of::<T>() <= core::mem::align_of::<u64>()
 	}
 
-	/// `k` columns at this column stride put at least `MIN_LINES_PER_SET` lines into one L1 set
+	/// The ways of the L1 set (48 KiB, 12 ways on the Zen cores measured here).
+	const L1_WAYS: usize = 12;
+
+	/// `k` columns at this column stride crowd one L1 set: at least `MIN_LINES_PER_SET` lines in
+	/// it, or, when the stride is a multiple of the set period (every column in the same set), more
+	/// lines than the set has ways.
+	///
+	/// The second clause is colmat-rs#419. At a 4 KiB multiple a strip of rows across the `k`
+	/// columns is `k` lines of one set, and the solve misses on every pass as soon as `k` exceeds
+	/// the 12 ways. The `b = 16` `U` panel of a power-of-two LU (16 columns, 16 lines) was 2.2x
+	/// slower than at a padded stride under the 24-line floor alone. Measured on evo (Zen 5,
+	/// `f64`, 1T, staged against in place at 4 KiB; ratio in place / staged, unit and non-unit):
+	///
+	/// | b \ k | 8         | 12        | 13        | 16        | 20        |
+	/// |-------|-----------|-----------|-----------|-----------|-----------|
+	/// | 16    | 1.07/0.84 | 1.03/1.18 | 1.10/1.36 | 1.58/1.59 | 1.67/1.86 |
+	/// | 32    | 1.17/0.93 | 1.18/1.39 | 1.25/1.56 | 1.74/1.83 | 1.95/1.99 |
+	/// | 64    | 0.92/0.93 | 1.40/1.35 | 1.44/1.40 | 1.66/1.59 | 1.81/1.71 |
+	/// | 128   | 0.94/0.95 | 1.06/0.97 | 1.02/0.99 | 1.15/1.09 | 1.31/1.22 |
+	///
+	/// The same 16 lines at a 1 KiB stride (`k = 64`) lose 7-26 % to the copy, and at 2 KiB
+	/// (`k = 32`) they are level (0.92-1.02), so the other strides keep the 24-line floor.
 	#[inline]
 	pub(super) fn conflicts<T>(col_stride: isize, k: usize) -> bool {
 		let bytes = col_stride.unsigned_abs() * core::mem::size_of::<T>();
@@ -528,7 +553,36 @@ mod stage {
 		}
 		// gcd(bytes, SET_PERIOD) for a power-of-two period
 		let g = Ord::min(1usize << bytes.trailing_zeros(), SET_PERIOD);
-		k * g / SET_PERIOD >= MIN_LINES_PER_SET
+		let lines = k * g / SET_PERIOD;
+		lines >= MIN_LINES_PER_SET || (g == SET_PERIOD && lines > L1_WAYS)
+	}
+
+	/// a node of `n` rows whose right hand side is staged: rows in the staging range, contiguous
+	/// rows (forward, or reversed by the upper solves), a native scalar and a conflicting stride
+	#[inline]
+	pub(super) fn applies<T: ComplexField>(
+		n: usize,
+		row_stride: isize,
+		col_stride: isize,
+		k: usize,
+	) -> bool {
+		(MIN_ROWS..=128).contains(&n)
+			&& below::<T>(n, row_stride, col_stride, k)
+	}
+
+	/// some node of at most 128 rows under a node of `n` rows is staged (rows only shrink down the
+	/// recursion; the strides and the column count are the same in every child)
+	#[inline]
+	pub(super) fn below<T: ComplexField>(
+		n: usize,
+		row_stride: isize,
+		col_stride: isize,
+		k: usize,
+	) -> bool {
+		n >= MIN_ROWS
+			&& row_stride.unsigned_abs() == 1
+			&& native::<T>()
+			&& conflicts::<T>(col_stride, k)
 	}
 
 	/// the stride of the staged copy: `n`, or `n` plus 64 bytes when `n` itself would alias
@@ -739,14 +793,11 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 		return;
 	}
 	let mut par = narrow_par::<T>(par, n, k);
+	let mut rhs = rhs;
+	// a re-entrant use of this thread's buffer falls through to the in-place recursion below
 	#[cfg(feature = "std")]
-	if (stage::MIN_ROWS..=128).contains(&n)
-		&& rhs.row_stride() == 1
-		&& stage::native::<T>()
-		&& stage::conflicts::<T>(rhs.col_stride(), k)
-	{
-		let mut rhs = rhs;
-		if stage::with_staged(rhs.rb_mut(), |staged| {
+	if stage::applies::<T>(n, rhs.row_stride(), rhs.col_stride(), k)
+		&& stage::with_staged(rhs.rb_mut(), |staged| {
 			solve_unit_lower_triangular_in_place_imp(
 				tril,
 				conj_lhs,
@@ -754,19 +805,12 @@ fn solve_unit_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 				par.reborrow(),
 			)
 		}) {
-			return;
-		}
-		return solve_unit_lower_triangular_in_place_imp(
-			tril, conj_lhs, rhs, par,
-		);
+		return;
 	}
 	// a node above the staging range whose stride conflicts has staged children: keep the general
 	// recursion for it
 	#[cfg(feature = "std")]
-	let stages_below = n > stage::MIN_ROWS
-		&& rhs.row_stride() == 1
-		&& stage::native::<T>()
-		&& stage::conflicts::<T>(rhs.col_stride(), k);
+	let stages_below = stage::below::<T>(n, rhs.row_stride(), rhs.col_stride(), k);
 	#[cfg(not(feature = "std"))]
 	let stages_below = false;
 	if k <= 64 && !stages_below && matches!(par, Par::Seq) {
@@ -999,7 +1043,26 @@ fn solve_lower_triangular_in_place_imp<'N, 'K, T: ComplexField>(
 		return;
 	}
 	let mut par = narrow_par::<T>(par, n, k);
-	if k <= 64 && matches!(par, Par::Seq) {
+	let mut rhs = rhs;
+	// the staging of the unit solve, for the same right hand sides (colmat-rs#419: the non-unit
+	// solve of a power-of-two `trsm` was 1.2-1.5x slower than at a padded stride)
+	#[cfg(feature = "std")]
+	if stage::applies::<T>(n, rhs.row_stride(), rhs.col_stride(), k)
+		&& stage::with_staged(rhs.rb_mut(), |staged| {
+			solve_lower_triangular_in_place_imp(
+				tril,
+				conj_lhs,
+				staged,
+				par.reborrow(),
+			)
+		}) {
+		return;
+	}
+	#[cfg(feature = "std")]
+	let stages_below = stage::below::<T>(n, rhs.row_stride(), rhs.col_stride(), k);
+	#[cfg(not(feature = "std"))]
+	let stages_below = false;
+	if k <= 64 && !stages_below && matches!(par, Par::Seq) {
 		return solve_lower_triangular_in_place_seq(tril, conj_lhs, rhs);
 	}
 	make_guard!(HEAD);
@@ -1254,13 +1317,28 @@ mod aliased_rhs {
 		((*state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
 	}
 
+	/// the four solves that stage their right hand side: the unit and non-unit lower solves, and
+	/// the upper ones, which reach them with the rows reversed (row stride -1)
+	#[derive(Copy, Clone, Debug)]
+	enum Kind {
+		UnitLower,
+		Lower,
+		UnitUpper,
+		Upper,
+	}
+
 	/// The staged solve of an aliased right hand side is bitwise the in-place one: the same rows and
 	/// columns at a stride that does not alias (not staged) give the same bits, sequentially and on a
 	/// team, for shapes that cross the 128-row node and leave a column tail.
-	fn check<T: ComplexField>(mk: impl Fn(f64, f64) -> T) {
+	///
+	/// `(16, 16)` is the `b = 16` `U` panel of a power-of-two LU (colmat-rs#419): 16 lines in one
+	/// L1 set, more than its 12 ways, so it is staged at a 4 KiB multiple. Before #419 only the
+	/// unit lower solve staged, and only from 24 lines on.
+	fn check<T: ComplexField>(kind: Kind, mk: impl Fn(f64, f64) -> T) {
 		let size = core::mem::size_of::<T>();
 		let mut state = 0x5EED;
 		for (n, k) in [
+			(16, 16),
 			(16, 24),
 			(64, 64),
 			(100, 77),
@@ -1271,8 +1349,12 @@ mod aliased_rhs {
 			// the smallest multiple of 4 KiB that holds `n` rows, and the same plus 64 bytes
 			let aliased = (n * size).div_ceil(4096) * 4096 / size;
 			let padded = aliased + 64usize.div_ceil(size);
-			let l = Mat::<T>::from_fn(n, n, |i, j| {
-				if i > j {
+			let lower = matches!(kind, Kind::UnitLower | Kind::Lower);
+			// a diagonal away from zero for the non-unit solves (the unit ones ignore it)
+			let t = Mat::<T>::from_fn(n, n, |i, j| {
+				if i == j {
+					mk(2.0 + next(&mut state).abs(), next(&mut state))
+				} else if (i > j) == lower {
 					mk(next(&mut state), next(&mut state))
 				} else {
 					zero()
@@ -1288,12 +1370,41 @@ mod aliased_rhs {
 						buf.as_mut().get_mut(..n, ..).copy_from(x.as_ref());
 						let before = stage::STAGED.load(Relaxed);
 						crate::utils::team::with_team(team, |par| {
-							solve_unit_lower_triangular_in_place_with_conj(
-								l.as_ref(),
-								conj,
-								buf.as_mut().get_mut(..n, ..),
-								par,
-							)
+							let rhs = buf.as_mut().get_mut(..n, ..);
+							match kind {
+								Kind::UnitLower => {
+									solve_unit_lower_triangular_in_place_with_conj(
+										t.as_ref(),
+										conj,
+										rhs,
+										par,
+									)
+								},
+								Kind::Lower => {
+									solve_lower_triangular_in_place_with_conj(
+										t.as_ref(),
+										conj,
+										rhs,
+										par,
+									)
+								},
+								Kind::UnitUpper => {
+									solve_unit_upper_triangular_in_place_with_conj(
+										t.as_ref(),
+										conj,
+										rhs,
+										par,
+									)
+								},
+								Kind::Upper => {
+									solve_upper_triangular_in_place_with_conj(
+										t.as_ref(),
+										conj,
+										rhs,
+										par,
+									)
+								},
+							}
 						});
 						(
 							buf.as_ref().get(..n, ..).to_owned(),
@@ -1312,22 +1423,22 @@ mod aliased_rhs {
 					core::assert_eq!(
 						ran_kib,
 						0,
-						"n={n} k={k}: a 1 KiB stride was staged"
+						"{kind:?} n={n} k={k}: a 1 KiB stride was staged"
 					);
 					core::assert!(
 						ran > 0,
-						"n={n} k={k}: the aliased stride was not staged"
+						"{kind:?} n={n} k={k}: the aliased stride was not staged"
 					);
 					core::assert_eq!(
 						ran_plain,
 						0,
-						"n={n} k={k}: a stride that does not alias was staged"
+						"{kind:?} n={n} k={k}: a stride that does not alias was staged"
 					);
 					for j in 0..k {
 						for i in 0..n {
 							core::assert!(
 								staged[(i, j)] == plain[(i, j)],
-								"n={n} k={k} team={team} {conj:?}: ({i}, {j}) differs"
+								"{kind:?} n={n} k={k} team={team} {conj:?}: ({i}, {j}) differs"
 							);
 						}
 					}
@@ -1339,10 +1450,41 @@ mod aliased_rhs {
 	#[test]
 	fn staged_solve_is_bitwise_the_in_place_one() {
 		let _gate = crate::utils::team::team_turn();
-		check::<f32>(|re, _| re as f32);
-		check::<f64>(|re, _| re);
-		check::<c32>(|re, im| c32::new(re as f32, im as f32));
-		check::<c64>(c64::new);
+		for kind in [Kind::UnitLower, Kind::Lower, Kind::UnitUpper, Kind::Upper]
+		{
+			check::<f32>(kind, |re, _| re as f32);
+			check::<f64>(kind, |re, _| re);
+			check::<c32>(kind, |re, im| c32::new(re as f32, im as f32));
+			check::<c64>(kind, c64::new);
+		}
+	}
+
+	/// The `k` lines of one set at a 4 KiB multiple: staged once they exceed the 12 ways, at any
+	/// multiple of 4 KiB (colmat-rs#419); the 24-line floor elsewhere, and nothing at 1 KiB.
+	#[test]
+	fn conflicting_strides() {
+		// f64: 512 rows is 4 KiB, 1024 rows 8 KiB, 256 rows 2 KiB, 128 rows 1 KiB
+		for (ld, k, staged) in [
+			(512, 12, false),
+			(512, 13, true),
+			(512, 16, true),
+			(1024, 13, true),
+			(520, 64, false),
+			(256, 32, false),
+			(256, 47, false),
+			(256, 48, true),
+			(128, 64, false),
+		] {
+			core::assert_eq!(
+				stage::conflicts::<f64>(ld, k),
+				staged,
+				"ld={ld} k={k}"
+			);
+			core::assert_eq!(stage::conflicts::<f64>(-ld, k), staged);
+		}
+		// c64 has twice the bytes: 256 rows are 4 KiB
+		core::assert!(stage::conflicts::<c64>(256, 16));
+		core::assert!(!stage::conflicts::<c64>(128, 16));
 	}
 }
 
