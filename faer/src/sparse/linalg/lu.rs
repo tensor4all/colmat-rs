@@ -2157,6 +2157,206 @@ impl<'a, I: Index, T> LuRef<'a, I, T> {
 		}
 	}
 }
+impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
+	/// estimates the reciprocal condition number of $A$ in the 1-norm,
+	/// $1 / (\|A\|_1 \, \|A^{-1}\|_1)$, from these factors
+	///
+	/// `A` must be the matrix that was factorized: only its values are read, to
+	/// compute $\|A\|_1$ (the largest column sum of moduli). $\|A^{-1}\|_1$ is
+	/// estimated from the factors with Hager's method as refined by Higham
+	/// (LAPACK's `?lacn2`, the estimator behind `?gecon`), so the result is the
+	/// sparse counterpart of `?gecon(norm = '1')`.
+	///
+	/// # interpretation
+	/// - the value lies in $[0, 1]$: $1$ for a scaled identity, close to $0$
+	///   for a matrix that is numerically singular. A successful factorization
+	///   only proves that no pivot was exactly zero; whether a small value
+	///   means "singular" is the caller's decision, for example a comparison
+	///   with `n * eps`.
+	/// - the estimate of $\|A^{-1}\|_1$ is a lower bound in exact arithmetic
+	///   (and is exact for many small matrices), so the returned value is at
+	///   least the true reciprocal condition number, rarely by more than a
+	///   factor of about 3.
+	/// - it is invariant, up to rounding, under scaling $A$ by a nonzero scalar.
+	/// - it returns $1$ for an empty matrix, $0$ if $\|A\|_1 = 0$ or if the
+	///   estimate of $\|A^{-1}\|_1$ overflows, and NaN if either norm is NaN.
+	///
+	/// # cost
+	/// one pass over the values of `A`, and between 3 and 11 solves with a
+	/// single right-hand side (with $A$ and $A^H$), typically 4 or 5. it
+	/// allocates nothing; see [`SymbolicLu::rcond_estimate_scratch`].
+	///
+	/// # limitations
+	/// an estimate, not a bound: specially constructed matrices can make it
+	/// overestimate the reciprocal condition number by a large factor. it does
+	/// not reject anything; [`LuError::NumericSingular`] still reports only an
+	/// exactly zero pivot.
+	///
+	/// # panics
+	/// - panics if `A` does not have the dimensions of the factorized matrix
+	#[track_caller]
+	pub fn rcond_estimate(
+		self,
+		A: SparseColMatRef<'_, I, T>,
+		par: Par,
+		stack: &mut MemStack,
+	) -> T::Real {
+		let n = self.symbolic.nrows();
+		assert!(all(A.nrows() == n, A.ncols() == n));
+		if n == 0 {
+			return one::<T::Real>();
+		}
+		let mut A_norm = zero::<T::Real>();
+		for j in 0..n {
+			let mut sum = zero::<T::Real>();
+			for v in A.val_of_col(j) {
+				sum = sum + abs(v);
+			}
+			if is_nan(&sum) {
+				return sum;
+			}
+			if sum > A_norm {
+				A_norm = sum;
+			}
+		}
+		if A_norm == zero::<T::Real>() {
+			return zero::<T::Real>();
+		}
+		let A_inv_norm = self.inv_norm_1_estimate(par, stack);
+		if is_nan(&A_inv_norm) {
+			return A_inv_norm;
+		}
+		if A_inv_norm == zero::<T::Real>() {
+			// only reachable through an underflowing solve, the factors are
+			// nonsingular
+			return one::<T::Real>();
+		}
+		// `?gecon`'s order: `(1 / ainvnm) / anorm`
+		let rcond = recip(&A_inv_norm) / A_norm;
+		if rcond > one::<T::Real>() {
+			// rounding of a perfectly conditioned matrix
+			one::<T::Real>()
+		} else {
+			rcond
+		}
+	}
+
+	/// Hager-Higham estimate of $\|A^{-1}\|_1$ (LAPACK `?lacn2`, the complex
+	/// variant: the moduli, not the signs, decide convergence)
+	fn inv_norm_1_estimate(self, mut par: Par, stack: &mut MemStack) -> T::Real {
+		const ITMAX: usize = 5;
+		let n = self.symbolic.nrows();
+		let (mut x, stack) = temp_mat_zeroed::<T, _, _>(n, 1, stack);
+		let mut x = x.as_mat_mut();
+		let norm_1 = |x: MatRef<'_, T>| {
+			let mut s = zero::<T::Real>();
+			for i in 0..n {
+				s = s + abs(&x[(i, 0)]);
+			}
+			s
+		};
+		// the index of the first largest modulus; a NaN entry wins
+		let argmax = |x: MatRef<'_, T>| {
+			let mut j = 0;
+			let mut best = abs(&x[(0, 0)]);
+			for i in 1..n {
+				let v = abs(&x[(i, 0)]);
+				if v > best || (is_nan(&v) && !is_nan(&best)) {
+					j = i;
+					best = v;
+				}
+			}
+			j
+		};
+		// $\xi_i = x_i / |x_i|$, $1$ where $x_i = 0$
+		let sign = |mut x: MatMut<'_, T>| {
+			for i in 0..n {
+				let a = abs(&x[(i, 0)]);
+				x[(i, 0)] = if a == zero::<T::Real>() {
+					one::<T>()
+				} else {
+					mul_real(&x[(i, 0)], &recip(&a))
+				};
+			}
+		};
+		x.fill(from_real::<T>(&recip(&from_f64::<T::Real>(n as f64))));
+		self.solve_in_place_with_conj(
+			Conj::No,
+			x.rb_mut(),
+			par.reborrow(),
+			stack,
+		);
+		if n == 1 {
+			return abs(&x[(0, 0)]);
+		}
+		let mut est = norm_1(x.rb());
+		if is_nan(&est) || est == infinity::<T::Real>() {
+			return est;
+		}
+		sign(x.rb_mut());
+		self.solve_transpose_in_place_with_conj(
+			Conj::Yes,
+			x.rb_mut(),
+			par.reborrow(),
+			stack,
+		);
+		let mut j = argmax(x.rb());
+		let mut iter = 2;
+		loop {
+			x.fill(zero::<T>());
+			x[(j, 0)] = one::<T>();
+			self.solve_in_place_with_conj(
+				Conj::No,
+				x.rb_mut(),
+				par.reborrow(),
+				stack,
+			);
+			let est_old = est.clone();
+			est = norm_1(x.rb());
+			if !(est > est_old) {
+				// no growth (or NaN): keep the larger, earlier estimate
+				if is_nan(&est) {
+					return est;
+				}
+				est = est_old;
+				break;
+			}
+			sign(x.rb_mut());
+			self.solve_transpose_in_place_with_conj(
+				Conj::Yes,
+				x.rb_mut(),
+				par.reborrow(),
+				stack,
+			);
+			let j_last = j;
+			j = argmax(x.rb());
+			if abs(&x[(j_last, 0)]) != abs(&x[(j, 0)]) && iter < ITMAX {
+				iter += 1;
+			} else {
+				break;
+			}
+		}
+		// the alternating-sign test vector catches the cases the power
+		// iteration misses: $x_i = (-1)^i (1 + i / (n - 1))$
+		let n_1 = from_f64::<T::Real>((n - 1) as f64);
+		for i in 0..n {
+			let v = one::<T::Real>() + from_f64::<T::Real>(i as f64) / n_1.clone();
+			x[(i, 0)] = from_real::<T>(&if i % 2 == 0 { v } else { -v });
+		}
+		self.solve_in_place_with_conj(
+			Conj::No,
+			x.rb_mut(),
+			par.reborrow(),
+			stack,
+		);
+		let alt = from_f64::<T::Real>(2.0) * norm_1(x.rb())
+			/ from_f64::<T::Real>((3 * n) as f64);
+		if alt > est {
+			est = alt;
+		}
+		est
+	}
+}
 impl<I: Index> SymbolicLu<I> {
 	/// returns the number of rows of $A$
 	#[inline]
@@ -2259,6 +2459,22 @@ impl<I: Index> SymbolicLu<I> {
 		T: ComplexField,
 	{
 		self.solve_in_place_scratch::<T>(rhs_ncols, par)
+	}
+
+	/// computes the layout of the workspace required by
+	/// [`LuRef::rcond_estimate`]: one column of $n$ values and the scratch of
+	/// a single right-hand side solve
+	pub fn rcond_estimate_scratch<T>(&self, par: ParShape) -> StackReq
+	where
+		T: ComplexField,
+	{
+		StackReq::and(
+			temp_mat_scratch::<T>(self.nrows(), 1),
+			StackReq::or(
+				self.solve_in_place_scratch::<T>(1, par),
+				self.solve_transpose_in_place_scratch::<T>(1, par),
+			),
+		)
 	}
 
 	/// computes a numerical $LU$ factorization of $A$
