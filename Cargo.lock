@@ -2861,9 +2861,9 @@ dependencies = [
 
 [[package]]
 name = "threadteam"
-version = "0.6.1"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1569aa460678c61333c4dd8635cfd587e157f3ed461dd491b4223c8da5821a2d"
+checksum = "0ef94b328193fa25408a92f22eb681633f2a5e846abcd601f99ac3117984f4f4"
 dependencies = [
  "libc",
  "loom",
