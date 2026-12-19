@@ -144,40 +144,38 @@ fn reduce_2d<T: ComplexField, S: Simd>(
 	(best_row, best_col, best_val)
 }
 #[inline(always)]
-fn best_in_col_simd<'M, T: ComplexField, S: Simd>(
-	simd: SimdCtx<'M, T, S>,
-	data: ColRef<'_, T, Dim<'M>, ContiguousFwd>,
-) -> (RealReg<T::SimdVec<S>>, T::SimdIndex<S>) {
-	let iota = T::simd_iota(&simd.0);
-	let lane_count =
-		core::mem::size_of::<T::SimdVec<S>>() / core::mem::size_of::<T>();
-	let inc = simd.isplat(T::Index::truncate(lane_count));
-
-	let indices = simd.batch_indices::<4>();
-	let mut best_val = [RealReg(simd.zero()); 4];
-	let mut best_idx = [simd.izero(); 4];
-
-	let mut idx = simd.iadd(
-		iota,
-		simd.isplat(T::Index::truncate(simd.offset().wrapping_neg())),
+fn reduce_2d_small<T: ComplexField, S: Simd>(
+	simd: &SimdCtx<T, S>,
+	best_values: RealReg<T::SimdVec<S>>,
+	best_row: T::SimdIndex<S>,
+	best_col: T::SimdIndex<S>,
+) -> (usize, usize, Real<T>) {
+	let best_val = simd.reduce_max_real(best_values);
+	let best_val_splat = simd.splat_real(&best_val);
+	let is_best = (**simd).ge(best_values, best_val_splat);
+	// The lanes that hold the maximum tie with each other (a matrix of small integers ties a
+	// lot), and which lane comes first depends on the vector width. Break the tie the way the
+	// scalar search does - the smallest column, then the smallest row.
+	let sentinel = simd.isplat(T::Index::truncate(usize::MAX));
+	let rows_tied = simd.iselect(is_best, best_row, sentinel);
+	let cols_tied = simd.iselect(is_best, best_col, sentinel);
+	let row_lanes = bytemuck::cast_slice::<T::SimdIndex<S>, T::Index>(
+		core::slice::from_ref(&rows_tied),
 	);
-	simd_iter!(for (IDX, i) in [indices; 4] {
-		(best_val[IDX], best_idx[IDX]) = best_value(
-			&simd,
-			best_val[IDX],
-			best_idx[IDX],
-			simd.read(data, i),
-			idx,
-		);
-		idx = simd.iadd(idx, inc);
-	});
-	let _ = idx;
-
-	let (best_val0, best_idx0) =
-		best_score(&simd, best_val[0], best_idx[0], best_val[1], best_idx[1]);
-	let (best_val2, best_idx2) =
-		best_score(&simd, best_val[2], best_idx[2], best_val[3], best_idx[3]);
-	best_score(&simd, best_val0, best_idx0, best_val2, best_idx2)
+	let col_lanes = bytemuck::cast_slice::<T::SimdIndex<S>, T::Index>(
+		core::slice::from_ref(&cols_tied),
+	);
+	let mut best_row = usize::MAX;
+	let mut best_col = usize::MAX;
+	for lane in 0..row_lanes.len() {
+		let row = row_lanes[lane].zx();
+		let col = col_lanes[lane].zx();
+		if row != usize::MAX && (col, row) < (best_col, best_row) {
+			best_col = col;
+			best_row = row;
+		}
+	}
+	(best_row, best_col, best_val)
 }
 #[allow(clippy::type_complexity)] // one register pair per accumulator
 #[inline(always)]
@@ -213,53 +211,6 @@ fn update_and_best_in_col_simd<'M, T: ComplexField, S: Simd>(
 	});
 	let _ = idx;
 	(best_val, best_idx)
-}
-#[inline(always)]
-fn best_in_mat_simd<T: ComplexField>(
-	data: MatRef<'_, T, usize, usize, ContiguousFwd>,
-) -> (usize, usize, Real<T>) {
-	struct Impl<'a, 'M, 'N, T: ComplexField> {
-		data: MatRef<'a, T, Dim<'M>, Dim<'N>, ContiguousFwd>,
-	}
-	impl<'a, 'M, 'N, T: ComplexField> pulp::WithSimd for Impl<'a, 'M, 'N, T> {
-		type Output = (usize, usize, Real<T>);
-
-		#[inline(always)]
-		fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
-			let Self { data } = self;
-			let M = data.nrows();
-			let N = data.ncols();
-			let simd = SimdCtx::<'_, T, S>::new(T::simd_ctx(simd), M);
-			let mut best_row = simd.isplat(T::Index::truncate(0));
-			let mut best_col = simd.isplat(T::Index::truncate(0));
-			#[allow(clippy::needless_borrows_for_generic_args)]
-			// `ByRef` covers `T` and `&T`; the borrow is the type hint
-			let mut best_val = simd.splat_real(&zero());
-			for j in N.indices() {
-				let col = data.col(j);
-				let (best_val_j, best_row_j) = best_in_col_simd(simd, col);
-				(best_val, best_row, best_col) = best_score_2d(
-					&simd,
-					best_val,
-					best_row,
-					best_col,
-					best_val_j,
-					best_row_j,
-					simd.isplat(T::Index::truncate(*j)),
-				);
-			}
-			reduce_2d(&simd, best_val, best_row, best_col)
-		}
-	}
-	with_dim!(M, data.nrows());
-	with_dim!(N, data.ncols());
-	dispatch!(
-		Impl {
-			data: data.as_shape(M, N)
-		},
-		Impl,
-		T
-	)
 }
 #[inline(always)]
 fn update_and_best_in_mat_simd<T: ComplexField>(
@@ -363,6 +314,266 @@ fn update_and_best_in_mat_simd<T: ComplexField>(
 		T
 	)
 }
+fn rank_one_update_and_best_in_matrix<T: ComplexField>(
+	mut top: RowMut<'_, T>,
+	mut dst: MatMut<'_, T>,
+	lhs: ColRef<'_, T>,
+	pivot: PivotRow<'_, T>,
+	align: usize,
+) -> (usize, usize, Real<T>) {
+	if const { T::SIMD_CAPABILITIES.is_simd() } {
+		if let (Some(dst), Some(lhs)) =
+			(dst.rb_mut().try_as_col_major_mut(), lhs.try_as_col_major())
+		{
+			return update_and_best_in_mat_simd(dst, lhs, top, pivot, align);
+		}
+	}
+	if let Some(p) = pivot.swap_with {
+		crate::perm::swap_rows(top.rb_mut(), dst.rb_mut().row_mut(p));
+	}
+	if let Some(inv) = pivot.scale {
+		for j in 0..top.ncols() {
+			top[j] *= inv;
+		}
+	}
+	matmul(
+		dst.rb_mut(),
+		Accum::Add,
+		lhs.as_mat(),
+		top.rb().as_mat(),
+		-one::<T>(),
+		Par::Seq,
+	);
+	best_in_matrix(dst.rb())
+}
+#[inline(always)]
+fn best_in_col_simd<'M, T: ComplexField, S: Simd>(
+	simd: SimdCtx<'M, T, S>,
+	data: ColRef<'_, T, Dim<'M>, ContiguousFwd>,
+) -> (RealReg<T::SimdVec<S>>, T::SimdIndex<S>) {
+	let iota = T::simd_iota(&simd.0);
+	let lane_count =
+		core::mem::size_of::<T::SimdVec<S>>() / core::mem::size_of::<T>();
+	let inc = simd.isplat(T::Index::truncate(lane_count));
+
+	let indices = simd.batch_indices::<4>();
+	let mut best_val = [RealReg(simd.zero()); 4];
+	let mut best_idx = [simd.izero(); 4];
+
+	let mut idx = simd.iadd(
+		iota,
+		simd.isplat(T::Index::truncate(simd.offset().wrapping_neg())),
+	);
+	simd_iter!(for (IDX, i) in [indices; 4] {
+		(best_val[IDX], best_idx[IDX]) = best_value(
+			&simd,
+			best_val[IDX],
+			best_idx[IDX],
+			simd.read(data, i),
+			idx,
+		);
+		idx = simd.iadd(idx, inc);
+	});
+	let _ = idx;
+
+	let (best_val0, best_idx0) =
+		best_score(&simd, best_val[0], best_idx[0], best_val[1], best_idx[1]);
+	let (best_val2, best_idx2) =
+		best_score(&simd, best_val[2], best_idx[2], best_val[3], best_idx[3]);
+	best_score(&simd, best_val0, best_idx0, best_val2, best_idx2)
+}
+#[allow(clippy::type_complexity)] // one register pair per accumulator
+#[inline(always)]
+fn update_and_best_in_col_simd_small<'M, T: ComplexField, S: Simd>(
+	simd: SimdCtx<'M, T, S>,
+	data: ColMut<'_, T, Dim<'M>, ContiguousFwd>,
+	lhs: ColRef<'_, T, Dim<'M>, ContiguousFwd>,
+	rhs: T,
+) -> (RealReg<T::SimdVec<S>>, T::SimdIndex<S>) {
+	let mut data = data;
+	let iota = T::simd_iota(&simd.0);
+	let lane_count =
+		core::mem::size_of::<T::SimdVec<S>>() / core::mem::size_of::<T>();
+	let inc = simd.isplat(T::Index::truncate(lane_count));
+	let mut best_val = [RealReg(simd.zero()); 2];
+	let mut best_idx = [simd.izero(); 2];
+	let mut idx = simd.iadd(
+		iota,
+		simd.isplat(T::Index::truncate(simd.offset().wrapping_neg())),
+	);
+	let indices = simd.batch_indices::<2>();
+	let rhs = simd.splat(&-rhs);
+	simd_iter!(for (IDX, i) in [indices; 2] {
+		let mut x0 = simd.read(data.rb(), i);
+		let l0 = simd.read(lhs, i);
+		x0 = simd.mul_add(l0, rhs, x0);
+		(best_val[IDX], best_idx[IDX]) =
+			best_value(&simd, best_val[IDX], best_idx[IDX], x0, idx);
+		simd.write(data.rb_mut(), i, x0);
+		idx = simd.iadd(idx, inc);
+	});
+	let _ = idx;
+	best_score(&simd, best_val[0], best_idx[0], best_val[1], best_idx[1])
+}
+#[inline(always)]
+fn best_in_mat_simd<T: ComplexField>(
+	data: MatRef<'_, T, usize, usize, ContiguousFwd>,
+) -> (usize, usize, Real<T>) {
+	struct Impl<'a, 'M, 'N, T: ComplexField> {
+		data: MatRef<'a, T, Dim<'M>, Dim<'N>, ContiguousFwd>,
+	}
+	impl<'a, 'M, 'N, T: ComplexField> pulp::WithSimd for Impl<'a, 'M, 'N, T> {
+		type Output = (usize, usize, Real<T>);
+
+		#[inline(always)]
+		fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+			let Self { data } = self;
+			let M = data.nrows();
+			let N = data.ncols();
+			let simd = SimdCtx::<'_, T, S>::new(T::simd_ctx(simd), M);
+			let mut best_row = simd.isplat(T::Index::truncate(0));
+			let mut best_col = simd.isplat(T::Index::truncate(0));
+			#[allow(clippy::needless_borrows_for_generic_args)]
+			// `ByRef` covers `T` and `&T`; the borrow is the type hint
+			let mut best_val = simd.splat_real(&zero());
+			for j in N.indices() {
+				let col = data.col(j);
+				let (best_val_j, best_row_j) = best_in_col_simd(simd, col);
+				(best_val, best_row, best_col) = best_score_2d(
+					&simd,
+					best_val,
+					best_row,
+					best_col,
+					best_val_j,
+					best_row_j,
+					simd.isplat(T::Index::truncate(*j)),
+				);
+			}
+			reduce_2d(&simd, best_val, best_row, best_col)
+		}
+	}
+	with_dim!(M, data.nrows());
+	with_dim!(N, data.ncols());
+	dispatch!(
+		Impl {
+			data: data.as_shape(M, N)
+		},
+		Impl,
+		T
+	)
+}
+#[inline(always)]
+fn update_and_best_in_mat_simd_small<T: ComplexField>(
+	data: MatMut<'_, T, usize, usize, ContiguousFwd>,
+	lhs: ColRef<'_, T, usize, ContiguousFwd>,
+	top: RowMut<'_, T, usize>,
+	pivot: PivotRow<'_, T>,
+	align: usize,
+) -> (usize, usize, Real<T>) {
+	struct Impl<'a, 'M, 'N, T: ComplexField> {
+		data: MatMut<'a, T, Dim<'M>, Dim<'N>, ContiguousFwd>,
+		lhs: ColRef<'a, T, Dim<'M>, ContiguousFwd>,
+		top: RowMut<'a, T, Dim<'N>>,
+		swap_with: Option<Idx<'M>>,
+		scale: Option<&'a T>,
+		align: usize,
+	}
+	impl<'a, 'M, 'N, T: ComplexField> pulp::WithSimd for Impl<'a, 'M, 'N, T> {
+		type Output = (usize, usize, Real<T>);
+
+		#[inline(always)]
+		fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+			let Self {
+				data,
+				lhs,
+				mut top,
+				swap_with,
+				scale,
+				align,
+			} = self;
+			let M = data.nrows();
+			let N = data.ncols();
+			let simd =
+				SimdCtx::<'_, T, S>::new_align(T::simd_ctx(simd), M, align);
+			let mut best_row = simd.isplat(T::Index::truncate(0));
+			let mut best_col = simd.isplat(T::Index::truncate(0));
+			#[allow(clippy::needless_borrows_for_generic_args)]
+			// `ByRef` covers `T` and `&T`; the borrow is the type hint
+			let mut best_val = simd.splat_real(&zero());
+			let mut data = data;
+			if swap_with.is_none() && scale.is_none() {
+				for j in N.indices() {
+					let rhs = top[j].copy();
+					let data = data.rb_mut().col_mut(j);
+					let (best_val_j, best_row_j) =
+						update_and_best_in_col_simd_small(simd, data, lhs, rhs);
+					(best_val, best_row, best_col) = best_score_2d(
+						&simd,
+						best_val,
+						best_row,
+						best_col,
+						best_val_j,
+						best_row_j,
+						simd.isplat(T::Index::truncate(*j)),
+					);
+				}
+			} else {
+				let prepare = |top: &mut RowMut<'_, T, Dim<'N>>,
+				               data: &mut MatMut<
+					'_,
+					T,
+					Dim<'M>,
+					Dim<'N>,
+					ContiguousFwd,
+				>,
+				               j: Idx<'N>| {
+					if let Some(p) = swap_with {
+						core::mem::swap(&mut top[j], &mut data[(p, j)]);
+					}
+					if let Some(inv) = scale {
+						top[j] *= inv;
+					}
+				};
+				if let Some(j) = N.try_check(0usize) {
+					prepare(&mut top, &mut data, j);
+				}
+				for j in N.indices() {
+					let rhs = top[j].copy();
+					if let Some(next) = N.try_check(*j + 1) {
+						prepare(&mut top, &mut data, next);
+					}
+					let data = data.rb_mut().col_mut(j);
+					let (best_val_j, best_row_j) =
+						update_and_best_in_col_simd_small(simd, data, lhs, rhs);
+					(best_val, best_row, best_col) = best_score_2d(
+						&simd,
+						best_val,
+						best_row,
+						best_col,
+						best_val_j,
+						best_row_j,
+						simd.isplat(T::Index::truncate(*j)),
+					);
+				}
+			}
+			reduce_2d_small(&simd, best_val, best_row, best_col)
+		}
+	}
+	with_dim!(M, data.nrows());
+	with_dim!(N, data.ncols());
+	dispatch!(
+		Impl {
+			data: data.as_shape_mut(M, N),
+			lhs: lhs.as_row_shape(M),
+			top: top.as_col_shape_mut(N),
+			swap_with: pivot.swap_with.map(|p| M.idx(p)),
+			scale: pivot.scale,
+			align,
+		},
+		Impl,
+		T
+	)
+}
 fn best_in_matrix_fallback<T: ComplexField>(
 	data: MatRef<'_, T>,
 ) -> (usize, usize, Real<T>) {
@@ -414,7 +625,7 @@ impl<T> Clone for PivotRow<'_, T> {
 		*self
 	}
 }
-fn rank_one_update_and_best_in_matrix<T: ComplexField>(
+fn rank_one_update_and_best_in_matrix_small<T: ComplexField>(
 	mut top: RowMut<'_, T>,
 	mut dst: MatMut<'_, T>,
 	lhs: ColRef<'_, T>,
@@ -425,7 +636,7 @@ fn rank_one_update_and_best_in_matrix<T: ComplexField>(
 		if let (Some(dst), Some(lhs)) =
 			(dst.rb_mut().try_as_col_major_mut(), lhs.try_as_col_major())
 		{
-			return update_and_best_in_mat_simd(dst, lhs, top, pivot, align);
+			return update_and_best_in_mat_simd_small(dst, lhs, top, pivot, align);
 		}
 	}
 	if let Some(p) = pivot.swap_with {
@@ -454,14 +665,21 @@ fn swap_two<T: ComplexField>(col: ColMut<'_, T>, a: usize, b: usize) {
 	col[a] = col[b].copy();
 	col[b] = t;
 }
-/// Matrices whose longer side is at most this swap whole rows at each pivot instead of deferring
-/// the swap ([`lu_in_place_unblocked`]): the sizes at which #234 measured the deferred scheme's
-/// fixed cost (`n = 32`: 1.05-1.16x, `n = 64`: 1.04x).
-const EAGER_SWAP_MAX: usize = 64;
+/// Square matrices up to this swap whole rows at each pivot instead of deferring the swap
+/// ([`lu_in_place_unblocked`]): the sizes at which #234 measured the deferred scheme's fixed cost
+/// (`n = 32`: 1.05-1.16x, `n = 64`: 1.04x), extended to 96 for square matrices by #316 (n = 96
+/// equality against upstream balanced its per-column prologue and L pass). Non-square matrices
+/// keep the older 64 boundary, and above this the deferred scheme and the transpose dual are
+/// already at upstream's time.
+const EAGER_SWAP_MAX: usize = 96;
 /// Whether an `m x n` factorization swaps whole rows at each pivot (see [`EAGER_SWAP_MAX`]).
 #[inline]
 fn eager_row_swaps(m: usize, n: usize) -> bool {
-	Ord::max(m, n) <= EAGER_SWAP_MAX
+	if m == n {
+		m <= EAGER_SWAP_MAX
+	} else {
+		Ord::max(m, n) <= 64
+	}
 }
 fn lu_in_place_unblocked<T: ComplexField>(
 	A: MatMut<'_, T>,
@@ -507,6 +725,28 @@ fn lu_in_place_unblocked<T: ComplexField>(
 	// pivots and the transposition count are the same either way: only where the swapped entries
 	// travel through the loop differs.
 	let eager = eager_row_swaps(m, n);
+	// The two-accumulator search is the small square path (#316); larger shapes keep the original
+	// three-accumulator kernel. `bench-internals` forces the old kernel for A/B measurement.
+	#[cfg(feature = "bench-internals")]
+	let small_kernel = false;
+	#[cfg(not(feature = "bench-internals"))]
+	let small_kernel = m == n && m <= EAGER_SWAP_MAX;
+	// The cost model asks the token for its dispatch table by value; a small step that cannot
+	// pay at any width is rejected from one cached floor instead (tensor4all/colmat-rs#316).
+	let team_floor_units = if par.degree() < 2 {
+		usize::MAX
+	} else {
+		match params.par_threshold {
+			ParThreshold::Derived => {
+				crate::utils::cost::derived_floor_units::<T>(
+					&par,
+					rate::lu_full_pivot(),
+					1,
+				)
+			},
+			_ => 0,
+		}
+	};
 	let (mut max_row, mut max_col, mut max_score) = best_in_matrix(A.rb());
 	for k in 0..Ord::min(m, n) {
 		// The stop of the rank truncation: `max_rank` pivots accepted, or the next pivot (the
@@ -589,12 +829,13 @@ fn lu_in_place_unblocked<T: ComplexField>(
 		// One section per step (the fused rank-one update and pivot search over column
 		// blocks); the unit is an element of the trailing block.
 		// one thread skips the cost model: it would answer 1, after reading the rate table
-		let width = if par.degree() < 2 {
+		let trailing = (m - k - 1) * (n - k - 1);
+		let width = if par.degree() < 2 || trailing < team_floor_units {
 			1
 		} else {
 			params.par_threshold.region_width::<T>(
 				&par,
-				(m - k - 1) * (n - k - 1),
+				trailing,
 				rate::lu_full_pivot(),
 				1,
 			)
@@ -605,14 +846,23 @@ fn lu_in_place_unblocked<T: ComplexField>(
 		with_width(par.reborrow(), width, |par| {
 			match par {
 				Par::Seq => {
-					(max_row, max_col, max_score) =
+					(max_row, max_col, max_score) = if small_kernel {
+						rank_one_update_and_best_in_matrix_small(
+							top.rb_mut(),
+							A11.rb_mut(),
+							lhs,
+							pivot,
+							simd_align(k + 1),
+						)
+					} else {
 						rank_one_update_and_best_in_matrix(
 							top.rb_mut(),
 							A11.rb_mut(),
 							lhs,
 							pivot,
 							simd_align(k + 1),
-						);
+						)
+					};
 				},
 				#[cfg(feature = "rayon")]
 				_ => {
@@ -635,14 +885,23 @@ fn lu_in_place_unblocked<T: ComplexField>(
 							.enumerate(),
 						|(idx, (((max_row, max_col, max_score), A11), top))| {
 							(*max_row, *max_col, *max_score) = {
-								let (a, mut b, c) =
+								let (a, mut b, c) = if small_kernel {
+									rank_one_update_and_best_in_matrix_small(
+										top,
+										A11,
+										lhs,
+										pivot,
+										simd_align(k + 1),
+									)
+								} else {
 									rank_one_update_and_best_in_matrix(
 										top,
 										A11,
 										lhs,
 										pivot,
 										simd_align(k + 1),
-									);
+									)
+								};
 								b +=
 									par_split_indices(full_cols, idx, nthreads)
 										.0;
@@ -1306,7 +1565,8 @@ mod tests {
 	}
 
 	/// Within one column the SIMD search splits the rows over four accumulators (three in the
-	/// fused update), lane by lane. Two equal maxima in one column can land in different
+	/// larger-matrix fused update, two in the small-n one), lane by lane. Two equal maxima in one
+	/// column can land in different
 	/// accumulators with the larger row in the one merged first; the merge must still keep the
 	/// smaller row (tensor4all/faer#342 review: `A[(6, 2)] = A[(8, 2)]` returned row 8 on a
 	/// two-lane build). Every pair of rows is tried, so the test holds whatever the lane count.
@@ -1343,6 +1603,67 @@ mod tests {
 						(r0, 1, 2.0),
 						"update, rows {r0}, {r1}, align {align}"
 					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn eager_row_swaps_cover_small_square_matrices_up_to_96() {
+		assert!(eager_row_swaps(96, 96));
+		assert!(eager_row_swaps(64, 64));
+		assert!(eager_row_swaps(32, 64));
+		assert!(!eager_row_swaps(32, 96));
+		assert!(!eager_row_swaps(97, 97));
+		assert!(!eager_row_swaps(128, 128));
+	}
+
+	#[test]
+	fn tied_pivots_and_factors_at_small_square_cutoff() {
+		for n in [96, 97] {
+			let mut lu = Mat::<f64>::from_fn(n, n, |i, j| match (i, j) {
+				(0, 0) => 8.0,
+				(1, 0) | (2, 1) | (1, 2) | (3, 3) => 4.0,
+				(i, j) if i == j && i >= 4 => 1.0,
+				_ => 0.0,
+			});
+			let mut row = vec![0; n];
+			let mut row_inv = vec![0; n];
+			let mut col = vec![0; n];
+			let mut col_inv = vec![0; n];
+			let par = Par::Seq;
+			let params = default();
+			let mut scratch = MemBuffer::new(lu_in_place_scratch::<usize, f64>(
+				n, n, par.shape(), params,
+			));
+			let (info, _, _) = lu_in_place(
+				lu.as_mut(),
+				&mut row,
+				&mut row_inv,
+				&mut col,
+				&mut col_inv,
+				par,
+				MemStack::new(&mut scratch),
+				params,
+			);
+			let identity: Vec<_> = (0..n).collect();
+			let mut expected_row = identity.clone();
+			expected_row.swap(1, 2);
+			assert_eq!(row, expected_row, "n = {n}");
+			assert_eq!(row_inv, expected_row, "n = {n}");
+			assert_eq!(col, identity, "n = {n}");
+			assert_eq!(col_inv, identity, "n = {n}");
+			assert_eq!(info.transposition_count, 1);
+			for j in 0..n {
+				for i in 0..n {
+					let expected = match (i, j) {
+						(0, 0) => 8.0,
+						(1, 1) | (2, 2) | (3, 3) => 4.0,
+						(2, 0) => 0.5,
+						(i, j) if i == j => 1.0,
+						_ => 0.0,
+					};
+					assert_eq!(lu[(i, j)], expected, "n = {n}, ({i}, {j})");
 				}
 			}
 		}
