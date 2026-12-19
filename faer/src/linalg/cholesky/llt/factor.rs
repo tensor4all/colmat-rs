@@ -52,11 +52,18 @@ impl<T: RealField> Default for LltRegularization<T> {
 /// (Skylake-family), [#257](https://github.com/tensor4all/colmat-rs/issues/257) reported 11.02 ms
 /// at 32 versus 13.69 ms at 64 (about 19% less time) for `f64` at `n = 1024`, with one thread
 /// and the generic trailing update. The default uses 32 on that host for the generic update,
-/// but keeps 64 for `f64` when the packed update is used. Set [`block_size`](Self::block_size)
-/// on a `Spec<LltParams, T>` to override it per call.
+/// but keeps 64 for `f64` when the packed update is used. See the
+/// [LLT tuning notes][llt-tuning] for the full default table and measurement conditions.
+///
+/// [llt-tuning]: https://github.com/tensor4all/colmat-rs/blob/main/docs/worklogs/2026-12-16-x86-gemm-llt-host-tuning.md#llt-defaults-and-the-skylake-measurement
 #[derive(Copy, Clone, Debug)]
 pub struct LltParams {
+	/// Size threshold for the recursive factorization.
 	pub recursion_threshold: usize,
+	/// Width of a block in the right-looking factorization.
+	///
+	/// Setting this field on a `Spec<LltParams, T>` passed to [`cholesky_in_place`]
+	/// takes precedence over the host- and scalar-specific default for that call.
 	pub block_size: usize,
 	#[doc(hidden)]
 	pub non_exhaustive: NonExhaustive,
@@ -90,8 +97,8 @@ pub struct LltParams {
 /// The baseline of 64 is tuned on Zen 5. On a small-L2 AVX2 Core i9-9900K (Skylake-family),
 /// [#257](https://github.com/tensor4all/colmat-rs/issues/257) reported 11.02 ms at 32 versus
 /// 13.69 ms at 64 (about 19% less time) for `f64` at `n = 1024`, with one thread and the generic
-/// trailing update. Set [`LltParams::block_size`] on a `Spec<LltParams, T>` to override the
-/// host-selected block size per call.
+/// trailing update. See [`LltParams`] for the tuning notes and [`LltParams::block_size`]
+/// for the per-call override.
 const LLT_BLOCK_SIZE: usize = 64;
 /// Zen 5 tuned recursion threshold (evo2; #192/#199); see [`LLT_BLOCK_SIZE`].
 const LLT_RECURSION_THRESHOLD: usize = 32;
