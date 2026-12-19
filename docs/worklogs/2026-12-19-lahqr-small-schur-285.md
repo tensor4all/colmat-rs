@@ -23,8 +23,22 @@
 ## Verification conclusions and constraints
 - Bitwise: `lahqr390 dump` (FNV hash of `T`, `Q`, `wr`, `wi` over n = 2..80, 96, 100, 128,
   150, 200; four matrix kinds; four seeds; `Some(q)` and `None`; 2688 lines) is identical
-  between `d2e21438` and this change. Schur residuals on the #285 probe are unchanged
-  (`||H - Q T Q^T||_max` 7.6e-15 / 9.0e-15 / 2.1e-14 / 4.4e-14 at n = 16 / 32 / 64 / 128).
+  before (`d2e21438`) and after (`69e541a2`) this change. Archived as `dump.before.txt` and
+  `dump.after.txt` beside this record; both are 2688 lines, `cmp` exits 0, and both have
+  SHA-256 `74e457dde38a622974f33cde82e5d578d7727b4f7333f6170c4e37b24089e963` (see
+  `dump-check.txt`). The after dump also matches `dump.main` in the #390 evidence archive.
+- Reproduce the dumps: the probe source is
+  `evidence/2026-12-19-lahqr-shiftcolumn-inline-285/lahqr390/` (its `colmat` path dependency
+  is `../../../../../faer`, so it builds against whichever checkout contains that directory).
+  In a checkout of `d2e21438` containing that probe directory:
+  `cargo run --release --manifest-path docs/worklogs/evidence/2026-12-19-lahqr-shiftcolumn-inline-285/lahqr390/Cargo.toml -- dump > dump.before.txt`.
+  Repeat in the checkout at `69e541a2`, writing `dump.after.txt`. The archived `resid.*.txt`
+  files come from the same probe with `-- resid 16 32 64 128`; archive `dump-check.txt`
+  records the `sha256sum dump.before.txt dump.after.txt` output and `cmp dump.before.txt
+  dump.after.txt` result.
+- Schur residual on the #285 probe (`lahqr390 resid 16 32 64 128`), before and after, both
+  `||H - Q T Q^T||_max` = 7.550e-15 / 8.993e-15 / 2.132e-14 / 4.352e-14 at
+  n = 16 / 32 / 64 / 128 (`resid.before.txt` and `resid.after.txt` are identical).
 - Host: minisforum i9-13900HX, one pinned P-core (`taskset -c 0`), `powersave`, `no_turbo=1`,
   `OMP_NUM_THREADS=1`, system OpenBLAS 0.3.26 (Haswell, one thread), rustc/cargo 1.96.0,
   release build. Matrix is the exact xorshift64 seed from #285; `colmat` is
@@ -45,5 +59,5 @@
 - Limits: one shared host, not a quiet-host certification or acceptance-grid campaign; 1T
   only; the 4T/8T blast-radius acceptance grid is left to the bench lead per this job's brief;
   no upstream faer revision was measured. Evidence:
-  `evidence/2026-12-19-lahqr-shiftcolumn-inline-285/` (probe source and aggregated before/after
-  summaries).
+  `evidence/2026-12-19-lahqr-shiftcolumn-inline-285/` (probe sources, aggregated before/after
+  summaries, and the before/after bitwise dumps with their SHA-256 and `cmp` check).
