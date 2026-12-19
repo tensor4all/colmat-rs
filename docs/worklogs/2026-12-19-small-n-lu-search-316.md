@@ -63,8 +63,9 @@ pivot contract. No triangular-solve source change is kept.
 
 ## #239 partial-pivot LU boundary cells
 
-No code change: the issue's cells are already covered by the look-ahead panel on this head, and the
-loss did not reproduce against the vendor arm available here (OpenBLAS 0.3.x; MKL is not installed).
+No code change: the issue's cells are already covered by the look-ahead panel on this head.
+The measurements below compare against OpenBLAS 0.3.x only. #239 remains open because the
+reported MKL gap was not remeasured; MKL is not installed on this host.
 4T (CPUs 0-3), main -> branch: n = 256 119.88 -> 119.01, 257 118.13 -> 117.58, 511 579.02 -> 580.25,
 513 570.17 -> 570.20, 1024 3434.31 -> 3424.10 us; OpenBLAS at the same cells: 205.53, 206.82,
 1040.81, 1042.14, 5417.02 us. 8T (CPUs 4-11), main -> branch: n = 256 166.98 -> 166.15, 257

@@ -1619,6 +1619,57 @@ mod tests {
 	}
 
 	#[test]
+	fn tied_pivots_and_factors_at_small_square_cutoff() {
+		for n in [96, 97] {
+			let mut lu = Mat::<f64>::from_fn(n, n, |i, j| match (i, j) {
+				(0, 0) => 8.0,
+				(1, 0) | (2, 1) | (1, 2) | (3, 3) => 4.0,
+				(i, j) if i == j && i >= 4 => 1.0,
+				_ => 0.0,
+			});
+			let mut row = vec![0; n];
+			let mut row_inv = vec![0; n];
+			let mut col = vec![0; n];
+			let mut col_inv = vec![0; n];
+			let par = Par::Seq;
+			let params = default();
+			let mut scratch = MemBuffer::new(lu_in_place_scratch::<usize, f64>(
+				n, n, par.shape(), params,
+			));
+			let (info, _, _) = lu_in_place(
+				lu.as_mut(),
+				&mut row,
+				&mut row_inv,
+				&mut col,
+				&mut col_inv,
+				par,
+				MemStack::new(&mut scratch),
+				params,
+			);
+			let identity: Vec<_> = (0..n).collect();
+			let mut expected_row = identity.clone();
+			expected_row.swap(1, 2);
+			assert_eq!(row, expected_row, "n = {n}");
+			assert_eq!(row_inv, expected_row, "n = {n}");
+			assert_eq!(col, identity, "n = {n}");
+			assert_eq!(col_inv, identity, "n = {n}");
+			assert_eq!(info.transposition_count, 1);
+			for j in 0..n {
+				for i in 0..n {
+					let expected = match (i, j) {
+						(0, 0) => 8.0,
+						(1, 1) | (2, 2) | (3, 3) => 4.0,
+						(2, 0) => 0.5,
+						(i, j) if i == j => 1.0,
+						_ => 0.0,
+					};
+					assert_eq!(lu[(i, j)], expected, "n = {n}, ({i}, {j})");
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn test_gh238() {
 		#[rustfmt::skip]
         let A = [
