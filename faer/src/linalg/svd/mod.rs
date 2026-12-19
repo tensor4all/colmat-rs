@@ -2970,8 +2970,7 @@ mod tests {
 	/// then form the trailing 2x2 determinant as `d1 * d2 - f2`, cancelling a
 	/// small singular value to an exact zero. These fixed 2x2 rotations
 	/// `U diag(1, s) W^T` and the reported determinant matrix have their small
-	/// value well above `eps * sigma_max` for every case except the last, where
-	/// nonzero recovery is still required.
+	/// value above `eps * sigma_max`, including the last case at about 45 eps.
 	#[test]
 	fn values_only_keeps_small_singular_values() {
 		let (u, w) = ([[0.6, -0.8], [0.8, 0.6]], [[0.28, -0.96], [0.96, 0.28]]);
