@@ -851,6 +851,53 @@ pub(crate) fn par_can_pay_ns(
 	}
 }
 
+/// Smallest work unit count of a [`ParThreshold::Derived`] region of `rate` that can pay for
+/// `sections` sections on `par` at any width, from the token's dispatch table once (a token
+/// answers the table by value; asking it per step of a small factorization was a fixed cost).
+/// A region below this cannot pay at any width, so its gate can skip the cost model; a region at
+/// or above it takes exactly the decision [`par_width`] takes.
+#[inline]
+pub(crate) fn derived_floor_units<T: crate::ComplexField>(
+	par: &crate::Par,
+	rate: Rate,
+	sections: u32,
+) -> usize {
+	let per_unit = rate.of::<T>();
+	if sections == 0 || per_unit <= 0.0 {
+		return 0;
+	}
+	match par {
+		crate::Par::Seq => usize::MAX,
+		#[cfg(feature = "threadteam")]
+		crate::Par::Team(team) => {
+			if team.size().get() < 2 {
+				return usize::MAX;
+			}
+			let min_cost = team
+				.dispatch_costs()
+				.min_cost(threadteam::DispatchKind::Team);
+			if min_cost == Duration::MAX {
+				return usize::MAX;
+			}
+			let floor_ns = PAYS
+				* f64::from(sections)
+				* min_cost.as_nanos().min(u64::MAX as u128) as f64;
+			if floor_ns <= 1.0 {
+				0
+			} else {
+				// 1 ns of headroom keeps every rejected region inside what `Duration` and
+				// `pays_at` reject too.
+				((floor_ns - 1.0) / per_unit).ceil() as usize
+			}
+		},
+		#[cfg(not(feature = "threadteam"))]
+		_ => {
+			let _ = (rate, sections);
+			usize::MAX
+		},
+	}
+}
+
 /// The width in `2..=degree` with the lowest predicted parallel cost among the widths at which a
 /// region of serial time `estimate` that opens `sections` sections pays on `par`, or 1
 /// (sequential) when none does.
@@ -1399,6 +1446,52 @@ mod tests {
 				// `sections == 0` asks whether the shape can dispatch at all, not whether a region
 				// pays: it never takes the floor path.
 				assert!(!super::below_every_team_section_ns(0.0, 0));
+			});
+		}
+	}
+
+	/// The cached floor never rejects a region [`par_width`] would run in parallel: below it a
+	/// region is sequential at every width, at and above it the cost model decides as before.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn derived_floor_units_is_below_every_paying_region() {
+		use super::{derived_floor_units, par_width};
+		assert_eq!(
+			derived_floor_units::<f64>(
+				&crate::Par::Seq,
+				super::rate::lu_full_pivot(),
+				1
+			),
+			usize::MAX
+		);
+		let _turn = crate::utils::team::team_turn();
+		for threads in [2usize, 4, 8] {
+			crate::team::with_team(threads, |par| {
+				for rate in [
+					super::rate::lu_full_pivot(),
+					super::rate::lu_swap(),
+					super::rate::matvec(),
+				] {
+					for sections in [1u32, 2] {
+						let floor = derived_floor_units::<f64>(
+							&par, rate, sections,
+						);
+						for units in [
+							floor.saturating_sub(2),
+							floor.saturating_sub(1),
+						] {
+							if units > 0 {
+								assert_eq!(
+									par_width::<f64>(
+										&par, units, rate, sections
+									),
+									1,
+									"floor {floor} rejected paying units {units}"
+								);
+							}
+						}
+					}
+				}
 			});
 		}
 	}
