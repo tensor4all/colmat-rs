@@ -2982,15 +2982,9 @@ mod tests {
 			});
 			let got = a.as_ref().singular_values(Par::Seq).unwrap();
 			assert!(got[1] > 0.0, "s={s:e}: got {:e}", got[1]);
-			assert!(
-				(got[1] - s).abs() <= tol,
-				"f64 s={s:e}: got {:e}",
-				got[1]
-			);
+			assert!((got[1] - s).abs() <= tol, "f64 s={s:e}: got {:e}", got[1]);
 
-			let ac = Mat::<c64>::from_fn(2, 2, |i, j| {
-				c64::new(a[(i, j)], 0.0)
-			});
+			let ac = Mat::<c64>::from_fn(2, 2, |i, j| c64::new(a[(i, j)], 0.0));
 			let gotc = ac.as_ref().singular_values(Par::Seq).unwrap();
 			assert!(gotc[1] > 0.0, "c64 s={s:e}: got {:e}", gotc[1]);
 			assert!(
@@ -3004,10 +2998,10 @@ mod tests {
 		// A = U diag(1, 0.5, 0.1, 1e-6, s) W^T with fixed Givens rotations.
 		let rotate = |m: &mut [[f64; 5]; 5], p: usize, q: usize, angle: f64| {
 			let (sn, cs) = angle.sin_cos();
-			for row in 0..5 {
-				let (x, y) = (m[row][p], m[row][q]);
-				m[row][p] = cs * x + sn * y;
-				m[row][q] = -sn * x + cs * y;
+			for row in m.iter_mut() {
+				let (x, y) = (row[p], row[q]);
+				row[p] = cs * x + sn * y;
+				row[q] = -sn * x + cs * y;
 			}
 		};
 		let mut u5 = [[0.0_f64; 5]; 5];
