@@ -94,11 +94,11 @@ pub struct LltParams {
 /// rounding, and it is the same at every team width. These values are not universal host optima;
 /// [`llt_blocking`] says which host gets which pair.
 ///
-/// The baseline of 64 is tuned on Zen 5. On a small-L2 AVX2 Core i9-9900K (Skylake-family),
-/// [#257](https://github.com/tensor4all/colmat-rs/issues/257) reported 11.02 ms at 32 versus
-/// 13.69 ms at 64 (about 19% less time) for `f64` at `n = 1024`, with one thread and the generic
-/// trailing update. See [`LltParams`] for the tuning notes and [`LltParams::block_size`]
-/// for the per-call override.
+/// The block size of 64 is tuned for Zen 5. [#257](https://github.com/tensor4all/colmat-rs/issues/257)
+/// reports that 32 was faster on a small-L2 AVX2 CPU (Skylake-class) for single-threaded `f64`
+/// factorization with the generic trailing update. To override the default for one factorization,
+/// set [`LltParams::block_size`] in `Spec<LltParams, T>::config` and pass the spec to
+/// [`cholesky_in_place`].
 const LLT_BLOCK_SIZE: usize = 64;
 /// Zen 5 tuned recursion threshold (evo2; #192/#199); see [`LLT_BLOCK_SIZE`].
 const LLT_RECURSION_THRESHOLD: usize = 32;

@@ -75,9 +75,9 @@ commit `cdfa54f797dc8669e6107a810d7d855ee0334257`. The report used native
 `cholesky_in_place` on column-major SPD matrices, recursion threshold 32,
 and the minimum of 5–20 repetitions after warmup. These are the reporter's
 unpinned timings for the generic trailing update, not a controlled campaign
-cell or a measurement of the packed route. To override the host-selected block
-size for one call, set `block_size` on a `Spec<LltParams, T>` and pass it to
-`cholesky_in_place`.
+cell or a measurement of the packed route. To override the block size for one
+factorization, set `block_size` in `Spec<LltParams, T>::config` and pass the
+spec to `cholesky_in_place`.
 
 ## Verification conclusions and constraints
 
