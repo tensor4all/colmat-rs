@@ -2966,6 +2966,52 @@ mod tests {
 			assert!((&rec - &a).norm_max() < 1e-12);
 		}
 	}
+	/// #437: the values-only path used to square the bidiagonal factors and
+	/// then form the trailing 2x2 determinant as `d1 * d2 - f2`, cancelling a
+	/// small singular value to an exact zero. These fixed 2x2 rotations
+	/// `U diag(1, s) W^T` and the reported determinant matrix have their small
+	/// value well above `eps * sigma_max` for every case except the last, where
+	/// nonzero recovery is still required.
+	#[test]
+	fn values_only_keeps_small_singular_values() {
+		let (u, w) = ([[0.6, -0.8], [0.8, 0.6]], [[0.28, -0.96], [0.96, 0.28]]);
+		let tol = 32.0 * f64::EPSILON;
+		for s in [1e-3_f64, 1e-6, 1e-9, 1e-12, 1e-14] {
+			let a = Mat::<f64>::from_fn(2, 2, |i, j| {
+				(0..2).map(|k| u[i][k] * [1.0, s][k] * w[j][k]).sum::<f64>()
+			});
+			let got = a.as_ref().singular_values(Par::Seq).unwrap();
+			assert!(got[1] > 0.0, "s={s:e}: got {:e}", got[1]);
+			assert!(
+				(got[1] - s).abs() <= tol,
+				"f64 s={s:e}: got {:e}",
+				got[1]
+			);
+
+			let ac = Mat::<c64>::from_fn(2, 2, |i, j| {
+				c64::new(a[(i, j)], 0.0)
+			});
+			let gotc = ac.as_ref().singular_values(Par::Seq).unwrap();
+			assert!(gotc[1] > 0.0, "c64 s={s:e}: got {:e}", gotc[1]);
+			assert!(
+				(gotc[1] - s).abs() <= tol,
+				"c64 s={s:e}: got {:e}",
+				gotc[1]
+			);
+		}
+
+		// 2 x 2 with determinant 1e-10, so sigma_min ~= 7.071e-11.
+		let v = [1.0000000827403711e-10, -1.0, -2.2204462329708427e-26, 1.0];
+		let a = Mat::<f64>::from_fn(2, 2, |i, j| v[i + 2 * j]);
+		let got = a.as_ref().singular_values(Par::Seq).unwrap();
+		let want = 7.071067811865475e-11;
+		assert!(got[1] > 0.0, "determinant case: got {:e}", got[1]);
+		assert!(
+			(got[1] - want).abs() <= 32.0 * f64::EPSILON,
+			"determinant case: got {:e} want {want:e}",
+			got[1]
+		);
+	}
 	mod lstsq_svd_f32 {
 		type Real = f32;
 		type Scalar = f32;
