@@ -15,6 +15,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
+version = "0.37.0"
 description = "Dense and sparse linear algebra for HPC applications with caller owned thread teams."
 keywords = ["linear-algebra", "matrix", "hpc", "multithreading", "tensor"]
 categories = ["mathematics", "science", "concurrency"]
