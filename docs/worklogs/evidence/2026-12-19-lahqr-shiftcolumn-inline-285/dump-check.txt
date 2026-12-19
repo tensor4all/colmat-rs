@@ -1,0 +1,5 @@
+$ sha256sum dump.before.txt dump.after.txt
+74e457dde38a622974f33cde82e5d578d7727b4f7333f6170c4e37b24089e963  dump.before.txt
+74e457dde38a622974f33cde82e5d578d7727b4f7333f6170c4e37b24089e963  dump.after.txt
+$ cmp dump.before.txt dump.after.txt
+exit 0: identical

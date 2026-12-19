@@ -1,0 +1,12 @@
+[package]
+name = "probe285"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+colmat = { path = "../../../../faer" }
+
+[profile.release]
+debug = 0
+
+[workspace]

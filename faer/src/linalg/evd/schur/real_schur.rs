@@ -289,6 +289,7 @@ fn lahqr_schur22<T: RealField>(
 	};
 	((a, b, c, d), s1, s2, (cs, sn))
 }
+#[inline(always)]
 fn lahqr_shiftcolumn<T: RealField>(
 	h: MatRef<'_, T>,
 	mut v: ColMut<'_, T>,

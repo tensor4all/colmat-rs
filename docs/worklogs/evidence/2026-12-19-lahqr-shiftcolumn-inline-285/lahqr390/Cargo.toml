@@ -1,0 +1,16 @@
+[package]
+name = "lahqr390"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "lahqr390"
+path = "src/main.rs"
+
+[dependencies]
+colmat = { path = "../../../../../faer" }
+
+[profile.release]
+debug = 0
+
+[workspace]

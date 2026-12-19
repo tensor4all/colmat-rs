@@ -1,0 +1,4 @@
+n=16 resid_max=7.550e-15 orth_max=4.441e-15 h_max=2.534e0
+n=32 resid_max=8.993e-15 orth_max=3.331e-15 h_max=3.354e0
+n=64 resid_max=2.132e-14 orth_max=5.107e-15 h_max=5.306e0
+n=128 resid_max=4.352e-14 orth_max=1.021e-14 h_max=7.005e0
