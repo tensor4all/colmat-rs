@@ -304,10 +304,13 @@ fn block<T: RealField>(
 		let mut tau = if !have_sweep {
 			zero::<T>()
 		} else {
+			let d2 = cur_a[live - 1].clone() + cur_b[live - 2].clone();
 			let (lam2, _) = two_by_two_shifted(
 				cur_a[live - 2].clone() + cur_b[live - 3].clone(),
 				cur_a[live - 2].clone() * cur_b[live - 2].clone(),
-				cur_a[live - 1].clone() + cur_b[live - 2].clone(),
+				d2.clone(),
+				cur_a[live - 2].clone() * cur_a[live - 1].clone()
+					+ cur_b[live - 3].clone() * d2,
 			);
 			if dmin_at_bottom {
 				// The bottom holds the smallest pivot: the trailing 2x2's smaller eigenvalue is a
@@ -472,18 +475,22 @@ fn sweep<T: RealField>(
 /// Both eigenvalues of the trailing 2x2 of `B^T B` for the factors `(a0, b0, a1)`: diagonal
 /// `(a0, a1 + b0)`, off-diagonal `sqrt(a0 b0)`. Returned as `(smaller, larger)`.
 fn two_by_two<T: RealField>(a0: T, b0: T, a1: T) -> (T, T) {
-	two_by_two_shifted(a0.clone(), a0 * b0.clone(), a1 + b0)
+	// `det = a0 * (a1 + b0) - a0 * b0 = a0 * a1`; the factored form keeps a small
+	// singular value from being cancelled away by the subtraction of two nearly
+	// equal products (#437).
+	let det = a0.clone() * a1.clone();
+	two_by_two_shifted(a0.clone(), a0 * b0.clone(), a1 + b0, det)
 }
 
 /// Both eigenvalues of the symmetric 2x2 with diagonal `(d1, d2)` and squared off-diagonal `f2`,
-/// the smaller one from the product of the roots so that it does not cancel.
-fn two_by_two_shifted<T: RealField>(d1: T, f2: T, d2: T) -> (T, T) {
+/// the smaller one from the product of the roots so that it does not cancel. `det` is
+/// `d1 * d2 - f2` supplied in a form free of cancellation.
+fn two_by_two_shifted<T: RealField>(d1: T, f2: T, d2: T, det: T) -> (T, T) {
 	let half = from_f64::<T>(0.5);
 	let half_trace = (d1.clone() + d2.clone()) * half.clone();
 	let half_diff = (d1.clone() - d2.clone()) * half;
-	let disc = (half_diff.clone() * half_diff + f2.clone()).sqrt();
+	let disc = (half_diff.clone() * half_diff + f2).sqrt();
 	let big = half_trace + disc;
-	let det = d1 * d2 - f2;
 	let small = if big > zero() {
 		(det / big.clone()).fmax(zero::<T>())
 	} else {
