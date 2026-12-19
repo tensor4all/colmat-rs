@@ -53,12 +53,12 @@ tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
 
 ## Build
 
-- `threadteam` 0.6.1 -> 0.7.2 (`faer`, `faer-ffi`, `Cargo.lock`). 0.7.0 removes `PinStrategy` and
+- `threadteam` 0.6.1 -> 0.7.3 (`faer`, `faer-ffi`, `Cargo.lock`). 0.7.0 removes `PinStrategy` and
   `pin_*` (unused here), adds workspace/placement APIs and changes wait throttling under
   oversubscription (0.7.1); no colmat signature changes. `Par::Team` still carries
   `threadteam::TeamExec` and `ParShape::Team` `threadteam::DispatchCosts`, so downstream crates
   naming those types must resolve threadteam 0.7 alongside colmat. Numbers taken on 0.6.1 are not
-  those of 0.7.2.
+  those of 0.7.3.
 
 # colmat 0.35.0 (tensor4all fork; with colmat-traits 0.26.0)
 
