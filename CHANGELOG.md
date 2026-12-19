@@ -1,3 +1,7 @@
+# colmat 0.37.0 — threadteam 0.7 release chain
+
+- Breaking: Colmat's public API now exposes `threadteam` 0.7 types instead of 0.6 types.
+
 # colmat 0.36.0 (tensor4all fork; with colmat-traits 0.26.0)
 
 Released 2026-12-11 (Asia/Tokyo). Changes since `colmat` 0.35.0 (tag `v0.35.0`). Numbers are
