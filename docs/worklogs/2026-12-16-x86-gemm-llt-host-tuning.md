@@ -50,6 +50,33 @@ fork added (the LLT defaults of #192/#199, the packed SYRK route of #257, the
   - The E0 microkernel harness (#278) already has the `--kc` sweep that #208's
     first open point asks for.
 
+## LLT defaults and the Skylake measurement
+
+[`LltParams::auto` and `llt_blocking`](../../faer/src/linalg/cholesky/llt/factor.rs)
+select the defaults below. The baseline for `f64`/`c64` is tuned for Zen 5
+(#192/#199): `LLT_BLOCK_SIZE = 64` and `LLT_RECURSION_THRESHOLD = 32`.
+The other baseline comes from
+[`LdltParams::auto`](../../faer/src/linalg/cholesky/ldlt/factor.rs).
+
+| Host or update path | Scalar types | Block size | Recursion threshold |
+|---|---|---:|---:|
+| AVX2 + FMA, no AVX-512, `x86_64`, per-core L2 ≤ 512 KiB, generic update | `f64`, `c64`, `f32`, `c32` | 32 | 32 |
+| AVX2 + FMA, no AVX-512, `x86_64`, packed SYRK admitted (any L2 size) | `f64` | 64 | 32 |
+| All remaining cases | `f64`, `c64` | 64 | 32 |
+| All remaining cases | `f32`, `c32`, other scalars | 128 | 64 |
+
+The original [#257 report](https://github.com/tensor4all/colmat-rs/issues/257),
+posted 2026-11-21 UTC, recorded **11.02 ms at block size 32 versus 13.69 ms
+at 64** for `f64`, `n = 1024` (about 19% less time). At `n = 512` it
+recorded **1.30 ms versus 1.42 ms**, respectively. Conditions: 2019 Intel iMac,
+Core i9-9900K (Coffee Lake, Skylake-family cores, AVX2, 256 KiB per-core L2),
+macOS x86_64, one thread (`Par::Seq`), release build with rustc/cargo 1.99.1,
+commit `cdfa54f797dc8669e6107a810d7d855ee0334257`. The report used native
+`cholesky_in_place` on column-major SPD matrices, recursion threshold 32,
+and the minimum of 5–20 repetitions after warmup. These are the reporter's
+unpinned timings for the generic trailing update, not a controlled campaign
+cell or a measurement of the packed route.
+
 ## Verification conclusions and constraints
 
 - Tests (all fixed inputs, exact or bounded assertions):
