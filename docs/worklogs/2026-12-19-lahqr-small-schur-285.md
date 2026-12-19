@@ -31,14 +31,19 @@
   `hessenberg_schur_real` after colmat's own Hessenberg reduction; `Some(q)` is compared with
   `dhseqr(S,V)` and `None` with `dhseqr(S,N)`; the extra `None_vs_E` row is against
   `dhseqr(E,N)`, which does not form `T`.
-- Measured medians of 3 interleaved rounds, 31 batch samples of >= 2 ms each (raw runs beside
-  this record):
+- Measured medians of 3 interleaved rounds, 31 batch samples of >= 2 ms each (aggregated
+  summary outputs beside this record; individual batch samples are not kept):
   - `None` vs `dhseqr(S,N)`: n = 16 / 32 / 64 / 96 / 128: 1.18 -> 0.93, 1.16 -> 0.92,
     1.10 -> 0.92, 0.92 -> 0.90, 0.69 -> 0.68. Colmat now beats OpenBLAS `JOB='S'` in both
     profiles at n = 16..64.
   - `Some(q)` vs `dhseqr(S,V)`: n = 16 / 32 / 64: 1.03 -> 0.82, 1.01 -> 0.82, 0.86 -> 0.74.
   - `None` vs `dhseqr(E,N)`: n = 16 / 32 / 64: 1.27 -> 1.00, 1.25 -> 1.00, 1.22 -> 1.01.
-  - No regression at n = 96 / 128 (multishift path, untouched; within run noise).
+  - n = 96 / 128 changes stay within run noise (ratios 0.81 -> 0.80 / 0.92 -> 0.90 and
+  0.63 -> 0.63 / 0.69 -> 0.68). That path is not untouched: `lahqr_shiftcolumn` also serves
+  `move_bulge` / `introduce_bulges` in `multishift_qr_sweep` and the AED `lahqr` call, so the
+  inlined helper reaches them too; no regression was observed.
 - Limits: one shared host, not a quiet-host certification or acceptance-grid campaign; 1T
-  only; no upstream faer revision was measured. Evidence: `evidence/2026-12-19-lahqr-shiftcolumn-inline-285/`
-  (probe source and raw before/after runs).
+  only; the 4T/8T blast-radius acceptance grid is left to the bench lead per this job's brief;
+  no upstream faer revision was measured. Evidence:
+  `evidence/2026-12-19-lahqr-shiftcolumn-inline-285/` (probe source and aggregated before/after
+  summaries).
