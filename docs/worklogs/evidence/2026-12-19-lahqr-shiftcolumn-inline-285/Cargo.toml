@@ -1,0 +1,13 @@
+[package]
+name = "probe285"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+colmat = { path = "../colmat-rs/faer" }
+dyn-stack = "0.13.2"
+
+[profile.release]
+debug = 0
+
+[workspace]

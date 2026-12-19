@@ -1,0 +1,17 @@
+openblas=OpenBLAS 0.3.26 NO_LAPACKE DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=64
+n,profile,colmat_us,ob_us,ratio
+16,Some(q),49.4,47.8,1.03
+16,None,47.6,40.4,1.18
+16,None_vs_E,47.6,37.6,1.27
+32,Some(q),246.9,243.6,1.01
+32,None,216.4,185.9,1.16
+32,None_vs_E,216.4,173.0,1.25
+64,Some(q),1177.3,1370.2,0.86
+64,None,981.0,892.8,1.10
+64,None_vs_E,981.6,806.4,1.22
+96,Some(q),3868.3,4754.3,0.81
+96,None,3188.0,3475.3,0.92
+96,None_vs_E,3191.6,3088.6,1.03
+128,Some(q),6312.4,10038.2,0.63
+128,None,4990.7,7243.7,0.69
+128,None_vs_E,4989.1,5746.3,0.87
