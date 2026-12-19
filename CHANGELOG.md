@@ -2,6 +2,17 @@
 
 - Breaking: Colmat's public API now exposes `threadteam` 0.7 types instead of 0.6 types.
 
+## Build
+
+- `threadteam` 0.6.1 -> 0.7.3 (`faer`, `faer-ffi`, `Cargo.lock`). 0.7.0 removes `PinStrategy` and
+  `pin_*` (unused here), adds workspace/placement APIs and changes wait throttling under
+  oversubscription (0.7.1); no colmat signature changes. `Par::Team` still carries
+  `threadteam::TeamExec` and `ParShape::Team` `threadteam::DispatchCosts`, so downstream crates
+  naming those types must resolve threadteam 0.7 alongside colmat. Numbers taken on 0.6.1 are not
+  those of 0.7.3.
+- `t4a-gemm` / `t4a-gemm-common` Git revision `bbba8c43` -> published crates.io `0.21`
+  (`faer`, `Cargo.lock`). Required so `colmat` can be published to crates.io.
+
 # colmat 0.36.0 (tensor4all fork; with colmat-traits 0.26.0)
 
 Released 2026-12-11 (Asia/Tokyo). Changes since `colmat` 0.35.0 (tag `v0.35.0`). Numbers are
@@ -54,15 +65,6 @@ tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
 - `llt_trailing_update_matches_generic` joins the `heavy-lu` nextest group (#397), so it no longer
   runs beside `llt_team_matches_sequential_bits`; the two together drove an AWS us-east-1 runner to
   ~1.10 GB RSS per cached worker thread and the job was killed.
-
-## Build
-
-- `threadteam` 0.6.1 -> 0.7.3 (`faer`, `faer-ffi`, `Cargo.lock`). 0.7.0 removes `PinStrategy` and
-  `pin_*` (unused here), adds workspace/placement APIs and changes wait throttling under
-  oversubscription (0.7.1); no colmat signature changes. `Par::Team` still carries
-  `threadteam::TeamExec` and `ParShape::Team` `threadteam::DispatchCosts`, so downstream crates
-  naming those types must resolve threadteam 0.7 alongside colmat. Numbers taken on 0.6.1 are not
-  those of 0.7.3.
 
 # colmat 0.35.0 (tensor4all fork; with colmat-traits 0.26.0)
 
