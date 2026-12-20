@@ -1,58 +1,62 @@
-# Mixed-precision GEMM: first real slice
+# Mixed-precision GEMM: real first slice and `c64 × f64 → c64` follow-up
 
-Status: draft implementation design for [colmat-rs#293](https://github.com/tensor4all/colmat-rs/issues/293).
+Status: implemented for [colmat-rs#293](https://github.com/tensor4all/colmat-rs/issues/293) (real
+first slice) and [colmat-rs#416](https://github.com/tensor4all/colmat-rs/issues/416) (CCR follow-up).
 
 ## Goal and non-goals
 
-Add a separate `mixed_matmul` entry point for these two operations:
+`mixed_matmul` provides these operations:
 
 ```text
 f32 × f32 → f64, computation and accumulation in f64
 f32 × f64 → f64, computation and accumulation in f64
+c64 × f64 → c64, computation and accumulation in c64 (complex operand may be conjugated)
 ```
 
-The existing homogeneous `matmul` signature and behavior are unchanged. The first slice has no
-`f32` destination, no separately exposed accumulator type, no numeric `beta`, no whole-matrix
-conversion allocation, no new microkernel, and no performance claim. tcontract planning and its
-double-double representation are outside this change.
-
-`c64 × f64 → c64` (CCR) is a follow-up only. Its candidate route is to pack each real value as
-`(re, 0)` and reuse complex arithmetic, with an explicit type-safe account of real conjugation.
-It is not implemented here.
+The existing homogeneous `matmul` signature and behavior are unchanged. There is no `f32`
+destination, no `c32`/mixed-domain `f32` destination, no separately exposed accumulator type, no
+numeric `beta`, no whole-matrix conversion allocation, no new microkernel, and no performance claim.
+tcontract planning and its double-double representation are outside this change. The mirror pair
+`f64 × c64 → c64` is also outside it.
 
 ## Public API
 
-The proposed name and signature for draft review are:
+The implemented signature is generic over the destination type (maintainer decision on #416):
 
 ```rust
 pub fn mixed_matmul<
+    DstT: MixedGemmDestination<LhsT, RhsT>,
     LhsT: 'static + Copy + Send + Sync,
     RhsT: 'static + Copy + Send + Sync,
     M: Shape,
     N: Shape,
     K: Shape,
 >(
-    dst: impl AsMatMut<T = f64, Rows = M, Cols = N>,
+    dst: impl AsMatMut<T = DstT, Rows = M, Cols = N>,
     accum: Accum,
     lhs: impl AsMatRef<T = LhsT, Rows = M, Cols = K>,
     rhs: impl AsMatRef<T = RhsT, Rows = K, Cols = N>,
-    alpha: f64,
+    alpha: DstT,
     par: Par,
-) where
-    (LhsT, RhsT): MixedRealGemmToF64;
+);
 ```
 
-`MixedRealGemmToF64` is a public sealed marker trait owned by `t4a-gemm` and re-exported by colmat.
-Downstream users cannot implement it for another pair. The two inputs are real, so this slice has no
-explicit-conjugation variant and does not change `Conjugate` or its layout safety contract.
+`MixedGemmDestination<LhsT, RhsT>` is a public sealed colmat trait. Its real `f64` implementation
+delegates to `MixedRealGemmToF64`, the public sealed marker trait owned by `t4a-gemm` and re-exported
+by colmat. Its `c64` implementations cover `(c64, f64)` and `(ComplexConj<f64>, f64)`;
+`Conjugate::Conj` produces the latter view. Downstream users cannot implement it for another pair.
+`alpha` has the destination type, so it is `f64` for the real pairs and `c64` for the complex pair
+(`c64` was the maintainer decision on #416, matching `matmul`).
 
 | `Lhs` | `Rhs` | `Dst` | `Acc` | Packed/compute type | Status |
 | --- | --- | --- | --- | --- | --- |
 | `f32` | `f32` | `f64` | `f64` | `f64` | Supported |
 | `f32` | `f64` | `f64` | `f64` | `f64` | Supported |
 | `f64` | `f32` | `f64` | `f64` | — | Compile-time rejection |
-| any other pair | — | `f64` | `f64` | — | Compile-time rejection |
-| `c64` | `f64` | `c64` | `c64` | `c64` candidate | Follow-up only |
+| `c64` | `f64` | `c64` | `c64` | `c64` | Supported |
+| `ComplexConj<f64>` | `f64` | `c64` | `c64` | `c64` | Supported (conjugated complex operand) |
+| `f64` | `c64` | `c64` | `c64` | — | Compile-time rejection (mirror pair) |
+| any other pair | — | — | — | — | Compile-time rejection |
 
 Support is an explicit list, not inferred from matrix-product commutativity.
 
@@ -90,14 +94,23 @@ thread count only. Tests must not assert bitwise sequential-versus-team equality
 
 `t4a-gemm` owns source-to-packed conversion, blocked execution, runtime kernel selection, and packed
 scratch. A typed `PackOperand<T>` abstraction gives homogeneous sources their original packer and
-`f32 → f64` sources an exact converting packer. Any operand whose source type differs from the
-kernel's `f64` type is forced through packing; a raw source pointer reaches a microkernel only when
-its type is already `f64`.
+`f32 → f64` / `f64 → c64` sources exact converting packers. Any operand whose source type differs
+from the kernel's compute type is forced through packing; a raw source pointer reaches a
+microkernel only when its type is already the compute type.
 
 The mixed facade calls the blocked driver directly. Homogeneous nano-GEMM, GEMV, rank-update,
-horizontal, and native-x86 routes are deliberately not entered. Existing `f64` microkernels are
-reused; there is no kernel specialized for either input pair. Runtime SIMD selection has a scalar
-fallback, and mixed dispatch does not transpose `f32 × f64` into unsupported `f64 × f32`.
+horizontal, and native-x86 routes are deliberately not entered. Existing `f64` and `c64`
+microkernels are reused; there is no kernel specialized for either input pair. Runtime SIMD
+selection has a scalar fallback, and mixed dispatch does not transpose `f32 × f64` into unsupported
+`f64 × f32`.
+
+`gemm_mixed_c64` in `t4a-gemm` tag `v0.22.0` (commit
+`6ce0eafc300746cdc75ce7e5da167605715491fd`) exposes only real scales and no conjugation flag. Colmat
+therefore calls it per bounded `16 × 16` output tile with identity scales into a stack buffer and
+applies the `c64` `alpha` and the conjugation of the complex operand once per output element in its
+epilogue. The depth `K` is not split by this tiling; products and partial sums remain in `c64`, and
+no whole-matrix conversion or temporary allocation is made. This is why the conjugation and
+imaginary-part tests live in the colmat public-API suite.
 
 Colmat owns the public API, shape validation, `Accum` mapping, and `Par` policy. It maps the public
 operation to the low-level `dst := old_dst_alpha * dst + product_alpha * lhs * rhs` convention with
@@ -158,7 +171,9 @@ Git commit so its build is reproducible, following the dependency-review convent
 focused checks before colmat is merged or published. Do not publish a crate without the
 maintainer's per-release approval.
 
-Remaining limitations are the two-type-pair matrix, no narrower destination, no mixed-domain
-support, no public colmat scratch parameter, and no performance claim. Apple SME/AMX, wasm, and
-non-x86 execution require their own validation; a feature build alone is not evidence that every
-SIMD route was exercised.
+The `t4a-gemm` dependency is pinned to the exact `v0.22.0` Git revision because that tag carries
+`gemm_mixed_c64` but is not yet on crates.io; replace it with the published 0.22 release before
+colmat is published. Remaining limitations are the three supported triples, no `c32` pair, no
+`Dst ≠ Acc`, no `f32` destination, no mirror `f64 × c64 → c64`, no public colmat scratch parameter,
+and no performance claim. Apple SME/AMX, wasm, and non-x86 execution require their own validation;
+a feature build alone is not evidence that every SIMD route was exercised.

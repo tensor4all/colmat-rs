@@ -950,6 +950,62 @@ pub(crate) unsafe fn mixed_gemm_tiled<
 	}
 }
 
+/// A mixed `c64 × f64 → c64` product partitioned into the same disjoint output tiles as
+/// [`gemm_tiled`]. Every participant calls [`crate::linalg::matmul::mixed_c64_product`]
+/// sequentially on its own tile; `K` is never split and no partial result is allocated.
+///
+/// # Safety
+///
+/// As [`crate::linalg::matmul::mixed_c64_product`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mixed_c64_gemm_tiled(
+	team: TeamExec<'_>,
+	m: usize,
+	n: usize,
+	k: usize,
+	ns_per_mac: f64,
+	dst: *mut crate::c64,
+	dst_cs: isize,
+	dst_rs: isize,
+	read_dst: bool,
+	lhs: *const crate::c64,
+	lhs_cs: isize,
+	lhs_rs: isize,
+	rhs: *const f64,
+	rhs_cs: isize,
+	rhs_rs: isize,
+	alpha: crate::c64,
+	conj_lhs: bool,
+) {
+	let seq = |dst: *mut crate::c64,
+	           lhs: *const crate::c64,
+	           rhs: *const f64,
+	           m: usize,
+	           n: usize| unsafe {
+		crate::linalg::matmul::mixed_c64_product(
+			m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs,
+			rhs_cs, rhs_rs, alpha, conj_lhs,
+		)
+	};
+	let estimate = crate::utils::cost::serial_time(
+		m.saturating_mul(n).saturating_mul(k),
+		ns_per_mac,
+	);
+	match tile_split(&team, m, n, estimate) {
+		// SAFETY: `m`, `n` and the strides are the ones of this call.
+		Some(grid) => unsafe {
+			run_tiles(
+				team, m, n, grid, dst, dst_cs, dst_rs, lhs, lhs_rs, rhs,
+				rhs_cs, &seq,
+			)
+		},
+		None => {
+			stats::bump(&stats::GEMM_BELOW_FLOOR);
+			seq(dst, lhs, rhs, m, n)
+		},
+	}
+}
+
 /// The grid `(pm, pn)` in which a product of serial time `estimate` is cut into one tile per
 /// member of `team`, or `None` when no grid pays and the caller should run one call instead.
 /// [`tile_grid`](self::tile_grid) picks the grid; a grid that cannot use every member of the
