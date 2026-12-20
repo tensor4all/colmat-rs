@@ -45,11 +45,16 @@ No upstream revision was measured. This is a correctness/API follow-up to
 
 ## Verification conclusions and constraints
 
-- Host: Apple Silicon macOS (aarch64), Rust 1.100.0, `--profile ci`. Focused runs:
-  `cargo test --profile ci -p colmat --test mixed_matmul_c64` (6 tests),
-  `cargo test --profile ci -p colmat --test mixed_matmul` (9 existing real-pair
-  control tests), and the `mixed_matmul` doctests (5, including three
-  `compile_fail` cases) pass; the no-default-features `std` build checks.
+- Host: Apple Silicon macOS (aarch64), Rust 1.96.0 toolchain for the library
+  tests, `--profile ci`. The mixed-product integration suites pass (6 new c64 tests
+  plus 9 existing real-pair controls), the `mixed_matmul` doctests pass (5,
+  including three `compile_fail` cases), `colmat-traits` passes (9 tests), and the
+  no-default-features `std` build checks. The full library suite at the branch head
+  gives 1134 passed, 207 ignored, 1 failed: `llt_team_matches_sequential_bits`
+  fails identically on `main` at `b3e25ced` on the same host (n = 257 f64
+  row_major = false width = 2), so it is a pre-existing aarch64-host failure
+  unrelated to this change. Clippy on this aarch64 host reports only the
+  pre-existing target-specific warnings; no warning points at the new code.
 - `faer/tests/mixed_matmul_c64.rs` checks both real and imaginary parts against an
   independent `fx128` oracle for both conjugation states, `Accum::Replace` and
   `Accum::Add`, zero/unit/non-unit complex `alpha`, empty and zero-depth shapes,
