@@ -12,7 +12,7 @@ fn q(value: f64) -> fx128 {
 }
 
 fn value(i: usize, j: usize, seed: usize) -> f64 {
-	((i * 7 + j * 11 + seed * 13) % 19) as f64 * 0.25 - 2.25
+	((i * 7 + j * 11 + seed * 13) % 19) as f64 * 0.1 - 2.25
 }
 
 trait LhsView: Conjugate<Canonical = c64> + Copy + Send + Sync + 'static {
@@ -195,7 +195,7 @@ fn check_case<Lhs: LhsView>(
 		}
 	});
 
-	let (lhs_s, mut dst_s);
+	let (lhs_s, rhs_s, mut dst_s);
 	let (lhs_v, rhs_v, mut dst_v): (
 		MatRef<'_, Lhs>,
 		MatRef<'_, f64>,
@@ -207,10 +207,11 @@ fn check_case<Lhs: LhsView>(
 		},
 		Layout::RowMajor => {
 			lhs_s = row_major(lhs.as_ref());
+			rhs_s = row_major(rhs.as_ref());
 			dst_s = row_major(dst0.as_ref());
 			(
 				Lhs::view(lhs_s.transpose()),
-				rhs.as_ref(),
+				rhs_s.transpose(),
 				dst_s.as_mut().transpose_mut(),
 			)
 		},
@@ -258,11 +259,7 @@ where
 	];
 	let team_shape = [(64, 131, 64)];
 	let shapes = if team { &team_shape[..] } else { &ordinary[..] };
-	let layouts = if team {
-		&[Layout::ColMajor, Layout::RowMajor, Layout::Reversed][..]
-	} else {
-		&[Layout::ColMajor, Layout::RowMajor, Layout::Reversed][..]
-	};
+	let layouts = &[Layout::ColMajor, Layout::RowMajor, Layout::Reversed][..];
 	let alphas = [
 		c64::new(0.0, 0.0),
 		c64::new(1.0, 0.0),
@@ -300,10 +297,19 @@ fn conjugated_c64_f64_matches_the_fx128_oracle() {
 #[cfg(feature = "threadteam")]
 #[test]
 fn c64_f64_pairs_match_the_fx128_oracle_on_a_team() {
+	use colmat::utils::team::stats;
+	stats::enable(true);
+	let _ = stats::take();
 	colmat::team::with_team(4, |mut par| {
 		check_pair::<c64>(par.reborrow(), true);
 		check_pair::<ComplexConj<f64>>(par, true);
 	});
+	let stats = stats::take();
+	stats::enable(false);
+	assert!(
+		stats.gemm_tiled > 0,
+		"the team path did not dispatch any output tile: {stats:?}"
+	);
 }
 
 #[test]

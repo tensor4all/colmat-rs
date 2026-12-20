@@ -33,8 +33,9 @@ No upstream revision was measured. This is a correctness/API follow-up to
   a conjugated complex operand, conjugates the product once in the epilogue before
   writing or accumulating into `dst`. `K` is not split by this tiling, so products
   and partial sums remain in `c64`; `alpha` is applied once per output element; no
-  whole-matrix conversion or temporary heap allocation is made. `Par::Seq` runs one
-  sequential tile loop; `Par::Team` partitions only disjoint output tiles through
+  whole-matrix conversion is made; one packing buffer serves every tile of the call
+  (thread-local under `std`, one `MemBuffer` per call without `std`). `Par::Seq` runs
+  one sequential tile loop; `Par::Team` partitions only disjoint output tiles through
   the same `tile_split`/`run_tiles` policy as the real mixed path and never splits
   `K`.
 - **Rejected: the two homogeneous real GEMMs.** The maintainer confirmed in #416
@@ -49,7 +50,7 @@ No upstream revision was measured. This is a correctness/API follow-up to
   tests, `--profile ci`. The mixed-product integration suites pass (6 new c64 tests
   plus 9 existing real-pair controls), the `mixed_matmul` doctests pass (5,
   including three `compile_fail` cases), `colmat-traits` passes (9 tests), and the
-  no-default-features `std` build checks. The full library suite at the branch head
+  no-default-features `std` build and the `--no-default-features` library check pass. The full library suite at the branch head
   gives 1134 passed, 207 ignored, 1 failed: `llt_team_matches_sequential_bits`
   fails identically on `main` at `b3e25ced` on the same host (n = 257 f64
   row_major = false width = 2), so it is a pre-existing aarch64-host failure
@@ -60,7 +61,8 @@ No upstream revision was measured. This is a correctness/API follow-up to
   `Accum::Add`, zero/unit/non-unit complex `alpha`, empty and zero-depth shapes,
   `K = 1031`, block-boundary shapes, column-major/row-major/reversed layouts, and
   `Par::Seq` plus a 4-member team. Shape panics and strided destination guards are
-  checked for both ordinary and conjugated views.
+  checked on a conjugated view; the oracle tests cover both ordinary and conjugated
+  views. The team test also asserts that at least one output tile was dispatched.
 - No benchmark or performance claim. The `16 × 16` tile epilogue is bounded by
   correctness and no-allocation requirements, not tuned; its extra per-tile driver
   overhead against a single full call is unmeasured. x86_64, Apple SME, wasm and

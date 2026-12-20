@@ -234,7 +234,7 @@ upstream `faer`.
   homogeneous early/native routes and partitions only output tiles on a team. `gemm_mixed_c64`
   exposes only real scales and no conjugation flag, so colmat applies the `c64` `alpha` and
   conjugation in an epilogue over bounded `16 × 16` output tiles with a stack product buffer, no
-  whole-matrix conversion or temporary allocation. Products and sums use the destination type;
+  whole-matrix conversion or per-tile allocation (one reusable packing buffer per call). Products and sums use the destination type;
   `alpha` and old output are each applied once. Results are not block-size independent. Unsupported
   types fail at compile time, and the internal dynamic dispatcher rejects before output mutation.
   Correctness/API only, no performance claim. The dependency is pinned to `t4a-gemm` tag `v0.22.0`
