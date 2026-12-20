@@ -2165,6 +2165,7 @@ mod mixed_destination_sealed {
 	use super::{Accum, Par};
 
 	pub trait Sealed<Lhs, Rhs>: Copy + 'static {
+		#[allow(clippy::too_many_arguments)]
 		unsafe fn mixed_gemm_run(
 			dst: *mut Self,
 			dst_cs: isize,
@@ -2371,7 +2372,7 @@ pub(crate) unsafe fn mixed_c64_product(
 						),
 					);
 					if read_dst {
-						*out = *out + contribution;
+						*out += contribution;
 					} else {
 						*out = contribution;
 					}
