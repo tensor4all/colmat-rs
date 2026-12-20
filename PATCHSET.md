@@ -224,15 +224,24 @@ upstream `faer`.
   facade use case is LAPACK `?syevd(jobz='V')`, which must overwrite `A`.
   [Design and verification](docs/worklogs/2026-12-03-in-place-self-adjoint-evd.md).
 
-- EXPERIMENT: `linalg::matmul::mixed_matmul` adds the real mixed-precision first slice
-  (`f32 × f32 → f64` and `f32 × f64 → f64`, `Dst = Acc = f64`) with a sealed supported-pair
-  contract. `t4a-gemm` converts `f32` exactly during packed-panel formation and reuses its `f64`
-  kernels; colmat bypasses homogeneous early/native routes and partitions only output tiles on a
-  team. Products and sums use `f64`; `alpha` and old output are each applied once. Results are not
-  block-size independent. Unsupported types fail at compile time, and the internal dynamic dispatcher
-  rejects before output mutation. Correctness/API only, no performance claim. Coordinated companion:
-  `t4a-gemm` `bbba8c43f8ac8653f700781b9a18232ee06e7aef`, to be replaced by a release before
-  colmat is merged or published. [Design](docs/design/mixed-precision-gemm.md); [decisions and verification](docs/worklogs/2026-11-26-mixed-precision-gemm.md).
+- EXPERIMENT: `linalg::matmul::mixed_matmul` provides the real mixed-precision first slice
+  (`f32 × f32 → f64` and `f32 × f64 → f64`, `Dst = Acc = f64`) and the `c64 × f64 → c64` follow-up
+  (`Dst = Acc = c64`, including a conjugated complex operand through `Conjugate<Canonical = c64>`;
+  #416). One entry point is generic over the destination type through the sealed
+  `MixedGemmDestination<Lhs, Rhs>` trait; `alpha` has the destination type (`f64` for real pairs,
+  `c64` for the complex pair, maintainer decision on #416). `t4a-gemm` converts the non-compute
+  operand exactly during packed-panel formation and reuses its `f64`/`c64` kernels; colmat bypasses
+  homogeneous early/native routes and partitions only output tiles on a team. `gemm_mixed_c64`
+  exposes only real scales and no conjugation flag, so colmat applies the `c64` `alpha` and
+  conjugation in an epilogue over bounded `16 × 16` output tiles with a stack product buffer, no
+  whole-matrix conversion or per-tile allocation (one reusable packing buffer per call). Products and sums use the destination type;
+  `alpha` and old output are each applied once. Results are not block-size independent. Unsupported
+  types fail at compile time, and the internal dynamic dispatcher rejects before output mutation.
+  Correctness/API only, no performance claim. The dependency is pinned to `t4a-gemm` tag `v0.22.0`
+  (`6ce0eafc300746cdc75ce7e5da167605715491fd`), which carries `gemm_mixed_c64`, because that release
+  is not yet on crates.io; replace it with the published 0.22 release before colmat is published.
+  [Design](docs/design/mixed-precision-gemm.md); [first slice](docs/worklogs/2026-11-26-mixed-precision-gemm.md);
+  [CCR follow-up](docs/worklogs/2026-12-20-mixed-domain-ccr-416.md).
 
 - EXPERIMENT: packed QL and RQ factorizations, `linalg::ql::no_pivoting` and
   `linalg::rq::no_pivoting` (`_in_place` kernel, the QR/LQ scratch query for the

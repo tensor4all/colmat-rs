@@ -9,7 +9,7 @@ use crate::utils::simd::SimdCtx;
 use crate::{Conj, ContiguousFwd, Par, Shape};
 use colmat_traits::{ByRef, ComplexField, Conjugate};
 use core::mem::MaybeUninit;
-use dyn_stack::{MemBuffer, MemStack};
+use dyn_stack::{MemBuffer, MemStack, StackReq};
 use equator::assert;
 pub use gemm::MixedRealGemmToF64;
 use pulp::Simd;
@@ -2147,23 +2147,382 @@ pub fn matmul<
 	);
 }
 
-/// Computes a mixed-precision matrix product with `f64` destination and accumulation.
+/// Destination types and operand pairs supported by [`mixed_matmul`].
 ///
-/// The supported input pairs are exactly `f32 × f32 → f64` and `f32 × f64 → f64`, restricted by the
-/// sealed [`MixedRealGemmToF64`] trait. Other pairs fail at compile time. The existing homogeneous
-/// [`matmul`] API is unchanged.
+/// This sealed trait is implemented by `colmat` for:
 ///
-/// Each `f32` input is converted exactly to `f64` during packing. Every product and partial sum is
-/// computed in `f64`, including across `K` blocks; an `f32` product followed by widening is not
-/// performed. `alpha` is applied in `f64` once per output. `Accum::Replace` computes
+/// * `f64` destination with `f32 × f32` or `f32 × f64`, through [`MixedRealGemmToF64`];
+/// * `c64` destination with `c64 × f64` or `Conjugate<c64> × f64` (the conjugated view of the
+///   complex operand), through `t4a-gemm`'s `gemm_mixed_c64` driver.
+///
+/// Unsupported combinations fail during type checking.
+pub trait MixedGemmDestination<LhsT, RhsT>:
+	mixed_destination_sealed::Sealed<LhsT, RhsT> + Copy + 'static
+{
+}
+
+mod mixed_destination_sealed {
+	use super::{Accum, Par};
+
+	pub trait Sealed<Lhs, Rhs>: Copy + 'static {
+		#[allow(clippy::too_many_arguments)]
+		unsafe fn mixed_gemm_run(
+			dst: *mut Self,
+			dst_cs: isize,
+			dst_rs: isize,
+			m: usize,
+			n: usize,
+			k: usize,
+			accum: crate::Accum,
+			lhs: *const Lhs,
+			lhs_cs: isize,
+			lhs_rs: isize,
+			rhs: *const Rhs,
+			rhs_cs: isize,
+			rhs_rs: isize,
+			alpha: Self,
+			par: crate::Par,
+		);
+	}
+
+	impl<Lhs, Rhs> Sealed<Lhs, Rhs> for f64
+	where
+		(Lhs, Rhs): gemm::MixedRealGemmToF64,
+		Lhs: 'static + Copy + Send + Sync,
+		Rhs: 'static + Copy + Send + Sync,
+	{
+		unsafe fn mixed_gemm_run(
+		dst: *mut f64,
+		dst_cs: isize,
+		dst_rs: isize,
+		m: usize,
+		n: usize,
+		k: usize,
+		accum: Accum,
+		lhs: *const Lhs,
+		lhs_cs: isize,
+		lhs_rs: isize,
+		rhs: *const Rhs,
+		rhs_cs: isize,
+		rhs_rs: isize,
+		alpha: f64,
+		par: Par,
+	) {
+		if m == 0 || n == 0 {
+			return;
+		}
+		if k == 0 {
+			if accum == Accum::Replace {
+				for j in 0..n {
+					for i in 0..m {
+						let out = dst.wrapping_offset(
+							(i as isize).wrapping_mul(dst_rs)
+								.wrapping_add((j as isize).wrapping_mul(dst_cs)),
+						);
+						*out = 0.0;
+					}
+				}
+			}
+			return;
+		}
+		let read_dst = accum != Accum::Replace;
+		let _ = match par {
+			#[cfg(feature = "threadteam")]
+			Par::Team(team) => {
+				crate::utils::team::mixed_gemm_tiled(
+					team,
+					m,
+					n,
+					k,
+					crate::utils::cost::gemm_ns_per_mac::<f64>(),
+					dst,
+					dst_cs,
+					dst_rs,
+					read_dst,
+					lhs,
+					lhs_cs,
+					lhs_rs,
+					rhs,
+					rhs_cs,
+					rhs_rs,
+					alpha,
+				);
+				return;
+			},
+			other => other,
+		};
+		gemm::gemm_mixed(
+			m,
+			n,
+			k,
+			dst,
+			dst_cs,
+			dst_rs,
+			read_dst,
+			lhs,
+			lhs_cs,
+			lhs_rs,
+			rhs,
+			rhs_cs,
+			rhs_rs,
+			if read_dst { 1.0 } else { 0.0 },
+			alpha,
+			gemm::Parallelism::None,
+		);
+		}
+	}
+}
+
+impl<LhsT, RhsT> MixedGemmDestination<LhsT, RhsT> for f64
+where
+	(LhsT, RhsT): MixedRealGemmToF64,
+	LhsT: 'static + Copy + Send + Sync,
+	RhsT: 'static + Copy + Send + Sync,
+{
+}
+
+/// Side of an output tile processed by [`mixed_c64_product`].
+const MIXED_C64_BLOCK: usize = 16;
+
+/// Runs `f` with one packing buffer sized for `req`, reusing this thread's buffer under `std`
+/// (so a warm call allocates nothing) and allocating one per call without `std`. The buffer is
+/// shared by every output tile of one product call.
+fn with_c64_panel<R>(
+	req: StackReq,
+	f: impl FnOnce(&mut [MaybeUninit<u8>]) -> R,
+) -> R {
+	#[cfg(feature = "std")]
+	{
+		use core::cell::RefCell;
+		std::thread_local! {
+			static PANEL: RefCell<Option<(MemBuffer, StackReq)>> =
+				const { RefCell::new(None) };
+		}
+		PANEL.with(|cell| {
+			let Ok(mut slot) = cell.try_borrow_mut() else {
+				let mut buf = MemBuffer::new(req);
+				return f(&mut buf);
+			};
+			let fits = slot.as_ref().is_some_and(|(_, held)| {
+				held.size_bytes() >= req.size_bytes()
+					&& held.align_bytes() >= req.align_bytes()
+			});
+			if !fits {
+				let grown = slot.as_ref().map_or(req, |(_, held)| held.or(req));
+				*slot = None;
+				*slot = Some((MemBuffer::new(grown), grown));
+			}
+			let (buf, _) = slot.as_mut().unwrap();
+			f(buf)
+		})
+	}
+	#[cfg(not(feature = "std"))]
+	{
+		let mut buf = MemBuffer::new(req);
+		f(&mut buf)
+	}
+}
+
+/// `dst = [old_dst] + alpha * (conj^conj_lhs(lhs) * rhs)` for `c64 × f64 → c64`.
+///
+/// `gemm_mixed_c64` promotes the real RHS while packing, computes in `c64`, and reduces depth
+/// blocks in `c64`; it exposes only real scales and no conjugation flag, so the product is formed
+/// in bounded `16 x 16` output tiles into a stack buffer, with one reusable packing buffer for the
+/// whole call, and `alpha` (a `c64`) and conjugation are applied once per output element here. No
+/// whole-matrix conversion is made.
+///
+/// # Safety
+///
+/// `dst`, `lhs` and `rhs` address `m x n`, `m x k` and `k x n` matrices at the given signed
+/// strides; the destination elements are disjoint and do not alias either input.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mixed_c64_product(
+	m: usize,
+	n: usize,
+	k: usize,
+	dst: *mut crate::c64,
+	dst_cs: isize,
+	dst_rs: isize,
+	read_dst: bool,
+	lhs: *const crate::c64,
+	lhs_cs: isize,
+	lhs_rs: isize,
+	rhs: *const f64,
+	rhs_cs: isize,
+	rhs_rs: isize,
+	alpha: crate::c64,
+	conj_lhs: bool,
+) {
+	use crate::c64;
+	core::debug_assert!(m > 0 && n > 0 && k > 0);
+	let zero = c64::new(0.0, 0.0);
+	let req = gemm::gemm_mixed_c64_scratch::<c64, f64>(
+		MIXED_C64_BLOCK,
+		MIXED_C64_BLOCK,
+		k,
+		gemm::Parallelism::None,
+	);
+	let mut product = [zero; MIXED_C64_BLOCK * MIXED_C64_BLOCK];
+	with_c64_panel(req, |buf| {
+		let mut j0 = 0;
+		while j0 < n {
+			let nc = (n - j0).min(MIXED_C64_BLOCK);
+			let mut i0 = 0;
+			while i0 < m {
+				let mc = (m - i0).min(MIXED_C64_BLOCK);
+				let lhs_block = lhs.wrapping_offset((i0 as isize).wrapping_mul(lhs_rs));
+				let rhs_block = rhs.wrapping_offset((j0 as isize).wrapping_mul(rhs_cs));
+				let stack = MemStack::new(buf);
+				gemm::gemm_mixed_c64_with_stack(
+					mc,
+					nc,
+					k,
+					product.as_mut_ptr(),
+					MIXED_C64_BLOCK as isize,
+					1,
+					false,
+					lhs_block,
+					lhs_cs,
+					lhs_rs,
+					rhs_block,
+					rhs_cs,
+					rhs_rs,
+					0.0,
+					1.0,
+					gemm::Parallelism::None,
+					stack,
+				);
+				for jj in 0..nc {
+					for ii in 0..mc {
+						let mut value = product[jj * MIXED_C64_BLOCK + ii];
+						if conj_lhs {
+							value = value.conj();
+						}
+						let contribution = alpha * value;
+						let out = dst.wrapping_offset(
+							((i0 + ii) as isize).wrapping_mul(dst_rs).wrapping_add(
+								((j0 + jj) as isize).wrapping_mul(dst_cs),
+							),
+						);
+						if read_dst {
+							*out += contribution;
+						} else {
+							*out = contribution;
+						}
+					}
+				}
+				i0 += mc;
+			}
+			j0 += nc;
+		}
+	});
+}
+
+macro_rules! impl_mixed_c64_destination {
+	($lhs:ty, $conj:expr) => {
+		impl mixed_destination_sealed::Sealed<$lhs, f64> for crate::c64 {
+			unsafe fn mixed_gemm_run(
+				dst: *mut crate::c64,
+				dst_cs: isize,
+				dst_rs: isize,
+				m: usize,
+				n: usize,
+				k: usize,
+				accum: Accum,
+				lhs: *const $lhs,
+				lhs_cs: isize,
+				lhs_rs: isize,
+				rhs: *const f64,
+				rhs_cs: isize,
+				rhs_rs: isize,
+				alpha: crate::c64,
+				par: Par,
+			) {
+				let conj_lhs: bool = $conj;
+				if m == 0 || n == 0 {
+					return;
+				}
+				if k == 0 {
+					if accum == Accum::Replace {
+						for j in 0..n {
+							for i in 0..m {
+								let out = dst.wrapping_offset(
+									(i as isize).wrapping_mul(dst_rs)
+										.wrapping_add((j as isize).wrapping_mul(dst_cs)),
+								);
+								*out = crate::c64::new(0.0, 0.0);
+							}
+						}
+					}
+					return;
+				}
+				let read_dst = accum != Accum::Replace;
+				let _ = match par {
+					#[cfg(feature = "threadteam")]
+					Par::Team(team) => {
+						crate::utils::team::mixed_c64_gemm_tiled(
+							team,
+							m,
+							n,
+							k,
+							crate::utils::cost::gemm_ns_per_mac::<crate::c64>(),
+							dst,
+							dst_cs,
+							dst_rs,
+							read_dst,
+							lhs.cast(),
+							lhs_cs,
+							lhs_rs,
+							rhs,
+							rhs_cs,
+							rhs_rs,
+							alpha,
+							conj_lhs,
+						);
+						return;
+					},
+					other => other,
+				};
+				mixed_c64_product(
+					m, n, k, dst, dst_cs, dst_rs, read_dst, lhs.cast(), lhs_cs,
+					lhs_rs, rhs, rhs_cs, rhs_rs, alpha, conj_lhs,
+				);
+			}
+		}
+
+		impl MixedGemmDestination<$lhs, f64> for crate::c64 {}
+	};
+}
+
+impl_mixed_c64_destination!(crate::c64, false);
+impl_mixed_c64_destination!(colmat_traits::ComplexConj<f64>, true);
+
+/// Computes a mixed-precision matrix product into the destination's scalar type.
+///
+/// The supported triples are exactly:
+///
+/// * `f32 × f32 → f64`, `f32 × f64 → f64` (destination and accumulation in `f64`);
+/// * `c64 × f64 → c64` (destination and accumulation in `c64`), where the complex operand may be
+///   a conjugated view (`Conjugate<Canonical = c64>`); the real operand is never conjugated.
+///
+/// Other combinations fail at compile time through the sealed [`MixedGemmDestination`] trait.
+/// The existing homogeneous [`matmul`] API is unchanged.
+///
+/// Each input is converted exactly while packing: `f32` to `f64` and `f64` to `c64` as `(x, 0)`.
+/// Every product and partial sum is computed in the destination type (`f64` or `c64`), including
+/// across `K` blocks. `alpha` has the destination type and is applied once per output; for
+/// `c64 × f64 → c64` it is a `c64`, as in [`matmul`]. `Accum::Replace` computes
 /// `dst = alpha * lhs * rhs` without reading old output, and `Accum::Add` computes
 /// `dst = dst + alpha * lhs * rhs`, reading and adding old output exactly once. Empty output
 /// returns without access. Zero depth writes zero for Replace and leaves Add unchanged.
 ///
+/// For explicit turbofish calls, the destination type is the first generic parameter (`f64` for the
+/// real pairs, `c64` for the complex pair).
+///
 /// `K` blocking can change summation order, so results are **not** block-size independent. Bitwise
 /// equality across execution routes or thread counts is not promised. Fused multiply-add and
-/// route-dependent summation order are allowed. Packing uses reusable per-thread `f64` buffers;
-/// no whole-matrix conversion copies or per-combination microkernels are created. `Par::Team`
+/// route-dependent summation order are allowed. Packing uses reusable per-thread buffers; no
+/// whole-matrix conversion copies or per-combination microkernels are created. `Par::Team`
 /// partitions only disjoint output tiles and never splits `K`.
 ///
 /// # Panics
@@ -2184,6 +2543,25 @@ pub fn matmul<
 /// assert_eq!(dst[(0, 0)], f64::from(lhs[(0, 0)]).powi(2));
 /// ```
 ///
+/// A complex matrix times a real one into `c64`, with the complex operand conjugated:
+///
+/// ```
+/// use colmat::linalg::matmul::mixed_matmul;
+/// use colmat::{Accum, Mat, Par, c64};
+/// let lhs = Mat::from_fn(1, 1, |_, _| c64::new(1.0, 2.0));
+/// let rhs = Mat::from_fn(1, 1, |_, _| 3.0_f64);
+/// let mut dst = Mat::<c64>::zeros(1, 1);
+/// mixed_matmul(
+///     &mut dst,
+///     Accum::Replace,
+///     lhs.as_ref().conjugate(),
+///     &rhs,
+///     c64::new(1.0, 0.0),
+///     Par::Seq,
+/// );
+/// assert_eq!(dst[(0, 0)], c64::new(3.0, -6.0));
+/// ```
+///
 /// An unsupported left-operand precision is rejected during type checking:
 ///
 /// ```compile_fail
@@ -2195,7 +2573,7 @@ pub fn matmul<
 /// mixed_matmul(&mut dst, Accum::Replace, &lhs, &rhs, 1.0, Par::Seq);
 /// ```
 ///
-/// Complex input is outside the first slice as well:
+/// A complex left operand needs a complex destination:
 ///
 /// ```compile_fail
 /// use colmat::linalg::matmul::mixed_matmul;
@@ -2205,24 +2583,34 @@ pub fn matmul<
 /// let mut dst = Mat::<f64>::zeros(2, 4);
 /// mixed_matmul(&mut dst, Accum::Replace, &lhs, &rhs, 1.0, Par::Seq);
 /// ```
+///
+/// The mirror pair `f64 × c64 → c64` is not supported:
+///
+/// ```compile_fail
+/// use colmat::linalg::matmul::mixed_matmul;
+/// use colmat::{Accum, Mat, Par, c64};
+/// let lhs = Mat::<f64>::zeros(2, 3);
+/// let rhs = Mat::<c64>::zeros(3, 4);
+/// let mut dst = Mat::<c64>::zeros(2, 4);
+/// mixed_matmul(&mut dst, Accum::Replace, &lhs, &rhs, c64::new(1.0, 0.0), Par::Seq);
+/// ```
 #[track_caller]
 #[inline]
 pub fn mixed_matmul<
+	DstT: MixedGemmDestination<LhsT, RhsT>,
 	LhsT: 'static + Copy + Send + Sync,
 	RhsT: 'static + Copy + Send + Sync,
 	M: Shape,
 	N: Shape,
 	K: Shape,
 >(
-	mut dst: impl AsMatMut<T = f64, Rows = M, Cols = N>,
-	beta: Accum,
+	mut dst: impl AsMatMut<T = DstT, Rows = M, Cols = N>,
+	accum: Accum,
 	lhs: impl AsMatRef<T = LhsT, Rows = M, Cols = K>,
 	rhs: impl AsMatRef<T = RhsT, Rows = K, Cols = N>,
-	alpha: f64,
+	alpha: DstT,
 	par: Par,
-) where
-	(LhsT, RhsT): MixedRealGemmToF64,
-{
+) {
 	let dst = dst.as_mat_mut();
 	let lhs = lhs.as_mat_ref();
 	let rhs = rhs.as_mat_ref();
@@ -2234,63 +2622,19 @@ pub fn mixed_matmul<
 		rhs.nrows(),
 		rhs.ncols(),
 	);
-	let mut dst = dst;
 	let m = dst.nrows().unbound();
 	let n = dst.ncols().unbound();
 	let k = lhs.ncols().unbound();
-	if m == 0 || n == 0 {
-		return;
-	}
-	if k == 0 {
-		if beta == Accum::Replace {
-			dst.fill(zero());
-		}
-		return;
-	}
-	let read_dst = beta != Accum::Replace;
+	let (dst_cs, dst_rs) = (dst.col_stride(), dst.row_stride());
+	let (lhs_cs, lhs_rs) = (lhs.col_stride(), lhs.row_stride());
+	let (rhs_cs, rhs_rs) = (rhs.col_stride(), rhs.row_stride());
+	let dst_ptr = dst.as_ptr_mut();
+	let lhs_ptr = lhs.as_ptr();
+	let rhs_ptr = rhs.as_ptr();
 	unsafe {
-		let _ = match par {
-			#[cfg(feature = "threadteam")]
-			Par::Team(team) => {
-				crate::utils::team::mixed_gemm_tiled(
-					team,
-					m,
-					n,
-					k,
-					crate::utils::cost::gemm_ns_per_mac::<f64>(),
-					dst.as_ptr_mut(),
-					dst.col_stride(),
-					dst.row_stride(),
-					read_dst,
-					lhs.as_ptr(),
-					lhs.col_stride(),
-					lhs.row_stride(),
-					rhs.as_ptr(),
-					rhs.col_stride(),
-					rhs.row_stride(),
-					alpha,
-				);
-				return;
-			},
-			other => other,
-		};
-		gemm::gemm_mixed(
-			m,
-			n,
-			k,
-			dst.as_ptr_mut(),
-			dst.col_stride(),
-			dst.row_stride(),
-			read_dst,
-			lhs.as_ptr(),
-			lhs.col_stride(),
-			lhs.row_stride(),
-			rhs.as_ptr(),
-			rhs.col_stride(),
-			rhs.row_stride(),
-			if read_dst { 1.0 } else { 0.0 },
-			alpha,
-			gemm::Parallelism::None,
+		<DstT as mixed_destination_sealed::Sealed<LhsT, RhsT>>::mixed_gemm_run(
+			dst_ptr, dst_cs, dst_rs, m, n, k, accum, lhs_ptr, lhs_cs, lhs_rs,
+			rhs_ptr, rhs_cs, rhs_rs, alpha, par,
 		);
 	}
 }
