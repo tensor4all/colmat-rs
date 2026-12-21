@@ -47,7 +47,7 @@ if sign == 1 && small_or_negative {
 
 ## How the fork fixed it
 
-`simd_cholesky_row_batch` and `cholesky_fallback` now increment `count` at both replacement sites (`faer/src/linalg/cholesky/ldlt/factor.rs`, commit `5ec74509`, tensor4all/colmat-rs#422 for #421), as upstream faer PR #344 does. The factor values are unchanged. A regression test, `faer/tests/ldlt_dynamic_regularization_count.rs`, covers the signed and unsigned cases in the fallback leaf.
+`simd_cholesky_row_batch` and `cholesky_fallback` now increment `count` at both replacement sites (`faer/src/linalg/cholesky/ldlt/factor.rs`, commit `5ec74509`, tensor4all/colmat-rs#422 for #421), as upstream faer PR #344 does. The factor values are unchanged. The integration test `faer/tests/ldlt_dynamic_regularization_count.rs` covers the signed and unsigned cases on the SIMD leaf. The fallback leaf is covered by the in-module test `test_ldlt_regularization_count` in `faer/src/linalg/cholesky/ldlt/factor.rs`, which calls `cholesky_fallback` directly.
 
 ## Affected versions
 
