@@ -869,17 +869,13 @@ pub mod simplicial {
 			match kind {
 				FactorizationKind::Llt => {
 					if !(d > zero::<T::Real>()) {
-						return Err(LltError::NonPositivePivot {
-							index: *k + 1,
-						});
+						return Err(LltError::NonPositivePivot { index: *k });
 					}
 					L_values[k_start] = d.sqrt().to_cplx();
 				},
 				FactorizationKind::Ldlt => {
 					if d == zero::<T::Real>() || !d.is_finite() {
-						return Err(LltError::NonPositivePivot {
-							index: *k + 1,
-						});
+						return Err(LltError::NonPositivePivot { index: *k });
 					}
 					L_values[k_start] = d.to_cplx();
 				},
@@ -1003,17 +999,13 @@ pub mod simplicial {
 			match kind {
 				FactorizationKind::Llt => {
 					if !(d > zero::<T::Real>()) {
-						return Err(LltError::NonPositivePivot {
-							index: *k + 1,
-						});
+						return Err(LltError::NonPositivePivot { index: *k });
 					}
 					L_values[k_start] = d.sqrt().to_cplx();
 				},
 				FactorizationKind::Ldlt => {
 					if d == zero::<T::Real>() || !d.is_finite() {
-						return Err(LltError::NonPositivePivot {
-							index: *k + 1,
-						});
+						return Err(LltError::NonPositivePivot { index: *k });
 					}
 					L_values[k_start] = d.to_cplx();
 				},
