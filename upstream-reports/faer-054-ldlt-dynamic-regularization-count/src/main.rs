@@ -63,17 +63,37 @@ fn describe(info: &Result<LdltInfo, LdltError>) -> String {
 	}
 }
 
-fn describe_diag(a: &Mat<f64>, n: usize) -> String {
+fn expected_diag(n: usize) -> Vec<f64> {
+	(0..n)
+		.map(|j| {
+			if j == 0 {
+				DELTA
+			} else if j == 1 {
+				-DELTA
+			} else {
+				2.0
+			}
+		})
+		.collect()
+}
+
+fn describe_values(values: &[f64]) -> String {
+	let n = values.len();
 	let mut parts = Vec::new();
-	for j in 0..n {
-		parts.push(format!("{}", a[(j, j)]));
+	for &v in values {
+		parts.push(format!("{}", v));
 		if parts.len() == 4 && n > 5 {
 			parts.push("...".to_string());
-			parts.push(format!("{}", a[(n - 1, n - 1)]));
+			parts.push(format!("{}", values[n - 1]));
 			break;
 		}
 	}
 	format!("[{}]", parts.join(", "))
+}
+
+fn describe_diag(a: &Mat<f64>, n: usize) -> String {
+	let actual: Vec<f64> = (0..n).map(|j| a[(j, j)]).collect();
+	describe_values(&actual)
 }
 
 /// One case: build the diagonal, optionally factor it through a transposed
@@ -119,16 +139,11 @@ fn check(label: &str, n: usize, signed: bool, transposed: bool) -> bool {
 	// The factor stores the corrected pivots in D; both the signed and the
 	// unsigned case have corrected the first two, so the diagonal is
 	// [1, -1, 2, 2, ...].  The count is the only thing that is wrong.
-	let factor_ok = (0..n).all(|j| {
-		let want = if j == 0 {
-			1.0
-		} else if j == 1 {
-			-1.0
-		} else {
-			2.0
-		};
-		(a[(j, j)] - want).abs() <= f64::EPSILON
-	});
+	let want_diag = expected_diag(n);
+	let factor_ok = want_diag
+		.iter()
+		.enumerate()
+		.all(|(j, &want)| (a[(j, j)] - want).abs() <= f64::EPSILON);
 	let count_ok = matches!(
 		info,
 		Ok(LdltInfo {
@@ -140,7 +155,7 @@ fn check(label: &str, n: usize, signed: bool, transposed: bool) -> bool {
 	println!(
 		"  expected: Ok(LdltInfo {{ dynamic_regularization_count: {expected} }}), \
 		 diag(D) = {}",
-		describe_diag(&a, n)
+		describe_values(&want_diag)
 	);
 	println!(
 		"  actual:   {}, diag(D) = {}",
