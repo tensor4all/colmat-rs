@@ -9,7 +9,7 @@ use linalg::matmul::{self, dot};
 #[derive(Copy, Clone, Debug)]
 pub struct TridiagParams {
 	/// floor of the parallel regions: [`ParThreshold::Derived`] (the default) runs a step in
-	/// parallel when its serial time pays for one section; [`ParThreshold::Fixed`] counts
+	/// parallel when its serial time pays for two sections; [`ParThreshold::Fixed`] counts
 	/// elements `rem*rem/2` of the triangle
 	pub par_threshold: ParThreshold,
 	#[doc(hidden)]
@@ -485,9 +485,8 @@ pub fn tridiag_in_place<T: ComplexField>(
 									|(mut y, z_rows)| {
 										for col in 0..nthreads {
 											let z_col = z_rows.col(col);
-											z!(y.rb_mut(), z_col).for_each(
-												|uz!(y, z)| *y += z,
-											);
+											z!(y.rb_mut(), z_col)
+												.for_each(|uz!(y, z)| *y += z);
 										}
 									},
 								);

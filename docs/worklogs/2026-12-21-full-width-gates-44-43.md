@@ -29,6 +29,10 @@
 - `cargo test -p colmat --lib` for the touched modules (`utils::team::tests`, `linalg::matmul`,
   `linalg::evd::tridiag`, `linalg::householder`) and the `team_of_one` integration test pass
   locally; `--no-default-features` compiles.
+- The section bound follows the depth blocks of the locked x86 kernel (`2 * ceil(k / 512)`).
+  Its spatial leaf blocks at very large shapes (beyond the per-depth-block L3 chunk) can open
+  additional fork sections; that residual is not counted here and does not change the paying
+  decision for those shapes, whose serial work is far above the gate floor.
 - No timing measurement was taken here: the quiet-host acceptance cells (`#44`: `llt`/`ldlt`
   f64/c64 n = 128/256/512 and triangular product n = k = 64/128 at 1/8/16/32/64T; `#43`: `eigh` /
   `tridiag_in_place` n = 512..4096 and `matvec_colmajor` n x n / 100000 x 256 at 1/8/16/32/64T,
