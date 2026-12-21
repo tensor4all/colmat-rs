@@ -77,8 +77,8 @@ pub fn spicy_matmul<I: Index, T: ComplexField>(
 		return;
 	}
 	// One section; the unit is a multiply-add at the GEMM rate of the dtype. A team token
-	// that can run the x86 kernel decides below, with the kernel's own two sections per depth
-	// block and the width the gate chooses; the one-section gate at the full degree is applied
+	// that can run the x86 kernel decides below, with the kernel's own fork sections and the
+	// width the gate chooses; the one-section gate at the full degree is applied
 	// to it only where there is no kernel (`team_gate_pending`).
 	let units = (nrows * ncols).saturating_mul(depth);
 	#[cfg(feature = "threadteam")]
@@ -239,7 +239,7 @@ pub fn spicy_matmul<I: Index, T: ComplexField>(
 				};
 			}
 			// a `Team` token runs the kernel on its own members (`Fork` of the team), gated by the
-			// kernel's two sections per depth block at the width the gate chooses; below the gate
+			// kernel's fork sections (`grid_sections`) at the width the gate chooses; below the gate
 			// the kernel runs on the calling thread. It never hands its size to a team.
 			#[cfg(feature = "threadteam")]
 			if let Par::Team(team) = par {
@@ -253,8 +253,15 @@ pub fn spicy_matmul<I: Index, T: ComplexField>(
 					macs,
 					crate::utils::cost::rate::gemm_mac().of::<T>(),
 				);
+				let sections = crate::utils::team::kernel::grid_sections::<T>(
+					nrows,
+					ncols,
+					depth,
+					C.row_stride(),
+					C.col_stride(),
+				);
 				match crate::utils::team::kernel::kernel_width(
-					&team, estimate, depth,
+					&team, estimate, sections,
 				) {
 					Some(width) => crate::utils::team::kernel::with_fork(
 						team,

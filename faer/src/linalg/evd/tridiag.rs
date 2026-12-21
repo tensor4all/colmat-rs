@@ -767,6 +767,16 @@ mod tests {
 				);
 			}
 		}
-		let _ = (got_h, want_h);
+		for j in 0..n - 1 {
+			for i in 0..b {
+				// the last reflector is trivial: its factor is infinite
+				assert!(
+					got_h[(i, j)] == want_h[(i, j)]
+						|| (got_h[(i, j)] - want_h[(i, j)]).abs()
+						<= 1e-10 * (1.0 + want_h[(i, j)].abs()),
+					"H[{i}, {j}]"
+				);
+			}
+		}
 	}
 }

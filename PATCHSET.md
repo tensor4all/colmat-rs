@@ -5,8 +5,9 @@ upstream `faer`.
 
 ## Pending: full-width cost gates and parallel partial reductions (#44, #43)
 
-- **EXPERIMENT (not measured)**: the x86 GEMM kernel gate charges two sections per 512-deep depth
-  block (`kernel_width`), the x86 triangular product's non-team route goes through that gate, and
+- **EXPERIMENT (not measured)**: the x86 GEMM kernel gate charges the sections each route opens
+  (per 512-deep depth block one, two when the destination is tall; one for the equal-area lower
+  product), the x86 triangular product's non-team route goes through that gate, and
   the partial reductions of `tridiag_in_place`, `matvec_colmajor` (row split when rows fill the
   width) and the compact-WY deep branch are parallel, with their gates counting both sections.
   The sparse-sparse workspace is already sized to the dispatched width (#367). Quiet-host

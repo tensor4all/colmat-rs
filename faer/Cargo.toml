@@ -69,6 +69,9 @@ nano-gemm = { version = "0.2.2", default-features = false }
 # (#32), which packed products (including column-major one-column `matmul_uninit_imp`) left dirty
 # on Zen 5 (tensor4all/tenferro-rs#3042).
 t4a-private-gemm-x86 = { version = "0.1.33", default-features = false, optional = true }
+# The cache sizes the x86 kernel's blocking depends on (`utils::team::kernel::grid_sections`);
+# the same source and revision as `gemm`, which already depends on it.
+gemm-common = { package = "t4a-gemm-common", git = "https://github.com/tensor4all/t4a-gemm.git", rev = "6ce0eafc300746cdc75ce7e5da167605715491fd", default-features = false }
 
 [features]
 default = [

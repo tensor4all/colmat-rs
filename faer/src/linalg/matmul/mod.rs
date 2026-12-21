@@ -2930,6 +2930,81 @@ mod tests {
 		assert!(sections > 0, "{st:?}");
 	}
 
+	/// A deep product with a small lower-triangular output is charged the one section its
+	/// equal-area route opens, not two per 512 of depth, and dispatches (colmat-rs#44).
+	#[cfg(all(feature = "threadteam", target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn deep_lower_product_with_a_small_output_dispatches() {
+		use crate::utils::team::stats;
+		if crate::utils::team::kernel::available::<f64>().is_none() {
+			return;
+		}
+		let _gate = crate::utils::team::team_turn();
+		let (n, k) = (16usize, 1usize << 16);
+		let a = Mat::<f64>::from_fn(n, k, |i, j| {
+			((i + 3 * j) % 11) as f64 - 5.0
+		});
+		let b = Mat::<f64>::from_fn(k, n, |i, j| {
+			((5 * i + j) % 7) as f64 - 3.0
+		});
+		let run = |mut par: Par| {
+			let mut c = Mat::<f64>::zeros(n, n);
+			crate::linalg::matmul::triangular::matmul(
+				c.as_mut(),
+				BlockStructure::TriangularLower,
+				Accum::Replace,
+				a.as_ref(),
+				BlockStructure::Rectangular,
+				b.as_ref(),
+				BlockStructure::Rectangular,
+				1.0,
+				par.reborrow(),
+			);
+			c
+		};
+		let want = run(Par::Seq);
+		let (got, st) = crate::team::with_team(4, |mut par| {
+			stats::enable(true);
+			let _ = stats::take();
+			let got = run(par.reborrow());
+			stats::enable(false);
+			(got, stats::take())
+		});
+		// integer data: every partial sum is exact
+		assert_eq!(got, want);
+		assert_eq!(st.gemm_lower_by_area, 1, "{st:?}");
+	}
+
+	/// With fewer rows than participants the column-major product splits the columns when there
+	/// are several, and stays on the caller when `K == 1` (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_with_fewer_rows_than_width_matches_sequential() {
+		let _gate = crate::utils::team::team_turn();
+		for k in [1usize, 1 << 18] {
+			let m = 3usize;
+			let lhs = Mat::<f64>::from_fn(m, k, |i, j| {
+				((i + 3 * j) % 17) as f64 - 8.0
+			});
+			let rhs = Mat::<f64>::from_fn(k, 1, |j, _| (j % 5) as f64 - 2.0);
+			let run = |mut par: Par| {
+				let mut dst = Mat::<f64>::from_fn(m, 1, |i, _| i as f64);
+				matmul(
+					dst.as_mut(),
+					Accum::Add,
+					lhs.as_ref(),
+					rhs.as_ref(),
+					2.0,
+					par.reborrow(),
+				);
+				dst
+			};
+			let want = run(Par::Seq);
+			let got = crate::team::with_team(8, |mut par| run(par.reborrow()));
+			assert_eq!(got, want, "K = {k}");
+		}
+	}
+
 	/// Below the flop floor `matmul` runs the sequential kernel whatever budget
 	/// the caller passes, above it the team splits the product into tiles, and above
 	/// `cost::TILED_CEILING` it hands it to the kernel's own job grid: all three must compute

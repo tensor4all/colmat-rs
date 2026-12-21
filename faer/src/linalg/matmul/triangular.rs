@@ -782,7 +782,7 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 ) {
 	// On x86_64 the `private_gemm_x86` kernel does the product into the triangle. A `Team` token
 	// cuts it into equal-area column ranges (or runs the kernel's own `Fork` when `LOWER_SPLIT`
-	// requests it); every token goes through the two-section-per-depth-block gate and a token that
+	// requests it); every token goes through a section-count gate and a token that
 	// does not pay runs on the caller. Without the x86 kernel (other targets, other dtypes)
 	// a `Team` token cuts the triangle into the same equal-area column ranges in one flat section,
 	// with each participant computing its diagonal lower triangle and strict-lower rectangle
@@ -859,23 +859,34 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 						.saturating_mul(dst.ncols())
 						.saturating_mul(lhs.ncols())
 						/ 2;
-					let estimate = crate::utils::cost::serial_time(
-						macs,
-						crate::utils::cost::rate::gemm_mac().of::<T>(),
-					);
 					#[cfg(feature = "threadteam")]
 					if let Par::Team(team) = par {
+						let estimate = crate::utils::cost::serial_time(
+							macs,
+							crate::utils::cost::rate::gemm_mac().of::<T>(),
+						);
+						// by area: one flat section whatever the depth, each part a
+						// one-thread kernel call; otherwise the kernel's own forks
+						let sections = if lower_by_area() {
+							1
+						} else {
+							crate::utils::team::kernel::grid_sections::<T>(
+								dst.nrows(),
+								dst.ncols(),
+								lhs.ncols(),
+								dst.row_stride(),
+								dst.col_stride(),
+							)
+						};
 						match crate::utils::team::kernel::kernel_width(
-							&team,
-							estimate,
-							lhs.ncols(),
+							&team, estimate, sections,
 						) {
 							Some(width) if lower_by_area() => {
 								// The triangle in `width` column ranges of
 								// equal area, one per participant, each
 								// a sequential kernel call on its trapezoid
 								// (OpenBLAS `syrk_thread`). One section instead
-								// of the kernel's two per cache block,
+								// of the kernel's forks per depth block,
 								// and no participant idles on the tiles the
 								// triangle leaves out.
 								let (m, n, k) =

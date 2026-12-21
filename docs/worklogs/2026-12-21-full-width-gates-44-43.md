@@ -2,12 +2,13 @@
 
 ## Decisions
 
-- **GEMM kernel sections follow the depth blocks.** `utils::team::kernel::kernel_width` takes the
-  product depth and charges `2 * ceil(depth / 512)` sections, the two fork sections (packing and job
-  queue) of each `DEPTH_BLOCK` of `t4a-private-gemm-x86`, instead of a flat two. The x86 triangular
-  product's non-team route now asks the same two-section gate as `matmul_imp`; its `Par::Team`
-  route already used `kernel_width`. The `K == 1` rank update was already on `cost::par_width` on
-  main (`#417`).
+- **GEMM kernel sections follow the route.** `kernel_width` takes the section count. The kernel's
+  job grid (`grid_sections`) forks once per `DEPTH_BLOCK` for the job queue, and once more to pack
+  the right-hand side only when the destination is tall (`m >= 3n/2` and `m` at least the L3 row
+  block), at least two in total. The equal-area lower-triangular route opens one flat section at
+  any depth. The x86 triangular product's non-team route asks a two-section gate. The `K == 1`
+  rank update was already on `cost::par_width` on main (`#417`). The counts come from reading
+  `t4a-private-gemm-x86` 0.1.33, not from a measurement.
 - **`matvec_colmajor` splits rows when the destination can fill the width.** Each participant owns
   its output rows and walks the `K` columns in order, with no partial buffer and no reduction. The
   column split remains only when `rows < width`, capped at `min(width, K)` so `K == 1` never
@@ -24,15 +25,13 @@
 
 - Focused tests cover: a small lower-triangular product on a team opening no section; a large
   `K == 1` column-major matvec matching `Par::Seq` and allocating nothing on a fresh thread;
-  the parallel tridiagonal reduction matching `Par::Seq`; the `kernel_width` section count for a
-  depth crossing one 512 block; the compact-WY upgrade and the sparse workspace tests.
+  the parallel tridiagonal reduction matching `Par::Seq`; the section count with and without rhs
+  packing and a deep, small lower-triangular product dispatching (x86_64); the compact-WY upgrade and the sparse workspace tests.
 - `cargo test -p colmat --lib` for the touched modules (`utils::team::tests`, `linalg::matmul`,
   `linalg::evd::tridiag`, `linalg::householder`) and the `team_of_one` integration test pass
   locally; `--no-default-features` compiles.
-- The section bound follows the depth blocks of the locked x86 kernel (`2 * ceil(k / 512)`).
-  Its spatial leaf blocks at very large shapes (beyond the per-depth-block L3 chunk) can open
-  additional fork sections; that residual is not counted here and does not change the paying
-  decision for those shapes, whose serial work is far above the gate floor.
+- The section count does not include the extra forks of the kernel's spatial leaf blocks at very
+  large shapes. L3 is read through `gemm-common`, with the floors the kernel applies.
 - No timing measurement was taken here: the quiet-host acceptance cells (`#44`: `llt`/`ldlt`
   f64/c64 n = 128/256/512 and triangular product n = k = 64/128 at 1/8/16/32/64T; `#43`: `eigh` /
   `tridiag_in_place` n = 512..4096 and `matvec_colmajor` n x n / 100000 x 256 at 1/8/16/32/64T,

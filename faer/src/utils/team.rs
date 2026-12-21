@@ -558,25 +558,67 @@ pub(crate) mod kernel {
 		}
 	}
 
-	/// The depth block of the x86 kernel: `t4a-private-gemm-x86`'s `DEPTH_BLOCK` (`512`). Each
-	/// block calls the fork twice (packing the right-hand side, then the job queue), so a
-	/// product of depth `k` opens `2 * ceil(k / 512)` sections, at least two.
+	/// The depth block of the x86 kernel: `t4a-private-gemm-x86`'s `DEPTH_BLOCK` (`512`).
 	const DEPTH_BLOCK: usize = 512;
 
-	/// The width at which `team` runs a product of serial time `estimate` and depth `depth`
-	/// through the kernel, or `None` (run sequentially on the caller) when no width pays. The
-	/// kernel forks twice per depth block (packing, then the job queue): the paying width with
-	/// the lowest predicted parallel cost for `2 * ceil(depth / DEPTH_BLOCK)` sections.
+	/// The fork sections of the kernel's job grid (`gemm_with`) for an `m x n` destination of
+	/// strides `rs`, `cs`, depth `k` and scalar `E`: per depth block one for the job queue, and
+	/// one more for packing the right-hand side only when the destination is tall, at least two
+	/// in total. The kernel's spatial leaf blocks at very large shapes are not counted.
+	pub(crate) fn grid_sections<E>(
+		m: usize,
+		n: usize,
+		k: usize,
+		rs: isize,
+		cs: isize,
+	) -> u32 {
+		// the kernel transposes the product so that the destination's rows are the closer ones
+		let (m, n) = if rs.unsigned_abs() > cs.unsigned_abs() {
+			(n, m)
+		} else {
+			(m, n)
+		};
+		sections_for(m, n, k, core::mem::size_of::<E>(), l3_bytes())
+	}
+
+	/// [`grid_sections`] of a column-oriented destination on a host with `l3` bytes of L3.
+	pub(super) fn sections_for(
+		m: usize,
+		n: usize,
+		k: usize,
+		sizeof: usize,
+		l3: usize,
+	) -> u32 {
+		// the kernel's own `tall`, the condition under which it packs the rhs on the fork
+		let f = k.min(DEPTH_BLOCK).div_ceil(64).max(1);
+		let tall = m >= n.saturating_mul(3) / 2 && m >= l3 / sizeof / 64 / f;
+		let per_block = if tall { 2 } else { 1 };
+		u32::try_from(k.div_ceil(DEPTH_BLOCK))
+			.unwrap_or(u32::MAX)
+			.saturating_mul(per_block)
+			.max(2)
+	}
+
+	/// The L3 size the kernel blocks with: the detected sizes under the floors the kernel
+	/// applies to them.
+	fn l3_bytes() -> usize {
+		let info = *gemm_common::cache::CACHE_INFO;
+		let l1 = info[0].cache_bytes.max(32 * 1024);
+		let l2 = info[1].cache_bytes.max(256 * 1024).max(l1.saturating_mul(4));
+		info[2]
+			.cache_bytes
+			.max(2 * 1024 * 1024)
+			.max(l2.saturating_mul(4))
+	}
+
+	/// The width at which `team` runs a product of serial time `estimate` through a kernel
+	/// route that opens `sections` team sections, or `None` (run sequentially on the caller)
+	/// when no width pays: the paying width with the lowest predicted parallel cost.
 	pub(crate) fn kernel_width(
 		team: &TeamExec<'_>,
 		estimate: Duration,
-		depth: usize,
+		sections: u32,
 	) -> Option<usize> {
-		let blocks = depth.div_ceil(DEPTH_BLOCK).max(1);
-		let sections = u32::try_from(blocks)
-			.unwrap_or(u32::MAX)
-			.saturating_mul(2)
-			.max(2);
 		// the paying width with the lowest predicted parallel cost (`cost::par_width_team`)
 		match crate::utils::cost::par_width_team(
 			team,
@@ -678,8 +720,8 @@ fn job_tables<R>(
 /// into one tile per member, each a sequential kernel call ([`tile_split`], [`run_tiles`], one
 /// section); a longer one with a taller destination is handed to the kernel whole, which packs
 /// the shared panels once per depth block and runs its own job queue ([`kernel::with_fork`],
-/// width from the gate [`kernel::kernel_width`], two sections per depth block). The route decision
-/// lives in
+/// width from the gate [`kernel::kernel_width`], sections from [`kernel::grid_sections`]). The route
+/// decision lives in
 /// [`gemm_tile_route`](crate::utils::cost::gemm_tile_route). Below both gates the same kernel
 /// runs on the calling thread. Other targets and dtypes take [`gemm_tiled`].
 ///
@@ -796,7 +838,8 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 				return;
 			}
 		}
-		match kernel::kernel_width(&team, estimate, k) {
+		let sections = kernel::grid_sections::<E>(m, n, k, dst_rs, dst_cs);
+		match kernel::kernel_width(&team, estimate, sections) {
 			Some(width) => {
 				kernel::with_fork(team, width, |fork| call(Some(fork)))
 			},
@@ -1412,12 +1455,12 @@ mod tests {
 			.expect("an idle pool");
 		let mut exec = team.exec(6);
 		exec.team(|team| {
-			assert_eq!(kernel::kernel_width(&team, us(13), 64), Some(2));
-			assert_eq!(kernel::kernel_width(&team, us(11), 64), None);
-			// Two depth blocks open four sections: the same 13 us no longer pays at
+			assert_eq!(kernel::kernel_width(&team, us(13), 2), Some(2));
+			assert_eq!(kernel::kernel_width(&team, us(11), 2), None);
+			// Four sections: the same 13 us no longer pays at
 			// width 2 (3 * 4 * 2 us = 24 us), while 30 us does.
-			assert_eq!(kernel::kernel_width(&team, us(13), 513), None);
-			assert_eq!(kernel::kernel_width(&team, us(30), 513), Some(2));
+			assert_eq!(kernel::kernel_width(&team, us(13), 4), None);
+			assert_eq!(kernel::kernel_width(&team, us(30), 4), Some(2));
 			let par = Par::Team(team);
 			assert!(crate::utils::cost::par_can_pay_time(&par, us(6), 1));
 			assert!(!crate::utils::cost::par_can_pay_time(&par, us(5), 1));
@@ -1447,8 +1490,8 @@ mod tests {
 			.expect("an idle pool");
 		let mut exec = team.exec(6);
 		exec.team(|team| {
-			assert_eq!(kernel::kernel_width(&team, us(7), 64), Some(6));
-			assert_eq!(kernel::kernel_width(&team, us(5), 64), None);
+			assert_eq!(kernel::kernel_width(&team, us(7), 2), Some(6));
+			assert_eq!(kernel::kernel_width(&team, us(5), 2), None);
 		})
 		.expect("a team token");
 	}
@@ -3565,6 +3608,17 @@ mod tests {
 			check::<f64>(&mut par, 1.0, |x| x, |w, g| (w - g).abs(), false)
 		});
 		assert!(st.gemm_tiled >= 2 && st.gemm_below_floor == 0, "{st:?}");
+	}
+
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn kernel_sections_count_the_rhs_packing_only_when_tall() {
+		let l3 = 32 << 20;
+		// 2048 deep: four depth blocks; 8192 rows of f64 fill the tall threshold
+		assert_eq!(kernel::sections_for(64, 64, 2048, 8, l3), 4);
+		assert_eq!(kernel::sections_for(8192, 64, 2048, 8, l3), 8);
+		assert_eq!(kernel::sections_for(8191, 64, 2048, 8, l3), 4);
+		assert_eq!(kernel::sections_for(64, 64, 64, 8, l3), 2);
 	}
 
 	/// Records the thread of every participant of the fork it wraps.
