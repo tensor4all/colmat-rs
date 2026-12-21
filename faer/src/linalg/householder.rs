@@ -270,8 +270,8 @@ fn upgrade_impl<T: ComplexField>(
 	// split either. Two of the three conditions are shapes, not costs, and stay as such: the
 	// reduction must be deep against its `n x n` output (`2 * n`, else the partials are not
 	// small against the basis) and give every thread at least four rows (`4 * threads`). The
-	// third is the cost rule: `deep_rows * n * n` multiply-adds at the GEMM rate must pay for one
-	// section.
+	// third is the cost rule: `deep_rows * n * n` multiply-adds at the GEMM rate must pay for the
+	// two sections of the split (the row-split product and the reduction of its partials).
 	// The width is the widest that pays, with at least four rows per participant; a narrower
 	// width than the token's reruns this call on a sub-team of that width, where the same
 	// decision then takes the whole sub-team.
@@ -283,7 +283,7 @@ fn upgrade_impl<T: ComplexField>(
 			&par,
 			deep_rows.saturating_mul(n).saturating_mul(n),
 			crate::utils::cost::rate::gemm_mac(),
-			1,
+			2,
 			deep_rows / 4,
 		)
 	} else {
@@ -375,7 +375,7 @@ fn upgrade_impl<T: ComplexField>(
 				&par,
 				rows.saturating_mul(n).saturating_mul(n),
 				crate::utils::cost::rate::gemm_mac(),
-				1,
+				2,
 				rows / 4,
 			)
 		} else {
@@ -432,46 +432,67 @@ fn upgrade_impl<T: ComplexField>(
 					},
 				};
 				let source = basis_bot;
-				crate::utils::thread::with_width(par, threads, |par| {
-					crate::utils::thread::for_each(
-						par,
-						n_chunks,
-						partials.par_chunks_mut(n * n).enumerate(),
-						|(index, part)| {
-							let (lo, len) =
-								crate::utils::thread::par_split_indices(
-									rows, index, n_chunks,
+				crate::utils::thread::with_width(
+					par,
+					threads,
+					|mut par| {
+						crate::utils::thread::for_each(
+							par.reborrow(),
+							n_chunks,
+							partials.par_chunks_mut(n * n).enumerate(),
+							|(index, part)| {
+								let (lo, len) =
+									crate::utils::thread::par_split_indices(
+										rows, index, n_chunks,
+									);
+								let hi = lo + len;
+								let mut part =
+									MatMut::from_column_major_slice_mut(
+										part, n, n,
+									);
+								matmul_with_conj(
+									part.rb_mut(),
+									Accum::Replace,
+									source.subrows(lo, hi - lo).transpose(),
+									Conj::Yes,
+									source.subrows(lo, hi - lo),
+									Conj::No,
+									one(),
+									Par::Seq,
 								);
-							let hi = lo + len;
-							let mut part =
-								MatMut::from_column_major_slice_mut(part, n, n);
-							matmul_with_conj(
-								part.rb_mut(),
-								Accum::Replace,
-								source.subrows(lo, hi - lo).transpose(),
-								Conj::Yes,
-								source.subrows(lo, hi - lo),
-								Conj::No,
-								one(),
-								Par::Seq,
-							);
-						},
-					)
-				});
-				for index in 0..n_chunks {
-					let part = MatRef::from_column_major_slice(
-						&partials[index * n * n..(index + 1) * n * n],
-						n,
-						n,
-					);
-					for col in 0..n {
-						for row in 0..col {
-							householder_factor[(row, col)] =
-								householder_factor[(row, col)].clone()
-									+ part[(row, col)].clone();
-						}
-					}
-				}
+							},
+						);
+						// Reduce the per-chunk partials in parallel over columns of the
+						// strict upper triangle. Each column's entries are independent, and
+						// each entry adds the chunks in the same order as the sequential
+						// loop, so the result is bitwise the same.
+						let parts: &[T] = &partials[..];
+						let factor = householder_factor
+							.rb_mut()
+							.submatrix_mut(0, 0, n, n);
+						crate::utils::thread::for_each(
+							par,
+							n,
+							factor.par_col_iter_mut().enumerate(),
+							|(col, mut dst)| {
+								for index in 0..n_chunks {
+									let part =
+										MatRef::from_column_major_slice(
+											&parts[index * n * n
+												..(index + 1) * n * n],
+											n,
+											n,
+										);
+									for row in 0..col {
+										let v = dst[row].clone();
+										dst[row] =
+											v + part[(row, col)].clone();
+									}
+								}
+							},
+						);
+					},
+				);
 			}
 		} else {
 			triangular::matmul(

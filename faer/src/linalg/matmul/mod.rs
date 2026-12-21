@@ -979,6 +979,34 @@ mod matvec_colmajor {
 				1,
 			)
 		};
+		// Split rows when the destination can give every participant a row slice: each
+		// participant then owns its output rows and walks the K columns in order, with no
+		// partial buffer and no reduction (colmat-rs#43). The column split is kept only when
+		// the rows cannot fill the width, its width capped at K so a K == 1 product never
+		// selects it, and its reduction (`width * rows`) is charged to the width estimate.
+		let m = *lhs.nrows();
+		let k = *lhs.ncols();
+		let width = if width < 2 {
+			1
+		} else if m >= width {
+			width
+		} else {
+			let cap = width.min(k);
+			if cap < 2 {
+				1
+			} else {
+				let units = size.saturating_add(m.saturating_mul(cap));
+				crate::utils::cost::par_width_upto::<T>(
+					&par,
+					units,
+					crate::utils::cost::rate::matvec(),
+					1,
+					cap,
+				)
+			}
+		};
+		#[cfg(feature = "rayon")]
+		let row_split = width >= 2 && m >= width;
 		crate::utils::thread::with_width(par, width, |par| match par {
 			Par::Seq => {
 				pub struct Impl<'a, 'M, 'K, T: ComplexField> {
@@ -1061,6 +1089,37 @@ mod matvec_colmajor {
 					Impl,
 					T
 				)
+			},
+			#[cfg(feature = "rayon")]
+			_ if row_split => {
+				let nthreads =
+					core::num::NonZeroUsize::new(par.degree()).unwrap();
+				use rayon::prelude::*;
+				let nthreads = nthreads.get();
+				let mut dst = dst;
+				crate::utils::thread::for_each(
+					par,
+					nthreads,
+					dst.rb_mut()
+						.par_partition_mut(nthreads)
+						.zip_eq(lhs.par_row_partition(nthreads)),
+					|(dst, lhs)| {
+						make_guard!(M);
+						let nrows = dst.nrows().bind(M);
+						let dst = dst.as_row_shape_mut(nrows);
+						let lhs = lhs.as_row_shape(nrows);
+						matvec(
+							dst,
+							beta,
+							lhs,
+							conj_lhs,
+							rhs,
+							conj_rhs,
+							alpha,
+							Par::Seq,
+						);
+					},
+				);
 			},
 			#[cfg(feature = "rayon")]
 			_ => {
@@ -2783,6 +2842,94 @@ mod tests {
 			}
 		});
 	}
+	/// A small product into a lower triangle on a team stays on the caller: the x86 kernel
+	/// route asks the same cost gate as the plain product (colmat-rs#44).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn triangular_lower_product_gate_keeps_small_work_on_the_caller() {
+		use crate::utils::team::stats;
+		let _gate = crate::utils::team::team_turn();
+		let n = 32usize;
+		let a = Mat::<f64>::from_fn(n, n, |i, j| {
+			((i * 7 + j * 3) % 11) as f64 * 0.25 - 1.0
+		});
+		let b = Mat::<f64>::from_fn(n, n, |i, j| {
+			((i * 5 + j * 2) % 7) as f64 * 0.5 - 1.0
+		});
+		let run = |mut par: Par| {
+			let mut c = Mat::<f64>::zeros(n, n);
+			crate::linalg::matmul::triangular::matmul(
+				c.as_mut(),
+				BlockStructure::TriangularLower,
+				Accum::Replace,
+				a.as_ref(),
+				BlockStructure::Rectangular,
+				b.as_ref(),
+				BlockStructure::Rectangular,
+				1.0,
+				par.reborrow(),
+			);
+			c
+		};
+		let want = run(Par::Seq);
+		let (got, st) = crate::team::with_team(4, |mut par| {
+			stats::enable(true);
+			let _ = stats::take();
+			let got = run(par.reborrow());
+			stats::enable(false);
+			(got, stats::take())
+		});
+		assert_eq!(got, want);
+		let sections = st.run.iter().skip(2).sum::<usize>()
+			+ st.split.iter().skip(2).sum::<usize>()
+			+ st.width.iter().skip(2).sum::<usize>();
+		assert_eq!(sections, 0, "{st:?}");
+		assert_eq!(
+			st.gemm_team_kernel + st.gemm_lower_by_area,
+			0,
+			"{st:?}"
+		);
+	}
+
+	/// A `K == 1` column-major product large enough to dispatch splits the destination rows,
+	/// so it agrees with `Par::Seq` and still engages the team (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_k1_splits_rows_and_matches_sequential() {
+		use crate::utils::team::stats;
+		let _gate = crate::utils::team::team_turn();
+		let m = 1usize << 18;
+		let lhs = Mat::<f64>::from_fn(m, 1, |i, _| {
+			((i % 13) as f64 - 6.0) * 0.25
+		});
+		let rhs = Mat::<f64>::from_fn(1, 1, |_, _| 1.5);
+		let run = |mut par: Par| {
+			let mut dst = Mat::<f64>::zeros(m, 1);
+			matmul(
+				dst.as_mut(),
+				Accum::Replace,
+				lhs.as_ref(),
+				rhs.as_ref(),
+				2.0,
+				par.reborrow(),
+			);
+			dst
+		};
+		let want = run(Par::Seq);
+		let (got, st) = crate::team::with_team(4, |mut par| {
+			stats::enable(true);
+			let _ = stats::take();
+			let got = run(par.reborrow());
+			stats::enable(false);
+			(got, stats::take())
+		});
+		assert_eq!(got, want);
+		let sections = st.run.iter().skip(2).sum::<usize>()
+			+ st.split.iter().skip(2).sum::<usize>()
+			+ st.width.iter().skip(2).sum::<usize>();
+		assert!(sections > 0, "{st:?}");
+	}
+
 	/// Below the flop floor `matmul` runs the sequential kernel whatever budget
 	/// the caller passes, above it the team splits the product into tiles, and above
 	/// `cost::TILED_CEILING` it hands it to the kernel's own job grid: all three must compute

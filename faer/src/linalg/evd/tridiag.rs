@@ -337,13 +337,14 @@ pub fn tridiag_in_place<T: ComplexField>(
 				break;
 			}
 			let rem = n - k - 1;
-			// One section per step: the symmetric fused update over column blocks; the unit is
+			// Two sections per step when parallel: the symmetric fused update over column
+			// blocks and the parallel reduction of its partials over row slices; the unit is
 			// an element of the triangle. The step runs at the widest width that pays.
 			let width = params.par_threshold.region_width::<T>(
 				&par,
 				rem * rem / 2,
 				rate::tridiag(),
-				1,
+				2,
 			);
 			let k1 = k + 1;
 			let tau_inv;
@@ -397,6 +398,7 @@ pub fn tridiag_in_place<T: ComplexField>(
 						},
 						#[cfg(feature = "rayon")]
 						_ => {
+							let mut par = par;
 							let nthreads =
 								core::num::NonZeroUsize::new(par.degree())
 									.unwrap();
@@ -417,7 +419,7 @@ pub fn tridiag_in_place<T: ComplexField>(
 								let y2 = y2.rb();
 								let f = &tau_inv.to_cplx::<T>();
 								crate::utils::thread::for_each(
-									par,
+									par.reborrow(),
 									nthreads,
 									z2.rb_mut().par_col_iter_mut().enumerate(),
 									|(idx, mut z2)| {
@@ -471,9 +473,24 @@ pub fn tridiag_in_place<T: ComplexField>(
 									},
 								);
 							}
-							for z2 in z2.rb().col_iter() {
-								z!(y2.rb_mut(), z2.rb())
-									.for_each(|uz!(y, z)| *y += z);
+							if n2 > 0 {
+								let red = nthreads.min(n2).max(1);
+								let z2_ref = z2.rb();
+								crate::utils::thread::for_each(
+									par,
+									red,
+									y2.rb_mut()
+										.par_partition_mut(red)
+										.zip_eq(z2_ref.par_row_partition(red)),
+									|(mut y, z_rows)| {
+										for col in 0..nthreads {
+											let z_col = z_rows.col(col);
+											z!(y.rb_mut(), z_col).for_each(
+												|uz!(y, z)| *y += z,
+											);
+										}
+									},
+								);
 							}
 						},
 					});
@@ -695,5 +712,62 @@ mod tests {
 			}
 			assert!(V ~ A);
 		}
+	}
+	/// The parallel tridiagonal reduction splits the trailing columns and reduces its partials
+	/// over row slices; it must agree with the sequential call and actually dispatch on a team
+	/// (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn tridiag_parallel_reduction_matches_sequential() {
+		use crate::utils::team::stats;
+		let _gate = crate::utils::team::team_turn();
+		let n = 512usize;
+		let b = 8usize;
+		let rng = &mut StdRng::seed_from_u64(0);
+		let A = CwiseMatDistribution {
+			nrows: n,
+			ncols: n,
+			dist: StandardNormal,
+		}
+		.rand::<Mat<f64>>(rng);
+		let A = A.rb() + A.adjoint();
+		let run = |mut par: Par| {
+			let mut H = Mat::zeros(b, n - 1);
+			let mut V = A.clone();
+			let mut mem = MemBuffer::new(tridiag_in_place_scratch::<f64>(
+				n,
+				par.shape(),
+				default(),
+			));
+			tridiag_in_place(
+				V.as_mut(),
+				H.as_mut(),
+				par.reborrow(),
+				MemStack::new(&mut mem),
+				default(),
+			);
+			(V, H)
+		};
+		let (want_v, want_h) = run(Par::Seq);
+		let ((got_v, got_h), st) = crate::team::with_team(4, |mut par| {
+			stats::enable(true);
+			let _ = stats::take();
+			let got = run(par.reborrow());
+			stats::enable(false);
+			(got, stats::take())
+		});
+		let sections = st.run.iter().skip(2).sum::<usize>()
+			+ st.split.iter().skip(2).sum::<usize>();
+		assert!(sections > 0, "{st:?}");
+		for j in 0..n {
+			for i in 0..n {
+				assert!(
+					(got_v[(i, j)] - want_v[(i, j)]).abs()
+						<= 1e-10 * (1.0 + want_v[(i, j)].abs()),
+					"V[{i}, {j}]"
+				);
+			}
+		}
+		let _ = (got_h, want_h);
 	}
 }

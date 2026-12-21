@@ -558,17 +558,32 @@ pub(crate) mod kernel {
 		}
 	}
 
-	/// The width at which `team` runs a product of serial time `estimate` through the kernel, or
-	/// `None` (run sequentially on the caller) when no width pays. The kernel forks twice per
-	/// call (packing, then compute): the paying width with the lowest predicted parallel cost for
-	/// two sections.
+	/// The depth block of the x86 kernel: `t4a-private-gemm-x86`'s `DEPTH_BLOCK` (`512`). Each
+	/// block calls the fork twice (packing the right-hand side, then the job queue), so a
+	/// product of depth `k` opens `2 * ceil(k / 512)` sections, at least two.
+	const DEPTH_BLOCK: usize = 512;
+
+	/// The width at which `team` runs a product of serial time `estimate` and depth `depth`
+	/// through the kernel, or `None` (run sequentially on the caller) when no width pays. The
+	/// kernel forks twice per depth block (packing, then the job queue): the paying width with
+	/// the lowest predicted parallel cost for `2 * ceil(depth / DEPTH_BLOCK)` sections.
 	pub(crate) fn kernel_width(
 		team: &TeamExec<'_>,
 		estimate: Duration,
+		depth: usize,
 	) -> Option<usize> {
+		let blocks = depth.div_ceil(DEPTH_BLOCK).max(1);
+		let sections = u32::try_from(blocks)
+			.unwrap_or(u32::MAX)
+			.saturating_mul(2)
+			.max(2);
 		// the paying width with the lowest predicted parallel cost (`cost::par_width_team`)
-		match crate::utils::cost::par_width_team(team, estimate, 2, usize::MAX)
-		{
+		match crate::utils::cost::par_width_team(
+			team,
+			estimate,
+			sections,
+			usize::MAX,
+		) {
 			1 => {
 				stats::bump(&stats::GEMM_BELOW_FLOOR);
 				None
@@ -662,8 +677,9 @@ fn job_tables<R>(
 /// [`SHORT_DESTINATION_MAX_ROWS`](crate::utils::cost::SHORT_DESTINATION_MAX_ROWS) rows), is cut
 /// into one tile per member, each a sequential kernel call ([`tile_split`], [`run_tiles`], one
 /// section); a longer one with a taller destination is handed to the kernel whole, which packs
-/// the shared panels once and runs its own job queue ([`kernel::with_fork`], width from the gate
-/// [`kernel::kernel_width`], two sections). The route decision lives in
+/// the shared panels once per depth block and runs its own job queue ([`kernel::with_fork`],
+/// width from the gate [`kernel::kernel_width`], two sections per depth block). The route decision
+/// lives in
 /// [`gemm_tile_route`](crate::utils::cost::gemm_tile_route). Below both gates the same kernel
 /// runs on the calling thread. Other targets and dtypes take [`gemm_tiled`].
 ///
@@ -780,7 +796,7 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 				return;
 			}
 		}
-		match kernel::kernel_width(&team, estimate) {
+		match kernel::kernel_width(&team, estimate, k) {
 			Some(width) => {
 				kernel::with_fork(team, width, |fork| call(Some(fork)))
 			},
@@ -1396,8 +1412,12 @@ mod tests {
 			.expect("an idle pool");
 		let mut exec = team.exec(6);
 		exec.team(|team| {
-			assert_eq!(kernel::kernel_width(&team, us(13)), Some(2));
-			assert_eq!(kernel::kernel_width(&team, us(11)), None);
+			assert_eq!(kernel::kernel_width(&team, us(13), 64), Some(2));
+			assert_eq!(kernel::kernel_width(&team, us(11), 64), None);
+			// Two depth blocks open four sections: the same 13 us no longer pays at
+			// width 2 (3 * 4 * 2 us = 24 us), while 30 us does.
+			assert_eq!(kernel::kernel_width(&team, us(13), 513), None);
+			assert_eq!(kernel::kernel_width(&team, us(30), 513), Some(2));
 			let par = Par::Team(team);
 			assert!(crate::utils::cost::par_can_pay_time(&par, us(6), 1));
 			assert!(!crate::utils::cost::par_can_pay_time(&par, us(5), 1));
@@ -1427,8 +1447,8 @@ mod tests {
 			.expect("an idle pool");
 		let mut exec = team.exec(6);
 		exec.team(|team| {
-			assert_eq!(kernel::kernel_width(&team, us(7)), Some(6));
-			assert_eq!(kernel::kernel_width(&team, us(5)), None);
+			assert_eq!(kernel::kernel_width(&team, us(7), 64), Some(6));
+			assert_eq!(kernel::kernel_width(&team, us(5), 64), None);
 		})
 		.expect("a team token");
 	}

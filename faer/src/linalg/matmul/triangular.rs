@@ -782,7 +782,8 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 ) {
 	// On x86_64 the `private_gemm_x86` kernel does the product into the triangle. A `Team` token
 	// cuts it into equal-area column ranges (or runs the kernel's own `Fork` when `LOWER_SPLIT`
-	// requests it); Seq hands it the degree. Without the x86 kernel (other targets, other dtypes)
+	// requests it); every token goes through the two-section-per-depth-block gate and a token that
+	// does not pay runs on the caller. Without the x86 kernel (other targets, other dtypes)
 	// a `Team` token cuts the triangle into the same equal-area column ranges in one flat section,
 	// with each participant computing its diagonal lower triangle and strict-lower rectangle
 	// sequentially (falling back to the `join_raw` recursion below when `LOWER_SPLIT` requests it).
@@ -853,17 +854,21 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 							)
 						};
 					}
+					let macs = dst
+						.nrows()
+						.saturating_mul(dst.ncols())
+						.saturating_mul(lhs.ncols())
+						/ 2;
+					let estimate = crate::utils::cost::serial_time(
+						macs,
+						crate::utils::cost::rate::gemm_mac().of::<T>(),
+					);
 					#[cfg(feature = "threadteam")]
 					if let Par::Team(team) = par {
-						let estimate = crate::utils::cost::serial_time(
-							dst.nrows()
-								.saturating_mul(dst.ncols())
-								.saturating_mul(lhs.ncols())
-								/ 2,
-							crate::utils::cost::rate::gemm_mac().of::<T>(),
-						);
 						match crate::utils::team::kernel::kernel_width(
-							&team, estimate,
+							&team,
+							estimate,
+							lhs.ncols(),
 						) {
 							Some(width) if lower_by_area() => {
 								// The triangle in `width` column ranges of
@@ -966,7 +971,15 @@ fn mat_x_mat_into_lower_impl_unchecked<'N, 'K, T: ComplexField>(
 						}
 						return;
 					}
-					go!(private_gemm_x86::gemm, par.degree());
+					// The non-team route goes through the same two-section gate; a token
+					// that does not pay runs the kernel on the caller (width 1).
+					let width = crate::utils::cost::par_width::<T>(
+						&par,
+						macs,
+						crate::utils::cost::rate::gemm_mac(),
+						2,
+					);
+					go!(private_gemm_x86::gemm, width);
 					return;
 				}
 			}

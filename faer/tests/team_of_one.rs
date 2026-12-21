@@ -136,3 +136,47 @@ fn matvec_on_a_team_of_one_takes_the_sequential_branch() {
 		});
 	});
 }
+
+/// A `K == 1` column-major product with enough rows to fill the team splits rows: no partial
+/// buffer is allocated on the first call on a fresh thread (colmat-rs#43). The previous
+/// column-split path allocated an `m x width` partial buffer here.
+#[test]
+fn matvec_colmajor_k1_on_a_team_allocates_nothing() {
+	let m = 1usize << 18;
+	let lhs = Mat::<f64>::from_fn(m, 1, |i, _| ((i % 13) as f64 - 6.0) * 0.25);
+	let rhs = Mat::<f64>::from_fn(1, 1, |_, _| 1.5);
+	let mut want = Mat::<f64>::zeros(m, 1);
+	colmat::linalg::matmul::matmul(
+		want.as_mut(),
+		Accum::Replace,
+		lhs.as_ref(),
+		rhs.as_ref(),
+		2.0,
+		Par::Seq,
+	);
+	std::thread::scope(|s| {
+		s.spawn(|| {
+			colmat::team::with_team(4, |par| {
+				let mut dst = Mat::<f64>::zeros(m, 1);
+				MINE.with(|m| m.set(true));
+				BYTES.store(0, Ordering::Relaxed);
+				COUNTING.store(true, Ordering::Relaxed);
+				colmat::linalg::matmul::matmul(
+					dst.as_mut(),
+					Accum::Replace,
+					lhs.as_ref(),
+					rhs.as_ref(),
+					2.0,
+					par,
+				);
+				COUNTING.store(false, Ordering::Relaxed);
+				let bytes = BYTES.load(Ordering::Relaxed);
+				assert_eq!(
+					bytes, 0,
+					"K == 1 column-major matvec on a team allocated {bytes} bytes"
+				);
+				assert_eq!(dst, want);
+			});
+		});
+	});
+}
