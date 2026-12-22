@@ -191,9 +191,9 @@ mod preflight {
 		while i < args.len() {
 			match args[i].as_str() {
 				"--mask" => {
-					let v = args
-						.get(i + 1)
-						.ok_or_else(|| "missing value for --mask".to_string())?;
+					let v = args.get(i + 1).ok_or_else(|| {
+						"missing value for --mask".to_string()
+					})?;
 					set_once(&mut d.mask, "--mask", v.clone())?;
 					i += 2;
 				},
@@ -265,9 +265,9 @@ mod preflight {
 					i += 1;
 				},
 				"--reps" => {
-					let v = args
-						.get(i + 1)
-						.ok_or_else(|| "missing value for --reps".to_string())?;
+					let v = args.get(i + 1).ok_or_else(|| {
+						"missing value for --reps".to_string()
+					})?;
 					o.reps = parse_positive_usize("--reps", v)?;
 					i += 2;
 				},
@@ -295,9 +295,9 @@ mod preflight {
 					i += 2;
 				},
 				"--mask" => {
-					let v = args
-						.get(i + 1)
-						.ok_or_else(|| "missing value for --mask".to_string())?;
+					let v = args.get(i + 1).ok_or_else(|| {
+						"missing value for --mask".to_string()
+					})?;
 					set_once(&mut o.domain.mask, "--mask", v.clone())?;
 					i += 2;
 				},
@@ -430,9 +430,9 @@ mod preflight {
 	pub fn format_cache_size(bytes: u64) -> String {
 		const MIB: u64 = 1024 * 1024;
 		const KIB: u64 = 1024;
-		if bytes >= MIB && bytes % MIB == 0 {
+		if bytes >= MIB && bytes.is_multiple_of(MIB) {
 			format!("{} MiB", bytes / MIB)
-		} else if bytes >= KIB && bytes % KIB == 0 {
+		} else if bytes >= KIB && bytes.is_multiple_of(KIB) {
 			format!("{} KiB", bytes / KIB)
 		} else {
 			format!("{bytes} B")
@@ -546,9 +546,8 @@ mod preflight {
 	}
 
 	fn list_sysfs_cpus(cpu_sysfs: &Path) -> Result<Vec<usize>, String> {
-		let entries = fs::read_dir(cpu_sysfs).map_err(|e| {
-			format!("cannot read {}: {e}", cpu_sysfs.display())
-		})?;
+		let entries = fs::read_dir(cpu_sysfs)
+			.map_err(|e| format!("cannot read {}: {e}", cpu_sysfs.display()))?;
 		let mut cpus = Vec::new();
 		for entry in entries {
 			let entry = entry.map_err(|e| {
@@ -762,7 +761,9 @@ mod preflight {
 	}
 
 	/// Discovers all L3 cache domains under `<cpu_sysfs>/cpu*/cache/index*`.
-	pub fn discover_l3_domains(cpu_sysfs: &Path) -> Result<Vec<L3Domain>, String> {
+	pub fn discover_l3_domains(
+		cpu_sysfs: &Path,
+	) -> Result<Vec<L3Domain>, String> {
 		let cpus = list_sysfs_cpus(cpu_sysfs)?;
 		let mut by_cpus: BTreeMap<Vec<usize>, Option<u64>> = BTreeMap::new();
 
@@ -795,9 +796,10 @@ mod preflight {
 					}
 				}
 				let shared_path = idx.join("shared_cpu_list");
-				let shared_raw = fs::read_to_string(&shared_path).map_err(|e| {
-					format!("cannot read {}: {e}", shared_path.display())
-				})?;
+				let shared_raw =
+					fs::read_to_string(&shared_path).map_err(|e| {
+						format!("cannot read {}: {e}", shared_path.display())
+					})?;
 				let shared = parse_cpu_list(&shared_raw).map_err(|e| {
 					format!("invalid {}: {e}", shared_path.display())
 				})?;
@@ -809,15 +811,19 @@ mod preflight {
 					));
 				}
 				let size_bytes = match read_optional(&idx.join("size"))? {
-					Some(raw) => Some(parse_cache_size_bytes(&raw).map_err(
-						|e| format!("invalid {}: {e}", idx.join("size").display()),
-					)?),
+					Some(raw) => {
+						Some(parse_cache_size_bytes(&raw).map_err(|e| {
+							format!(
+								"invalid {}: {e}",
+								idx.join("size").display()
+							)
+						})?)
+					},
 					None => None,
 				};
 				if let Some(prev) = by_cpus.get(&shared) {
 					if *prev != size_bytes
-						&& prev.is_some()
-						&& size_bytes.is_some()
+						&& prev.is_some() && size_bytes.is_some()
 					{
 						return Err(format!(
 							"inconsistent L3 cache size for CPUs {}",
@@ -1181,21 +1187,11 @@ mod preflight {
 		let domain_lines: Vec<String> =
 			domains.iter().map(L3Domain::format_line).collect();
 
-		let mask_opt = opts
-			.mask
-			.as_deref()
-			.map(parse_cpu_list)
-			.transpose()?;
-		let measured_opt = opts
-			.measured
-			.as_deref()
-			.map(parse_cpu_list)
-			.transpose()?;
-		let observer_opt = opts
-			.observer
-			.as_deref()
-			.map(parse_cpu_list)
-			.transpose()?;
+		let mask_opt = opts.mask.as_deref().map(parse_cpu_list).transpose()?;
+		let measured_opt =
+			opts.measured.as_deref().map(parse_cpu_list).transpose()?;
+		let observer_opt =
+			opts.observer.as_deref().map(parse_cpu_list).transpose()?;
 
 		let outcome = if let Some(mask) = mask_opt.as_deref() {
 			check_slot_mask(
@@ -1207,24 +1203,27 @@ mod preflight {
 			)
 		} else {
 			match (measured_opt.as_deref(), observer_opt.as_deref()) {
-				(Some(measured), Some(observer)) => {
-					check_domain_pair(&domains, measured, observer, opts.threads)
-				},
+				(Some(measured), Some(observer)) => check_domain_pair(
+					&domains,
+					measured,
+					observer,
+					opts.threads,
+				),
 				(Some(measured), None) => {
-					let self_status = read_proc_status(&paths.proc_dir, "self")?;
+					let self_status =
+						read_proc_status(&paths.proc_dir, "self")?;
 					let self_mask = self_status
 						.as_ref()
 						.and_then(|s| s.cpus_allowed.as_deref());
-					let ppid_mask = match self_status
-						.as_ref()
-						.and_then(|s| s.ppid)
-					{
-						Some(p) if p > 0 => {
-							read_proc_status(&paths.proc_dir, &p.to_string())?
-								.and_then(|s| s.cpus_allowed)
-						},
-						_ => None,
-					};
+					let ppid_mask =
+						match self_status.as_ref().and_then(|s| s.ppid) {
+							Some(p) if p > 0 => read_proc_status(
+								&paths.proc_dir,
+								&p.to_string(),
+							)?
+							.and_then(|s| s.cpus_allowed),
+							_ => None,
+						};
 					if let Some(obs) = ppid_mask.as_deref() {
 						check_domain_pair(&domains, measured, obs, opts.threads)
 					} else if let Some(mask) = self_mask {
@@ -1259,20 +1258,20 @@ mod preflight {
 					}
 				},
 				(None, None) => {
-					let self_status = read_proc_status(&paths.proc_dir, "self")?;
+					let self_status =
+						read_proc_status(&paths.proc_dir, "self")?;
 					let self_mask = self_status
 						.as_ref()
 						.and_then(|s| s.cpus_allowed.as_deref());
-					let ppid_mask = match self_status
-						.as_ref()
-						.and_then(|s| s.ppid)
-					{
-						Some(p) if p > 0 => {
-							read_proc_status(&paths.proc_dir, &p.to_string())?
-								.and_then(|s| s.cpus_allowed)
-						},
-						_ => None,
-					};
+					let ppid_mask =
+						match self_status.as_ref().and_then(|s| s.ppid) {
+							Some(p) if p > 0 => read_proc_status(
+								&paths.proc_dir,
+								&p.to_string(),
+							)?
+							.and_then(|s| s.cpus_allowed),
+							_ => None,
+						};
 					match (self_mask, ppid_mask.as_deref()) {
 						(Some(measured), Some(observer)) => {
 							let res = check_domain_pair(
@@ -1542,7 +1541,12 @@ mod preflight {
 				}
 			}
 
-			fn set_proc_status(&self, pid: &str, ppid: u32, cpus_allowed: &str) {
+			fn set_proc_status(
+				&self,
+				pid: &str,
+				ppid: u32,
+				cpus_allowed: &str,
+			) {
 				self.write(
 					&format!("proc/{pid}/status"),
 					&format!(
@@ -1567,7 +1571,10 @@ mod preflight {
 		#[test]
 		fn live_paths_point_to_linux_sysfs_and_proc() {
 			let live = SysPaths::live();
-			assert_eq!(live.cpu_sysfs, PathBuf::from("/sys/devices/system/cpu"));
+			assert_eq!(
+				live.cpu_sysfs,
+				PathBuf::from("/sys/devices/system/cpu")
+			);
 			assert_eq!(live.proc_dir, PathBuf::from("/proc"));
 		}
 
@@ -1659,12 +1666,9 @@ mod preflight {
 			intel.write("sys/devices/system/cpu/intel_pstate/no_turbo", "1\n");
 			intel.set_governors(&[0, 1], "performance");
 			intel.write("proc/loadavg", "0.50 0.40 0.30 1/200 99\n");
-			let st2 = check_host_state(
-				&intel.paths(),
-				Some(&[0, 1]),
-				MAX_LOADAVG,
-			)
-			.unwrap();
+			let st2 =
+				check_host_state(&intel.paths(), Some(&[0, 1]), MAX_LOADAVG)
+					.unwrap();
 			assert_eq!(st2.boost, BoostState::IntelNoTurboOn);
 			assert_eq!(st2.governor, GovernorSummary::Performance);
 			assert_eq!(st2.loadavg_1m, Some(0.50));
@@ -1676,9 +1680,8 @@ mod preflight {
 			let both = TempDir::new("quiet-both");
 			both.write("sys/devices/system/cpu/cpufreq/boost", "0\n");
 			both.write("sys/devices/system/cpu/intel_pstate/no_turbo", "1\n");
-			let st3 =
-				check_host_state(&both.paths(), Some(&[0]), MAX_LOADAVG)
-					.unwrap();
+			let st3 = check_host_state(&both.paths(), Some(&[0]), MAX_LOADAVG)
+				.unwrap();
 			assert_eq!(st3.boost, BoostState::BothOff);
 			assert_eq!(st3.governor, GovernorSummary::Unavailable);
 			assert_eq!(st3.loadavg_1m, None);
@@ -1695,9 +1698,8 @@ mod preflight {
 			d.write("sys/devices/system/cpu/cpufreq/boost", "1\n");
 			d.set_governors(&[0], "performance");
 			d.write("proc/loadavg", "0.05 0.05 0.05 1/100 1\n");
-			let errs =
-				check_host_state(&d.paths(), Some(&[0]), MAX_LOADAVG)
-					.unwrap_err();
+			let errs = check_host_state(&d.paths(), Some(&[0]), MAX_LOADAVG)
+				.unwrap_err();
 			assert_eq!(errs.len(), 1);
 			assert!(errs[0].contains("cpufreq/boost = 1"), "{}", errs[0]);
 
@@ -1717,9 +1719,8 @@ mod preflight {
 			// Unexpected boost string fails closed
 			let bad = TempDir::new("boost-garbage");
 			bad.write("sys/devices/system/cpu/cpufreq/boost", "auto\n");
-			let errs =
-				check_host_state(&bad.paths(), Some(&[0]), MAX_LOADAVG)
-					.unwrap_err();
+			let errs = check_host_state(&bad.paths(), Some(&[0]), MAX_LOADAVG)
+				.unwrap_err();
 			assert_eq!(errs.len(), 1);
 			assert!(errs[0].contains("\"auto\""), "{}", errs[0]);
 
@@ -1759,26 +1760,20 @@ mod preflight {
 				"{}",
 				errs[1]
 			);
-			assert!(
-				errs[2].contains("1-minute loadavg = 1.02"),
-				"{}",
-				errs[2]
-			);
+			assert!(errs[2].contains("1-minute loadavg = 1.02"), "{}", errs[2]);
 
 			// Just above boundary (0.51 > 0.50) is rejected; unparseable too.
 			let edge = TempDir::new("load-edge");
 			edge.write("sys/devices/system/cpu/cpufreq/boost", "0\n");
 			edge.write("proc/loadavg", "0.51 0.10 0.05 1/100 1\n");
-			let errs =
-				check_host_state(&edge.paths(), Some(&[0]), MAX_LOADAVG)
-					.unwrap_err();
+			let errs = check_host_state(&edge.paths(), Some(&[0]), MAX_LOADAVG)
+				.unwrap_err();
 			assert_eq!(errs.len(), 1);
 			assert!(errs[0].contains("0.51"), "{}", errs[0]);
 
 			edge.write("proc/loadavg", "NaN 0.0 0.0 1/1 1\n");
-			let errs =
-				check_host_state(&edge.paths(), Some(&[0]), MAX_LOADAVG)
-					.unwrap_err();
+			let errs = check_host_state(&edge.paths(), Some(&[0]), MAX_LOADAVG)
+				.unwrap_err();
 			assert_eq!(errs.len(), 1);
 			assert!(
 				errs[0].contains("cannot parse 1-minute loadavg"),
@@ -1889,11 +1884,7 @@ mod preflight {
 			.unwrap();
 			let errs = rep.outcome.unwrap_err();
 			assert_eq!(errs.len(), 1);
-			assert!(
-				errs[0].contains("share L3 domain 0"),
-				"{}",
-				errs[0]
-			);
+			assert!(errs[0].contains("share L3 domain 0"), "{}", errs[0]);
 
 			// Measured 2-5 spans both domains and overlaps observer 8-11 -> both errors reported.
 			let rep = run_domain_preflight(
@@ -1907,7 +1898,11 @@ mod preflight {
 			.unwrap();
 			let errs = rep.outcome.unwrap_err();
 			assert_eq!(errs.len(), 2, "{errs:?}");
-			assert!(errs[0].contains("span multiple L3 domains"), "{}", errs[0]);
+			assert!(
+				errs[0].contains("span multiple L3 domains"),
+				"{}",
+				errs[0]
+			);
 			assert!(errs[1].contains("share L3 domain 1"), "{}", errs[1]);
 
 			// Full host mask 0-11 spans 2 domains -> valid slot mask.
@@ -1969,8 +1964,8 @@ mod preflight {
 			// Worker slot pinned to 4-11 (both process and parent on 4-11).
 			d.set_proc_status("self", 42, "4-11");
 			d.set_proc_status("42", 1, "4-11");
-			let rep = run_domain_preflight(&paths, &DomainOpts::default())
-				.unwrap();
+			let rep =
+				run_domain_preflight(&paths, &DomainOpts::default()).unwrap();
 			let errs = rep.outcome.unwrap_err();
 			assert_eq!(errs.len(), 2, "{errs:?}");
 			assert!(errs[0].contains("share L3 domain 1"), "{}", errs[0]);
@@ -2037,7 +2032,8 @@ mod preflight {
 					"0-3,12-15\n",
 				);
 			}
-			for cpu in [4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23]
+			for cpu in
+				[4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23]
 			{
 				smt.write(
 					&format!(
@@ -2102,8 +2098,14 @@ mod preflight {
 				discover_l3_domains(&single.paths().cpu_sysfs).unwrap();
 			assert_eq!(domains.len(), 1);
 			assert!(
-				check_slot_mask(&domains, &[0, 1, 2, 3, 4, 5, 6, 7], None, None, None)
-					.is_err()
+				check_slot_mask(
+					&domains,
+					&[0, 1, 2, 3, 4, 5, 6, 7],
+					None,
+					None,
+					None
+				)
+				.is_err()
 			);
 
 			// Overlapping L3 topology is rejected.
@@ -2178,7 +2180,9 @@ mod preflight {
 			d.set_proc_status("self", 99, "0-1");
 			let err = run_route_preflight(&paths, &opts).unwrap_err();
 			assert!(
-				err.contains("provide 2 CPU(s), fewer than requested threads=4"),
+				err.contains(
+					"provide 2 CPU(s), fewer than requested threads=4"
+				),
 				"{err}"
 			);
 		}
@@ -2508,9 +2512,8 @@ mod imp {
 				})
 			})
 			.unwrap_or_default();
-		let suffix = state
-			.map(HostState::format_host_suffix)
-			.unwrap_or_default();
+		let suffix =
+			state.map(HostState::format_host_suffix).unwrap_or_default();
 		println!(
 			"host cpu=\"{cpu}\" threads={threads} avx512f={} packed_admitted_by_production={}{suffix}",
 			is_x86_feature_detected!("avx512f"),
