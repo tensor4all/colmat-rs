@@ -135,6 +135,8 @@ jobs:
       # #253 (#278 review): the microkernel probe's argument and cycle-counter guards, the bench
       # wrapper's CPU and build-record guards, and the AVX-512F-only ZMM ceiling loop.
       - run: cargo test --profile ci -p colmat --example gemm_microkernel -j8
+      # t4a-private-gemm-x86#60: host-state and L3-domain preflight guards in llt_route_bench.
+      - run: cargo test --profile ci -p colmat --features bench-internals --example llt_route_bench -j8
       - run: bash scripts/test-gemm-microkernel-bench.sh target/ci/examples/gemm_microkernel
       - run: |
           for example in migration_overview migration_cpp migration_fortran migration_julia; do

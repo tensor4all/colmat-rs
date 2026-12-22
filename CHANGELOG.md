@@ -11,6 +11,17 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   rows of `V`, so `V` traffic does not grow with the task count, and results differ from the column
   split by rounding.
 
+## Added
+
+- `faer/examples/llt_route_bench.rs`: `route` and `check` now verify host state before running or
+  emitting rows — refusing enabled CPU boost (`cpufreq/boost = 1` or `intel_pstate/no_turbo = 0`,
+  failing closed when boost state is unreadable), non-`performance` scaling governors where
+  available, and 1-minute `/proc/loadavg` above `0.50` — and append the observed host state to the
+  `host` header line without changing existing table columns. A `--domain` preflight lists the
+  host's L3 cache domains and refuses masks or `(measured, observer)` CPU sets where measured and
+  observer CPUs share an L3 domain. These guard the timings that the packed-SYRK decision needs
+  (#281; context `tensor4all/t4a-private-gemm-x86#60`). No library behaviour change.
+
 ## Documentation
 
 - The README has a parallelism section again: a team of N participants is the calling thread and
