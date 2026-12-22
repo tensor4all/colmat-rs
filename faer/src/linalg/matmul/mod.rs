@@ -3599,7 +3599,7 @@ mod tests {
 			Pool::builder()
 				.threads(width)
 				.acquire_timeout(std::time::Duration::from_secs(30))
-				.dispatch_costs(costs.clone())
+				.dispatch_costs(costs)
 				.build()
 				.unwrap()
 				.into_team(width)
