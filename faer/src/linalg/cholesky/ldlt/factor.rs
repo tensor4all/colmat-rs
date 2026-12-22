@@ -520,8 +520,7 @@ pub(crate) fn llt_trailing_update<T: ComplexField>(
 ) -> usize {
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	if const { T::IS_NATIVE_F64 } && l.nrows() >= packed_syrk::MIN_ROWS {
-		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow())
-		{
+		if let Some(blocks) = packed_syrk::update(l, c.rb_mut(), par.reborrow()) {
 			return blocks;
 		}
 	}
@@ -664,9 +663,7 @@ mod packed_syrk {
 	) -> bool {
 		#[cfg(feature = "bench-internals")]
 		if !admitted() {
-			return unsafe {
-				bench::ungated_syrk_lower_block(n, k, l, lda, c, ldc, i0, rows)
-			};
+			return unsafe { bench::ungated_syrk_lower_block(n, k, l, lda, c, ldc, i0, rows) };
 		}
 		unsafe {
 			private_gemm_x86::syrk_lower_block(
@@ -806,9 +803,8 @@ mod packed_syrk {
 								for col in 0..cols {
 									for row in 0..height {
 										if r0 + row >= j0 + col {
-											edge[col * MR + row] = *c.add(
-												r0 + row + (j0 + col) * ldc,
-											);
+											edge[col * MR + row] =
+												*c.add(r0 + row + (j0 + col) * ldc);
 										}
 									}
 								}
@@ -825,9 +821,8 @@ mod packed_syrk {
 								for col in 0..cols {
 									for row in 0..height {
 										if r0 + row >= j0 + col {
-											*c.add(
-												r0 + row + (j0 + col) * ldc,
-											) = edge[col * MR + row];
+											*c.add(r0 + row + (j0 + col) * ldc) =
+												edge[col * MR + row];
 										}
 									}
 								}
@@ -1623,24 +1618,18 @@ mod llt_layout_tests {
 		if let Some(b) = got {
 			let mut sizes = alloc::vec::Vec::new();
 			for cpu in 0..1024 {
-				let path = std::format!(
-					"/sys/devices/system/cpu/cpu{cpu}/cache/index2/size"
-				);
+				let path =
+					std::format!("/sys/devices/system/cpu/cpu{cpu}/cache/index2/size");
 				let Ok(s) = std::fs::read_to_string(path) else {
 					continue;
 				};
-				if let Some(k) = s
-					.trim()
-					.strip_suffix('K')
-					.and_then(|k| k.parse::<usize>().ok())
+				if let Some(k) =
+					s.trim().strip_suffix('K').and_then(|k| k.parse::<usize>().ok())
 				{
 					sizes.push(k * 1024);
 				}
 			}
-			assert!(
-				sizes.is_empty() || sizes.contains(&b),
-				"cpuid {b} vs sysfs {sizes:?}"
-			);
+			assert!(sizes.is_empty() || sizes.contains(&b), "cpuid {b} vs sysfs {sizes:?}");
 		}
 	}
 
@@ -1821,11 +1810,9 @@ mod llt_layout_tests {
 				);
 			}
 		}
-		for (n, k, i0, rows) in [
-			(200usize, 193usize, 0usize, 200usize),
-			(200, 64, 0, 0),
-			(200, 64, 150, 51),
-		] {
+		for (n, k, i0, rows) in
+			[(200usize, 193usize, 0usize, 200usize), (200, 64, 0, 0), (200, 64, 150, 51)]
+		{
 			let mut c = c0(n);
 			let ok = unsafe {
 				b::ungated_syrk_lower_block(
@@ -1841,9 +1828,7 @@ mod llt_layout_tests {
 			};
 			assert!(!ok, "n={n} k={k} i0={i0} rows={rows}");
 			let want = c0(n);
-			assert!(
-				c.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits())
-			);
+			assert!(c.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()));
 		}
 	}
 

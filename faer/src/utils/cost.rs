@@ -16,11 +16,7 @@ use crate::ParShape;
 	target_arch = "x86_64",
 	not(feature = "std"),
 	not(feature = "assume-target-is-the-build-host"),
-	any(
-		target_feature = "avx2",
-		target_feature = "fma",
-		target_feature = "avx512f"
-	)
+	any(target_feature = "avx2", target_feature = "fma", target_feature = "avx512f")
 ))]
 compile_error!(
 	"colmat without the `std` feature decides the ISA at BUILD time (no run time detection), \
@@ -1477,11 +1473,13 @@ mod tests {
 					super::rate::matvec(),
 				] {
 					for sections in [1u32, 2] {
-						let floor =
-							derived_floor_units::<f64>(&par, rate, sections);
-						for units in
-							[floor.saturating_sub(2), floor.saturating_sub(1)]
-						{
+						let floor = derived_floor_units::<f64>(
+							&par, rate, sections,
+						);
+						for units in [
+							floor.saturating_sub(2),
+							floor.saturating_sub(1),
+						] {
 							if units > 0 {
 								assert_eq!(
 									par_width::<f64>(

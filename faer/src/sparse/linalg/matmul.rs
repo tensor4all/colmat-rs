@@ -134,9 +134,11 @@ fn sparse_sparse_matmul_numeric_with_width<
 			) -> impl FnMut(&f64) -> bool {
 				move |&x| x < total_flop_count * (tid as f64 / nthreads as f64)
 			}
-			let col_start = info
-				.flops_prefix_sum
-				.partition_point(partition_fn(total_flop_count, nthreads, tid));
+			let col_start = info.flops_prefix_sum.partition_point(partition_fn(
+				total_flop_count,
+				nthreads,
+				tid,
+			));
 			let col_end = col_start
 				+ info.flops_prefix_sum[col_start..].partition_point(
 					partition_fn(total_flop_count, nthreads, tid + 1),
@@ -177,8 +179,7 @@ fn sparse_sparse_matmul_numeric_with_width<
 				let c_values = unsafe {
 					&mut *UnsafeCell::raw_get(
 						(&c_values[c_symbolic.col_range(j)])
-							as *const [UnsafeCell<T>]
-							as *const UnsafeCell<[T]>,
+							as *const [UnsafeCell<T>] as *const UnsafeCell<[T]>,
 					)
 				};
 				for (i, c_i) in
@@ -873,11 +874,12 @@ mod tests {
 					.map(|idx| from((idx % 7) as f64 * 0.1, -0.2))
 					.collect();
 				let mut want = init.clone();
-				let mut buf_seq =
-					MemBuffer::new(sparse_sparse_matmul_numeric_scratch::<
-						usize,
-						T,
-					>(sym.rb(), ParShape::Seq));
+				let mut buf_seq = MemBuffer::new(
+					sparse_sparse_matmul_numeric_scratch::<usize, T>(
+						sym.rb(),
+						ParShape::Seq,
+					),
+				);
 				buf_seq.fill(core::mem::MaybeUninit::new(0xFFu8));
 				sparse_sparse_matmul_numeric(
 					SparseColMatMut::new(sym.rb(), &mut want),

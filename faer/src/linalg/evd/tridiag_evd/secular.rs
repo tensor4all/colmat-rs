@@ -1245,13 +1245,7 @@ mod tests {
 		let mut m_seq = vec![0.0_f32; n];
 		let mut s_seq = vec![0.0_f32; n];
 		compute_eigenvalues_f32(
-			&mut m_seq,
-			&mut s_seq,
-			&d,
-			&z,
-			1.5,
-			1,
-			Par::Seq,
+			&mut m_seq, &mut s_seq, &d, &z, 1.5, 1, Par::Seq,
 		);
 		for threads in [2usize, 3, 8] {
 			let (m_par, s_par) = crate::team::with_team(threads, |par| {
