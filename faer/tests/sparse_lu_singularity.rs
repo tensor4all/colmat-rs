@@ -9,13 +9,13 @@
 //! pin the exact-zero behaviour that stays and check the estimate against a
 //! dense reference.
 use colmat::dyn_stack::{MemBuffer, MemStack};
+use colmat::linalg::solvers::DenseSolveCore;
 use colmat::sparse::SparseColMat;
 use colmat::sparse::Triplet;
 use colmat::sparse::linalg::LuError;
 use colmat::sparse::linalg::{SupernodalThreshold, lu::*};
 use colmat::traits::ComplexField;
 use colmat::traits::ext::ComplexFieldExt;
-use colmat::linalg::solvers::DenseSolveCore;
 use colmat::traits::math_utils::from_f64;
 use colmat::{Par, ParShape};
 
@@ -59,9 +59,11 @@ fn with_lu<T: ComplexField, R>(
 	)
 	.unwrap();
 	let mut num = NumericLu::new();
-	let mut mem = MemBuffer::new(
-		sym.factorize_numeric_lu_scratch::<T>(ParShape::Seq, Default::default()),
-	);
+	let mut mem =
+		MemBuffer::new(sym.factorize_numeric_lu_scratch::<T>(
+			ParShape::Seq,
+			Default::default(),
+		));
 	let res = sym.factorize_numeric_lu(
 		&mut num,
 		a.as_ref(),
@@ -81,7 +83,8 @@ fn estimate<T: ComplexField>(
 ) -> Result<T::Real, LuError> {
 	with_lu(a, threshold, |res| match res {
 		Ok(f) => {
-			let mut mem = MemBuffer::new(f.rcond_estimate_scratch(ParShape::Seq));
+			let mut mem =
+				MemBuffer::new(f.rcond_estimate_scratch(ParShape::Seq));
 			Ok(f.rcond_estimate(Par::Seq, MemStack::new(&mut mem)))
 		},
 		Err(e) => Err(e),
@@ -135,12 +138,14 @@ fn assert_estimate_matches_reference<T: ComplexField>() {
 	];
 	let a = from_rows::<T>(&rows);
 	for threshold in BACKENDS {
-		let est = estimate(&a, threshold).expect("well-conditioned matrix must factor");
+		let est = estimate(&a, threshold)
+			.expect("well-conditioned matrix must factor");
 		let reference = exact_rcond(&a);
 		// an upper bound, so `est` sits above the reference by at most the
 		// rounding slack; an overly optimistic estimate would fall below it
 		let slack = from_f64::<T::Real>(1e-5);
-		let lower = reference.clone() * (from_f64::<T::Real>(1.0) - slack.clone());
+		let lower =
+			reference.clone() * (from_f64::<T::Real>(1.0) - slack.clone());
 		let upper = reference.clone() * (from_f64::<T::Real>(1.0) + slack);
 		assert!(est >= lower, "{est:?} vs {reference:?}");
 		// and this fixture is not a Hager counterexample: the estimate is tight
@@ -181,13 +186,19 @@ fn exactly_singular_matrix_is_reported() {
 fn exact_zero_pivot_is_still_an_error() {
 	// a pivot that is exactly zero keeps returning the structured error, in both
 	// backends; the estimate does not replace it
-	let a =
-		from_rows::<f64>(&[&[1.0, 1.0, 1.0], &[1.0, 2.0, 3.0], &[2.0, 3.0, 4.0]]);
+	let a = from_rows::<f64>(&[
+		&[1.0, 1.0, 1.0],
+		&[1.0, 2.0, 3.0],
+		&[2.0, 3.0, 4.0],
+	]);
 	for threshold in BACKENDS {
 		assert_numeric_singular(&a, threshold);
 	}
-	let diagonal =
-		from_rows::<f64>(&[&[1.0, 0.0, 0.0], &[0.0, 0.0, 0.0], &[0.0, 0.0, 1.0]]);
+	let diagonal = from_rows::<f64>(&[
+		&[1.0, 0.0, 0.0],
+		&[0.0, 0.0, 0.0],
+		&[0.0, 0.0, 1.0],
+	]);
 	for threshold in BACKENDS {
 		assert_numeric_singular(&diagonal, threshold);
 	}
@@ -198,7 +209,8 @@ fn near_singular_matrix_has_a_small_estimate() {
 	let eps = 1e-13;
 	let a = from_rows::<f64>(&[&[1.0, 1.0], &[1.0, 1.0 + eps]]);
 	for threshold in BACKENDS {
-		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		let rc =
+			estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		// kappa_1 = 1 / rcond is of the order 4 / eps
 		assert!(rc < 1e-11, "rcond {rc:?}");
 		assert!(rc > 1e-15, "rcond {rc:?}");
@@ -213,7 +225,8 @@ fn uniform_probe_blind_spot_is_not_a_false_positive() {
 	let delta = 1e-8;
 	let a = from_rows::<f64>(&[&[1.0, 1.0 - delta], &[1.0 - delta, 1.0]]);
 	for threshold in BACKENDS {
-		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		let rc =
+			estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		let expected = delta / (2.0 - delta);
 		assert!((rc - expected).abs() < 1e-3 * expected, "rcond {rc:?}");
 	}
@@ -240,7 +253,8 @@ fn alternating_sign_probe_catches_a_missed_maximizing_column() {
 		"dense reference {reference:?} vs {true_rcond:?}"
 	);
 	for threshold in BACKENDS {
-		let est = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		let est =
+			estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		// the estimate is an upper bound of the true reciprocal condition
 		// number, so it may not fall below it by more than rounding: both the
 		// dense reference and the triangular solves carry a relative error of
@@ -263,13 +277,18 @@ fn ill_conditioned_three_by_three_estimate() {
 		&[4.0, 3.0, 1.0 + eps],
 	]);
 	for threshold in BACKENDS {
-		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		let rc =
+			estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		assert!(rc < 1e-9, "rcond {rc:?}");
 	}
-	let well =
-		from_rows::<f64>(&[&[2.0, 1.0, 1.0], &[4.0, 3.0, 1.0], &[4.0, 3.0, 2.0]]);
+	let well = from_rows::<f64>(&[
+		&[2.0, 1.0, 1.0],
+		&[4.0, 3.0, 1.0],
+		&[4.0, 3.0, 2.0],
+	]);
 	for threshold in BACKENDS {
-		let rc = estimate(&well, threshold).expect("a nonsingular matrix must factor");
+		let rc = estimate(&well, threshold)
+			.expect("a nonsingular matrix must factor");
 		assert!(rc > 1e-2, "rcond {rc:?}");
 	}
 }
@@ -278,7 +297,8 @@ fn ill_conditioned_three_by_three_estimate() {
 fn well_conditioned_control_is_not_flagged() {
 	let a = from_rows::<f64>(&[&[4.0, 1.0], &[1.0, 3.0]]);
 	for threshold in BACKENDS {
-		let rc = estimate(&a, threshold).expect("well-conditioned matrix must factor");
+		let rc = estimate(&a, threshold)
+			.expect("well-conditioned matrix must factor");
 		// exact value: 1 / (5 * 5 / 11) = 11 / 25
 		assert!((rc - 0.44).abs() < 1e-12, "rcond {rc:?}");
 	}
@@ -292,7 +312,8 @@ fn well_conditioned_control_is_not_flagged() {
 	];
 	let a = from_rows::<f64>(&rows);
 	for threshold in BACKENDS {
-		let rc = estimate(&a, threshold).expect("well-conditioned matrix must factor");
+		let rc = estimate(&a, threshold)
+			.expect("well-conditioned matrix must factor");
 		assert!(rc > 0.1, "rcond {rc:?}");
 	}
 }
@@ -302,16 +323,21 @@ fn asymmetric_exact_estimate() {
 	// A = [[1, 1, 1], [0, 1, 0], [0, 0, 1]] has ||A||_1 = 2 and
 	// ||A^{-1}||_1 = 2, so rcond = 1/4, while the same computation on the
 	// transpose would give 1/(3*3) = 1/9: a transposed estimate fails here
-	let a =
-		from_rows::<f64>(&[&[1.0, 1.0, 1.0], &[0.0, 1.0, 0.0], &[0.0, 0.0, 1.0]]);
+	let a = from_rows::<f64>(&[
+		&[1.0, 1.0, 1.0],
+		&[0.0, 1.0, 0.0],
+		&[0.0, 0.0, 1.0],
+	]);
 	for threshold in BACKENDS {
-		let rc = estimate(&a, threshold).expect("a nonsingular matrix must factor");
+		let rc =
+			estimate(&a, threshold).expect("a nonsingular matrix must factor");
 		assert!((rc - 0.25).abs() < 1e-15, "rcond {rc:?}");
 	}
 	// A = [[1, 2], [3, 4]]: 1 / (6 * 3.5) = 1/21
 	let small = from_rows::<f64>(&[&[1.0, 2.0], &[3.0, 4.0]]);
 	for threshold in BACKENDS {
-		let rc = estimate(&small, threshold).expect("a nonsingular matrix must factor");
+		let rc = estimate(&small, threshold)
+			.expect("a nonsingular matrix must factor");
 		assert!((rc - 1.0 / 21.0).abs() < 1e-15, "rcond {rc:?}");
 	}
 }
@@ -319,11 +345,8 @@ fn asymmetric_exact_estimate() {
 #[test]
 fn rescaling_does_not_change_the_estimate() {
 	// a power of two scales every entry exactly, so the estimate is unchanged
-	let rows: [&[f64]; 3] = [
-		&[2.0, 1.0, 0.0],
-		&[1.0, 3.0, 1.0],
-		&[0.0, 1.0, 4.0],
-	];
+	let rows: [&[f64]; 3] =
+		[&[2.0, 1.0, 0.0], &[1.0, 3.0, 1.0], &[0.0, 1.0, 4.0]];
 	let a = from_rows::<f64>(&rows);
 	let scaled = csc(3, |i, j| rows[i][j] * 1024.0);
 	for threshold in BACKENDS {
@@ -338,11 +361,7 @@ fn complex_estimate_matches_dense_reference() {
 	use colmat::c64;
 	let entries = [
 		[c64::new(3.0, 1.0), c64::new(1.0, 0.0), c64::new(0.0, 0.0)],
-		[
-			c64::new(-1.0, 0.0),
-			c64::new(2.0, -1.0),
-			c64::new(1.0, 0.0),
-		],
+		[c64::new(-1.0, 0.0), c64::new(2.0, -1.0), c64::new(1.0, 0.0)],
 		[c64::new(0.0, 0.0), c64::new(1.0, 1.0), c64::new(4.0, 0.0)],
 	];
 	let a = csc::<c64>(3, |i, j| entries[i][j]);
@@ -375,4 +394,3 @@ fn complex_estimate_matches_dense_reference() {
 		}
 	}
 }
-

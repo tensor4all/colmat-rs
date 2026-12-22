@@ -26,10 +26,10 @@ use colmat::linalg::gevd::{
 	SchurReorderError as GevdSchurReorderError, SelfAdjointGevdError,
 };
 use colmat::linalg::lu::banded::BandedLuError;
-use colmat::linalg::qr::banded::BandedQrError;
 use colmat::linalg::lu::tridiagonal::TridiagonalError;
 use colmat::linalg::pfaffian::PfaffianError;
 use colmat::linalg::polar::PolarError;
+use colmat::linalg::qr::banded::BandedQrError;
 use colmat::linalg::svd::SvdError;
 use colmat::matrix_free::bicgstab::BicgError;
 use colmat::matrix_free::conjugate_gradient::CgError;

@@ -2326,8 +2326,11 @@ impl<'a, I: Index, T: ComplexField> LuRef<'a, I, T> {
 	///
 	/// # panics
 	/// - panics if `self.nrows() != self.ncols()`
-	pub fn rcond_estimate(self, mut par: Par<'_>, stack: &mut MemStack) -> T::Real
-	{
+	pub fn rcond_estimate(
+		self,
+		mut par: Par<'_>,
+		stack: &mut MemStack,
+	) -> T::Real {
 		let n = self.symbolic.nrows();
 		let a_norm_1 = self.numeric.a_norm_1.clone();
 		if n == 0 {

@@ -2192,83 +2192,84 @@ mod mixed_destination_sealed {
 		Rhs: 'static + Copy + Send + Sync,
 	{
 		unsafe fn mixed_gemm_run(
-		dst: *mut f64,
-		dst_cs: isize,
-		dst_rs: isize,
-		m: usize,
-		n: usize,
-		k: usize,
-		accum: Accum,
-		lhs: *const Lhs,
-		lhs_cs: isize,
-		lhs_rs: isize,
-		rhs: *const Rhs,
-		rhs_cs: isize,
-		rhs_rs: isize,
-		alpha: f64,
-		par: Par,
-	) {
-		if m == 0 || n == 0 {
-			return;
-		}
-		if k == 0 {
-			if accum == Accum::Replace {
-				for j in 0..n {
-					for i in 0..m {
-						let out = dst.wrapping_offset(
-							(i as isize).wrapping_mul(dst_rs)
-								.wrapping_add((j as isize).wrapping_mul(dst_cs)),
-						);
-						*out = 0.0;
+			dst: *mut f64,
+			dst_cs: isize,
+			dst_rs: isize,
+			m: usize,
+			n: usize,
+			k: usize,
+			accum: Accum,
+			lhs: *const Lhs,
+			lhs_cs: isize,
+			lhs_rs: isize,
+			rhs: *const Rhs,
+			rhs_cs: isize,
+			rhs_rs: isize,
+			alpha: f64,
+			par: Par,
+		) {
+			if m == 0 || n == 0 {
+				return;
+			}
+			if k == 0 {
+				if accum == Accum::Replace {
+					for j in 0..n {
+						for i in 0..m {
+							let out = dst.wrapping_offset(
+								(i as isize).wrapping_mul(dst_rs).wrapping_add(
+									(j as isize).wrapping_mul(dst_cs),
+								),
+							);
+							*out = 0.0;
+						}
 					}
 				}
-			}
-			return;
-		}
-		let read_dst = accum != Accum::Replace;
-		let _ = match par {
-			#[cfg(feature = "threadteam")]
-			Par::Team(team) => {
-				crate::utils::team::mixed_gemm_tiled(
-					team,
-					m,
-					n,
-					k,
-					crate::utils::cost::gemm_ns_per_mac::<f64>(),
-					dst,
-					dst_cs,
-					dst_rs,
-					read_dst,
-					lhs,
-					lhs_cs,
-					lhs_rs,
-					rhs,
-					rhs_cs,
-					rhs_rs,
-					alpha,
-				);
 				return;
-			},
-			other => other,
-		};
-		gemm::gemm_mixed(
-			m,
-			n,
-			k,
-			dst,
-			dst_cs,
-			dst_rs,
-			read_dst,
-			lhs,
-			lhs_cs,
-			lhs_rs,
-			rhs,
-			rhs_cs,
-			rhs_rs,
-			if read_dst { 1.0 } else { 0.0 },
-			alpha,
-			gemm::Parallelism::None,
-		);
+			}
+			let read_dst = accum != Accum::Replace;
+			let _ = match par {
+				#[cfg(feature = "threadteam")]
+				Par::Team(team) => {
+					crate::utils::team::mixed_gemm_tiled(
+						team,
+						m,
+						n,
+						k,
+						crate::utils::cost::gemm_ns_per_mac::<f64>(),
+						dst,
+						dst_cs,
+						dst_rs,
+						read_dst,
+						lhs,
+						lhs_cs,
+						lhs_rs,
+						rhs,
+						rhs_cs,
+						rhs_rs,
+						alpha,
+					);
+					return;
+				},
+				other => other,
+			};
+			gemm::gemm_mixed(
+				m,
+				n,
+				k,
+				dst,
+				dst_cs,
+				dst_rs,
+				read_dst,
+				lhs,
+				lhs_cs,
+				lhs_rs,
+				rhs,
+				rhs_cs,
+				rhs_rs,
+				if read_dst { 1.0 } else { 0.0 },
+				alpha,
+				gemm::Parallelism::None,
+			);
 		}
 	}
 }
@@ -2284,10 +2285,12 @@ where
 /// Side of an output tile processed by [`mixed_c64_product`].
 const MIXED_C64_BLOCK: usize = 16;
 
-/// Runs `f` with one packing buffer sized for `req`, reusing this thread's buffer under `std`
-/// (so a warm call allocates nothing) and allocating one per call without `std`. The buffer is
+/// Runs `f` with one buffer sized for `req` (a packing buffer, or the block apply's row-split
+/// partials), reusing this thread's buffer under `std`
+/// (so a warm call allocates nothing) and allocating one per call without `std`. A nested use on
+/// the same thread allocates its own. In a product call the buffer is
 /// shared by every output tile of one product call.
-fn with_c64_panel<R>(
+pub(crate) fn with_thread_panel<R>(
 	req: StackReq,
 	f: impl FnOnce(&mut [MaybeUninit<u8>]) -> R,
 ) -> R {
@@ -2363,15 +2366,17 @@ pub(crate) unsafe fn mixed_c64_product(
 		gemm::Parallelism::None,
 	);
 	let mut product = [zero; MIXED_C64_BLOCK * MIXED_C64_BLOCK];
-	with_c64_panel(req, |buf| {
+	with_thread_panel(req, |buf| {
 		let mut j0 = 0;
 		while j0 < n {
 			let nc = (n - j0).min(MIXED_C64_BLOCK);
 			let mut i0 = 0;
 			while i0 < m {
 				let mc = (m - i0).min(MIXED_C64_BLOCK);
-				let lhs_block = lhs.wrapping_offset((i0 as isize).wrapping_mul(lhs_rs));
-				let rhs_block = rhs.wrapping_offset((j0 as isize).wrapping_mul(rhs_cs));
+				let lhs_block =
+					lhs.wrapping_offset((i0 as isize).wrapping_mul(lhs_rs));
+				let rhs_block =
+					rhs.wrapping_offset((j0 as isize).wrapping_mul(rhs_cs));
 				let stack = MemStack::new(buf);
 				gemm::gemm_mixed_c64_with_stack(
 					mc,
@@ -2400,9 +2405,11 @@ pub(crate) unsafe fn mixed_c64_product(
 						}
 						let contribution = alpha * value;
 						let out = dst.wrapping_offset(
-							((i0 + ii) as isize).wrapping_mul(dst_rs).wrapping_add(
-								((j0 + jj) as isize).wrapping_mul(dst_cs),
-							),
+							((i0 + ii) as isize)
+								.wrapping_mul(dst_rs)
+								.wrapping_add(
+									((j0 + jj) as isize).wrapping_mul(dst_cs),
+								),
 						);
 						if read_dst {
 							*out += contribution;
@@ -2447,8 +2454,11 @@ macro_rules! impl_mixed_c64_destination {
 						for j in 0..n {
 							for i in 0..m {
 								let out = dst.wrapping_offset(
-									(i as isize).wrapping_mul(dst_rs)
-										.wrapping_add((j as isize).wrapping_mul(dst_cs)),
+									(i as isize)
+										.wrapping_mul(dst_rs)
+										.wrapping_add(
+											(j as isize).wrapping_mul(dst_cs),
+										),
 								);
 								*out = crate::c64::new(0.0, 0.0);
 							}
@@ -2484,8 +2494,21 @@ macro_rules! impl_mixed_c64_destination {
 					other => other,
 				};
 				mixed_c64_product(
-					m, n, k, dst, dst_cs, dst_rs, read_dst, lhs.cast(), lhs_cs,
-					lhs_rs, rhs, rhs_cs, rhs_rs, alpha, conj_lhs,
+					m,
+					n,
+					k,
+					dst,
+					dst_cs,
+					dst_rs,
+					read_dst,
+					lhs.cast(),
+					lhs_cs,
+					lhs_rs,
+					rhs,
+					rhs_cs,
+					rhs_rs,
+					alpha,
+					conj_lhs,
 				);
 			}
 		}
@@ -2764,15 +2787,25 @@ mod tests {
 		use crate::utils::team::stats;
 		let _gate = crate::utils::team::team_turn();
 		crate::team::with_team(4, |mut team| {
-			for (n, dispatches) in [(8usize, false), (64, false), (2048, true)] {
-				let lhs = Mat::<f64>::from_fn(n, 1, |i, _| 1.0 + i as f64 * 1e-3);
-				let rhs = Mat::<f64>::from_fn(1, n, |_, j| 2.0 - j as f64 * 1e-3);
+			for (n, dispatches) in [(8usize, false), (64, false), (2048, true)]
+			{
+				let lhs =
+					Mat::<f64>::from_fn(n, 1, |i, _| 1.0 + i as f64 * 1e-3);
+				let rhs =
+					Mat::<f64>::from_fn(1, n, |_, j| 2.0 - j as f64 * 1e-3);
 				let mut seq = Mat::<f64>::zeros(n, n);
 				let mut par = Mat::<f64>::zeros(n, n);
 				matmul(&mut seq, Accum::Replace, &lhs, &rhs, 1.0, Par::Seq);
 				stats::enable(true);
 				let _ = stats::take();
-				matmul(&mut par, Accum::Replace, &lhs, &rhs, 1.0, team.reborrow());
+				matmul(
+					&mut par,
+					Accum::Replace,
+					&lhs,
+					&rhs,
+					1.0,
+					team.reborrow(),
+				);
 				stats::enable(false);
 				let s = stats::take();
 				let regions = s.run[2..].iter().sum::<usize>()
@@ -3162,7 +3195,8 @@ mod tests {
 				1.0,
 				Par::Seq,
 			);
-			let mut mat_first_buf = alloc::vec![MaybeUninit::<f64>::uninit(); s];
+			let mut mat_first_buf =
+				alloc::vec![MaybeUninit::<f64>::uninit(); s];
 			let mat_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut mat_first_buf,
@@ -3176,7 +3210,8 @@ mod tests {
 				1.0,
 				Par::Seq,
 			);
-			let mut vec_first_buf = alloc::vec![MaybeUninit::<f64>::uninit(); s];
+			let mut vec_first_buf =
+				alloc::vec![MaybeUninit::<f64>::uninit(); s];
 			let vec_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut vec_first_buf,
@@ -3258,8 +3293,10 @@ mod tests {
 		}
 		for &(c, s) in &[(141usize, 73usize), (64, 37)] {
 			let o = Mat::<f32>::from_fn(c, s, |i, j| val_f64(i, j) as f32);
-			let x = Mat::<f32>::from_fn(c, 1, |i, _| val_f64(i + 17, 31) as f32);
-			let mut mat_first_buf = alloc::vec![MaybeUninit::<f32>::uninit(); s];
+			let x =
+				Mat::<f32>::from_fn(c, 1, |i, _| val_f64(i + 17, 31) as f32);
+			let mut mat_first_buf =
+				alloc::vec![MaybeUninit::<f32>::uninit(); s];
 			let mat_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut mat_first_buf,
@@ -3273,7 +3310,8 @@ mod tests {
 				1.0f32,
 				Par::Seq,
 			);
-			let mut vec_first_buf = alloc::vec![MaybeUninit::<f32>::uninit(); s];
+			let mut vec_first_buf =
+				alloc::vec![MaybeUninit::<f32>::uninit(); s];
 			let vec_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut vec_first_buf,
@@ -3360,7 +3398,8 @@ mod tests {
 				let v = val_c64(i + 17, 31);
 				c32::new(v.re as f32, v.im as f32)
 			});
-			let mut mat_first_buf = alloc::vec![MaybeUninit::<c32>::uninit(); s];
+			let mut mat_first_buf =
+				alloc::vec![MaybeUninit::<c32>::uninit(); s];
 			let mat_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut mat_first_buf,
@@ -3374,7 +3413,8 @@ mod tests {
 				c32::new(1.0, 0.0),
 				Par::Seq,
 			);
-			let mut vec_first_buf = alloc::vec![MaybeUninit::<c32>::uninit(); s];
+			let mut vec_first_buf =
+				alloc::vec![MaybeUninit::<c32>::uninit(); s];
 			let vec_first = matmul_with_conj_uninit(
 				MatUninitMut::from_column_major_slice_mut(
 					&mut vec_first_buf,
@@ -3408,7 +3448,11 @@ mod tests {
 	/// `private_gemm_x86` product and the row-major-lhs `O^T x` does not. The gate sits above the
 	/// `Par` match, so pinning the branch on a team pins the sequential call as well
 	/// (tensor4all/tenferro-rs#3039, colmat-rs#388).
-	#[cfg(all(target_arch = "x86_64", feature = "std", feature = "threadteam"))]
+	#[cfg(all(
+		target_arch = "x86_64",
+		feature = "std",
+		feature = "threadteam"
+	))]
 	#[test]
 	fn rowmajor_matvec_uninit_leaves_the_packed_gemm_kernel_alone() {
 		use crate::utils::team::{kernel, stats};
@@ -3518,7 +3562,8 @@ mod tests {
 				// SAFETY: `xgetbv1` was checked above.
 				let before = unsafe { in_use() } & UPPER;
 				::core::assert_eq!(
-					before, 0,
+					before,
+					0,
 					"{label}: upper vector state not clean before call ({before:#04x})"
 				);
 				let dst = matmul_with_conj_uninit(
@@ -3534,13 +3579,15 @@ mod tests {
 				let after = unsafe { in_use() } & UPPER;
 				core::hint::black_box(&dst);
 				::core::assert_eq!(
-					after, 0,
+					after,
+					0,
 					"{label}: upper vector state dirty after call ({after:#04x})"
 				);
 			};
 
 		// Column-major n == 1 (`O y`, shape of tensor4all/tenferro-rs#3042)
-		let o = Mat::<f64>::from_fn(47, 8, |i, j| ((i * 3 + j) % 7) as f64 * 0.1);
+		let o =
+			Mat::<f64>::from_fn(47, 8, |i, j| ((i * 3 + j) % 7) as f64 * 0.1);
 		let y = Mat::<f64>::from_fn(8, 1, |j, _| (j % 11) as f64 * 0.1);
 		check("O y (47x8x1)", o.as_ref(), y.as_ref());
 

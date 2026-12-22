@@ -154,7 +154,9 @@ fn l2_bytes() -> Option<usize> {
 	}
 	#[allow(unused_unsafe)]
 	// SAFETY: CPUID exists on every x86_64 CPU
-	let cpuid = |leaf: u32, sub: u32| unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) };
+	let cpuid = |leaf: u32, sub: u32| unsafe {
+		core::arch::x86_64::__cpuid_count(leaf, sub)
+	};
 	let vendor = cpuid(0, 0);
 	let max_leaf = vendor.eax;
 	let is = |name: &[u8; 12]| {

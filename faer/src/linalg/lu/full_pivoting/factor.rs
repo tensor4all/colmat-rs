@@ -636,7 +636,9 @@ fn rank_one_update_and_best_in_matrix_small<T: ComplexField>(
 		if let (Some(dst), Some(lhs)) =
 			(dst.rb_mut().try_as_col_major_mut(), lhs.try_as_col_major())
 		{
-			return update_and_best_in_mat_simd_small(dst, lhs, top, pivot, align);
+			return update_and_best_in_mat_simd_small(
+				dst, lhs, top, pivot, align,
+			);
 		}
 	}
 	if let Some(p) = pivot.swap_with {
@@ -1633,9 +1635,9 @@ mod tests {
 			let mut col_inv = vec![0; n];
 			let par = Par::Seq;
 			let params = default();
-			let mut scratch = MemBuffer::new(lu_in_place_scratch::<usize, f64>(
-				n, n, par.shape(), params,
-			));
+			let mut scratch = MemBuffer::new(
+				lu_in_place_scratch::<usize, f64>(n, n, par.shape(), params),
+			);
 			let (info, _, _) = lu_in_place(
 				lu.as_mut(),
 				&mut row,

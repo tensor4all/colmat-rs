@@ -1566,16 +1566,15 @@ mod evd_qr_tests {
 	/// right bound for a backward-stable iteration and not widened for this case.
 	#[test]
 	fn sterf_finite_spectrum_near_sqrt_dbl_max() {
-		let roots = [
-			-1.246979603717467_f64,
-			0.445041867912629,
-			1.801937735804838,
-		];
+		let roots =
+			[-1.246979603717467_f64, 0.445041867912629, 1.801937735804838];
 		let mut failures = Vec::new();
 		// `normalize_range` is shared: the vector QR and divide-and-conquer paths take the same
 		// rescale, so all three routines are driven through the same magnitudes
 		for routine in ["sterf", "qr_algorithm", "divide_and_conquer"] {
-			for &s in &[1e150_f64, 3e153, 5e153, 6e153, 1e154, 1e155, 1e160, 1e300] {
+			for &s in
+				&[1e150_f64, 3e153, 5e153, 6e153, 1e154, 1e155, 1e160, 1e300]
+			{
 				let mut d = [0.0, 0.0, s];
 				let mut e = [s, s, 0.0];
 				let mut u = Mat::<f64>::zeros(3, 3);
@@ -1589,7 +1588,9 @@ mod evd_qr_tests {
 				);
 				let r = match routine {
 					"sterf" => sterf(dm, em),
-					"qr_algorithm" => qr_algorithm(dm, em, Some(u.as_mut()), None),
+					"qr_algorithm" => {
+						qr_algorithm(dm, em, Some(u.as_mut()), None)
+					},
 					_ => divide_and_conquer(
 						dm,
 						em,
@@ -1602,7 +1603,8 @@ mod evd_qr_tests {
 					),
 				};
 				if r.is_err() {
-					failures.push(format!("{routine}, s = {s:e}: returned {r:?}"));
+					failures
+						.push(format!("{routine}, s = {s:e}: returned {r:?}"));
 					continue;
 				}
 				if let Some(x) = d.iter().find(|x| !x.is_finite()) {
@@ -1612,7 +1614,9 @@ mod evd_qr_tests {
 					continue;
 				}
 				if routine != "sterf" && !u.as_ref().norm_max().is_finite() {
-					failures.push(format!("{routine}, s = {s:e}: non-finite eigenvectors"));
+					failures.push(format!(
+						"{routine}, s = {s:e}: non-finite eigenvectors"
+					));
 				}
 				// the vector paths do not promise ascending order, `sterf` does
 				d.sort_by(|a, b| a.partial_cmp(b).unwrap());

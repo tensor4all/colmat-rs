@@ -260,11 +260,7 @@ where
 	let team_shape = [(64, 131, 64)];
 	let shapes = if team { &team_shape[..] } else { &ordinary[..] };
 	let layouts = &[Layout::ColMajor, Layout::RowMajor, Layout::Reversed][..];
-	let alphas = [
-		c64::new(0.0, 0.0),
-		c64::new(1.0, 0.0),
-		c64::new(0.75, -0.5),
-	];
+	let alphas = [c64::new(0.0, 0.0), c64::new(1.0, 0.0), c64::new(0.75, -0.5)];
 	for &(m, k, n) in shapes {
 		for &layout in layouts {
 			for accum in [Accum::Replace, Accum::Add] {
@@ -316,10 +312,9 @@ fn c64_f64_pairs_match_the_fx128_oracle_on_a_team() {
 fn c64_conjugation_keeps_the_real_operand_untouched() {
 	let lhs = Mat::from_fn(1, 1, |_, _| c64::new(1.0, 2.0));
 	let rhs = Mat::from_fn(1, 1, |_, _| 3.0_f64);
-	for (conj, expected) in [
-		(false, c64::new(3.0, 6.0)),
-		(true, c64::new(3.0, -6.0)),
-	] {
+	for (conj, expected) in
+		[(false, c64::new(3.0, 6.0)), (true, c64::new(3.0, -6.0))]
+	{
 		let mut dst = Mat::<c64>::zeros(1, 1);
 		if conj {
 			mixed_matmul(
@@ -362,9 +357,9 @@ fn shape_panics_happen_before_output_mutation() {
 	}));
 	assert!(result.is_err());
 	assert!(
-		dst.as_ref().col_iter().all(|col| col
-			.iter()
-			.all(|&x| x == c64::new(-777.0, 123.0)))
+		dst.as_ref()
+			.col_iter()
+			.all(|col| col.iter().all(|&x| x == c64::new(-777.0, 123.0)))
 	);
 }
 
