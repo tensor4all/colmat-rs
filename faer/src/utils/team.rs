@@ -606,16 +606,14 @@ pub(crate) mod kernel {
 		sections
 	}
 
-	/// The L3 size the kernel blocks with: the detected sizes under the floors the kernel
-	/// applies to them.
+	/// The L3 size the kernel blocks with, from the kernel's own cache query. `gemm-common`
+	/// detects its sizes differently (on Linux the kernel scales one core's share of an L3
+	/// domain by the physical cores, so several domains add up), and a gate that asks it can
+	/// disagree with the kernel about `tall` (colmat-rs#44).
 	pub(super) fn l3_bytes() -> usize {
-		let info = *gemm_common::cache::CACHE_INFO;
-		let l1 = info[0].cache_bytes.max(32 * 1024);
-		let l2 = info[1].cache_bytes.max(256 * 1024).max(l1.saturating_mul(4));
-		info[2]
-			.cache_bytes
-			.max(2 * 1024 * 1024)
-			.max(l2.saturating_mul(4))
+		private_gemm_x86::bench_internals::cache_elems()
+			.2
+			.saturating_mul(core::mem::size_of::<f64>())
 	}
 
 	/// The width at which `team` runs a product of serial time `estimate` through a kernel
@@ -3661,72 +3659,110 @@ mod tests {
 				"tall full and tail blocks at k={k}"
 			);
 		}
+	}
 
-		// Both destination orientations (column-major vs row-major) through `grid_sections`.
-		let host_l3 = kernel::l3_bytes();
-		let tall_full = host_l3 / 8 / 64 / 8;
-		let tall_tail = host_l3 / 8 / 64;
-		for (k, non_tall, tall_full_only, tall_both) in
-			[(511usize, 1u32, 2u32, 2u32), (512, 1, 2, 2), (513, 2, 3, 4)]
-		{
-			// Column-major (`|rs| <= |cs|`): `(tall_full, 64)` is tall on full blocks,
-			// `(64, tall_full)` is not.
-			assert_eq!(
-				kernel::grid_sections::<f64>(
-					tall_full,
-					64,
-					k,
-					1,
-					tall_full as isize
-				),
-				tall_full_only,
-				"col-major tall at k={k}"
-			);
-			assert_eq!(
-				kernel::grid_sections::<f64>(
-					tall_tail,
-					64,
-					k,
-					1,
-					tall_tail as isize
-				),
-				tall_both,
-				"col-major tall-with-tail at k={k}"
-			);
-			assert_eq!(
-				kernel::grid_sections::<f64>(64, tall_full, k, 1, 64),
-				non_tall,
-				"col-major wide at k={k}"
-			);
-			// Row-major (`|rs| > |cs|`): the kernel transposes `(m, n)`, flipping the predicate.
-			assert_eq!(
-				kernel::grid_sections::<f64>(tall_full, 64, k, 64, 1),
-				non_tall,
-				"row-major swapped-to-wide at k={k}"
-			);
-			assert_eq!(
-				kernel::grid_sections::<f64>(
-					64,
-					tall_full,
-					k,
-					tall_full as isize,
-					1
-				),
-				tall_full_only,
-				"row-major swapped-to-tall at k={k}"
-			);
-			assert_eq!(
-				kernel::grid_sections::<f64>(
-					64,
-					tall_tail,
-					k,
-					tall_tail as isize,
-					1
-				),
-				tall_both,
-				"row-major swapped-to-tall-with-tail at k={k}"
-			);
-		}
+	/// [`kernel::grid_sections`] against the forks the kernel itself makes, on both sides of
+	/// its `tall` threshold on this host and in both destination orientations. The expectation
+	/// is the running kernel's own count, so a gate that reads another cache size than the
+	/// kernel does fails here.
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn kernel_sections_match_the_forks_the_kernel_makes() {
+		use private_gemm_x86::{
+			Accum as KAccum, DType, DstKind, IType, bench_internals, gemm_with,
+		};
+		let Some((feat, _)) = super::kernel::available::<f64>() else {
+			return;
+		};
+		// the rows that make a 512-deep f64 block tall (`l3 / 64 / 8`, l3 in elements)
+		let tall_rows = bench_internals::cache_elems().2 / 64 / 8;
+		let n = 4usize;
+		let _turn = team_turn();
+		let team = team_of(2);
+		let mut exec = team.exec(2);
+		exec.team(|mut token| {
+			for k in [511usize, 512, 513] {
+				for m in [tall_rows - 1, tall_rows] {
+					for row_major in [false, true] {
+						// the kernel's `(m, n)` is `(m, n)` either way: a row-major
+						// destination is the transposed product
+						let (rows, cols) =
+							if row_major { (n, m) } else { (m, n) };
+						let (dst_rs, dst_cs) = if row_major {
+							(m as isize, 1isize)
+						} else {
+							(1isize, m as isize)
+						};
+						// every row of depth aliases one vector (stride 0), so the tall
+						// operand costs `m` elements and not `m * k`
+						let long = vec![1.0f64; m];
+						let short = vec![1.0f64; k * n];
+						let (lhs, lhs_rs, lhs_cs) = if row_major {
+							(short.as_ptr(), k as isize, 1isize)
+						} else {
+							(long.as_ptr(), 1isize, 0isize)
+						};
+						let (rhs, rhs_rs, rhs_cs) = if row_major {
+							(long.as_ptr(), 0isize, 1isize)
+						} else {
+							(short.as_ptr(), 1isize, k as isize)
+						};
+						let mut dst = vec![0.0f64; m * n];
+						let alpha = 1.0f64;
+						let forks = AtomicUsize::new(0);
+						super::kernel::with_fork(token.reborrow(), 2, |fork| {
+							let recording = Recording {
+								inner: fork,
+								seen: Default::default(),
+								runs: AtomicUsize::new(0),
+							};
+							unsafe {
+								gemm_with(
+									DType::F64,
+									IType::U64,
+									feat,
+									rows,
+									cols,
+									k,
+									dst.as_mut_ptr() as *mut (),
+									dst_rs,
+									dst_cs,
+									core::ptr::null(),
+									core::ptr::null(),
+									DstKind::Full,
+									KAccum::Replace,
+									lhs as *const (),
+									lhs_rs,
+									lhs_cs,
+									false,
+									core::ptr::null(),
+									0,
+									rhs as *const (),
+									rhs_rs,
+									rhs_cs,
+									false,
+									&raw const alpha as *const (),
+									&recording,
+								);
+							}
+							forks.store(
+								recording.runs.into_inner(),
+								Ordering::Relaxed,
+							);
+						});
+						assert!(dst.iter().all(|&x| x == k as f64));
+						assert_eq!(
+							kernel::grid_sections::<f64>(
+								rows, cols, k, dst_rs, dst_cs
+							) as usize,
+							forks.into_inner(),
+							"m={m} k={k} row_major={row_major}"
+						);
+					}
+				}
+			}
+		})
+		.expect("a team token");
 	}
 
 	/// Records the thread of every participant of the fork it wraps.

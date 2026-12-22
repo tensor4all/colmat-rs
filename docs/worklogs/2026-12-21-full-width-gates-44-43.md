@@ -8,7 +8,8 @@
   row block for that block's depth) holds. The equal-area lower-triangular route opens one flat
   section at any depth. The x86 triangular product's non-team route asks a two-section gate. The `K == 1`
   rank update was already on `cost::par_width` on main (`#417`). The counts come from reading
-  `t4a-private-gemm-x86` 0.1.33, not from a measurement.
+  `t4a-private-gemm-x86` 0.1.33; on x86_64 a test counts the running kernel's forks on both sides
+  of the threshold and compares (the fork counts are checked, no timing).
 - **`matvec_colmajor` splits rows when the destination can fill the width.** Each participant owns
   its output rows and walks the `K` columns in order, with no partial buffer and no reduction. The
   column split remains only when `rows < width`, capped at `min(width, K)` so `K == 1` never
@@ -32,7 +33,9 @@
   `linalg::evd::tridiag`, `linalg::householder`) and the `team_of_one` integration test pass
   locally; `--no-default-features` compiles.
 - The section count does not include the extra forks of the kernel's spatial leaf blocks at very
-  large shapes. L3 is read through `gemm-common`, with the floors the kernel applies.
+  large shapes. L3 is read from the kernel's own `bench_internals::cache_elems` (feature
+  `bench-internals` of the kernel crate). `gemm-common` was tried first and detects another size on
+  multi-domain hosts, where the gate and the kernel then disagreed about `tall`.
 - No timing measurement was taken here: the quiet-host acceptance cells (`#44`: `llt`/`ldlt`
   f64/c64 n = 128/256/512 and triangular product n = k = 64/128 at 1/8/16/32/64T; `#43`: `eigh` /
   `tridiag_in_place` n = 512..4096 and `matvec_colmajor` n x n / 100000 x 256 at 1/8/16/32/64T,

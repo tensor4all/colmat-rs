@@ -2945,6 +2945,8 @@ mod tests {
 	#[test]
 	fn deep_lower_product_with_a_small_output_dispatches() {
 		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
 		if crate::utils::team::kernel::available::<f64>().is_none() {
 			return;
 		}
@@ -2972,13 +2974,35 @@ mod tests {
 			c
 		};
 		let want = run(Par::Seq);
-		let (got, st) = crate::team::with_team(4, |mut par| {
-			stats::enable(true);
-			let _ = stats::take();
-			let got = run(par.reborrow());
-			stats::enable(false);
-			(got, stats::take())
-		});
+		// A section cost at which the region pays for one section and not for two: restoring
+		// the fixed two-section gate keeps this product on the caller.
+		let estimate = crate::utils::cost::serial_time(
+			n * n * k / 2,
+			crate::utils::cost::rate::gemm_mac().of::<f64>(),
+		);
+		let d = Duration::from_secs_f64(
+			estimate.as_secs_f64() / (1.5 * crate::utils::cost::PAYS),
+		);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(4)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(4)
+			.expect("an idle pool");
+		let mut exec = team.exec(4);
+		let (got, st) = exec
+			.team(|team| {
+				stats::enable(true);
+				let _ = stats::take();
+				let got = run(Par::Team(team));
+				stats::enable(false);
+				(got, stats::take())
+			})
+			.expect("a team token");
 		// integer data: every partial sum is exact
 		assert_eq!(got, want);
 		assert_eq!(st.gemm_lower_by_area, 1, "{st:?}");
@@ -3026,6 +3050,86 @@ mod tests {
 		// the gross work is `m * k`, the reduction `m * width`
 		assert_eq!(pick(floor(m * k - m * width / 2)), 1);
 		assert!(pick(floor(m * k - 2 * m * width)) >= 2);
+	}
+
+	/// The production product takes the reduction off the gated work: the gross work of this
+	/// one picks a width above its row count, and the net work does not pay, so it stays on
+	/// the caller. Using the gross width for the column split would dispatch (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_reduction_charge_keeps_the_product_on_the_caller() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, k, width) = (15usize, 8192usize, 16usize);
+		let ns = crate::utils::cost::rate::matvec().of::<f64>();
+		// Only the full width is cheap enough to pay, for a section cost between the gross
+		// work `m * k` and the net work `m * (k - width)`: every narrower section costs more
+		// than the gross work can pay.
+		let gross = (m * k) as f64 * ns / crate::utils::cost::PAYS;
+		let full = Duration::from_nanos(
+			((m * k - m * width / 2) as f64 * ns / crate::utils::cost::PAYS)
+				as u64,
+		);
+		let narrow = Duration::from_nanos(2 * gross as u64);
+		let row = WidthCosts::from_anchors(&[
+			(2, narrow),
+			(width - 1, narrow),
+			(width, full),
+		])
+		.expect("increasing widths");
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, row);
+		let team = Pool::builder()
+			.threads(width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(width)
+			.expect("an idle pool");
+		let mut exec = team.exec(width);
+		let lhs = Mat::<f64>::from_fn(m, k, |i, j| {
+			((i + 3 * j) % 17) as f64 - 8.0
+		});
+		let rhs = Mat::<f64>::from_fn(k, 1, |j, _| (j % 5) as f64 - 2.0);
+		let run = |par: Par| {
+			let mut dst = Mat::<f64>::from_fn(m, 1, |i, _| i as f64);
+			matmul(
+				dst.as_mut(),
+				Accum::Add,
+				lhs.as_ref(),
+				rhs.as_ref(),
+				2.0,
+				par,
+			);
+			dst
+		};
+		let want = run(Par::Seq);
+		let (got, st, gross_width) = exec
+			.team(|team| {
+				let par = Par::Team(team);
+				let gross_width = crate::utils::cost::par_width::<f64>(
+					&par,
+					m * k,
+					crate::utils::cost::rate::matvec(),
+					1,
+				);
+				stats::enable(true);
+				let _ = stats::take();
+				let got = run(par);
+				stats::enable(false);
+				(got, stats::take(), gross_width)
+			})
+			.expect("a team token");
+		assert_eq!(gross_width, width);
+		let regions = st.run[2..].iter().sum::<usize>()
+			+ st.split[2..].iter().sum::<usize>()
+			+ st.width[2..].iter().sum::<usize>();
+		assert_eq!(regions, 0, "{st:?}");
+		// integer data: every partial sum is exact
+		assert_eq!(got, want);
 	}
 
 	/// With fewer rows than participants the column-major product splits the columns when there
