@@ -1204,9 +1204,8 @@ fn apply_row_split<T: ComplexField>(
 							};
 							let mut sum = partials[(row, col)].clone();
 							for task in 1..n_tasks {
-								sum = sum
-									+ partials[(row, task * cols + col)]
-										.clone();
+								sum +=
+									partials[(row, task * cols + col)].clone();
 							}
 							out[(i, j)] = sum;
 						}
