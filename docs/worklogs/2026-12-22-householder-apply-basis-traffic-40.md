@@ -36,7 +36,13 @@
   the column split, so their `V` traffic still grows with the task count. A 2-D split would be the
   candidate there; unmeasured.
 - **Forcing the row split on those shapes did not pay on an Apple M5 Max** (6 + 12 cores, loaded
-  host, a scan and not a paired campaign comparison). Geometric mean of column / row time over 20
-  cells: 1.02 at 2T, 0.99 at 8T, 0.84 at 16T. The floors stay. Numbers are in the pull request that
-  added this line.
+  host, a scan and not a paired campaign comparison). This was a forced-route comparison over 20
+  cells, and the route the default dispatch takes at each width was not recorded. 16 cells are on
+  the column split by default because of their shape (fewer than four target rows per column, or a
+  basis under 1 MiB): geometric mean of column / row time 0.97 at 2T, 0.98 at 8T, 0.91 at 16T. The
+  other four (`c64`, both storage orders, of `1024x64/256` and `4096x16/240`, written
+  basis/target columns) have a basis of exactly 1 MiB and meet the shape conditions at every width
+  measured, so the cost estimate decides their route and they are not counted as column-split
+  shapes. Over all 20 cells the means are 1.02, 0.99 and 0.84. The floors stay. Numbers are in the
+  pull request that added this line.
 - The row-split code is this fork's own. Upstream was not measured.

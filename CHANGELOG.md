@@ -4,10 +4,18 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Performance
 
-- The block Householder apply splits the target's rows, not its columns, when the basis is at least
-  1 MiB and the target has at least four rows per column, so each task reads only its own rows of
-  `V` and `V` traffic no longer grows with the thread count on those shapes (#40, #454). Other
-  shapes keep the column split. Results differ from the column split by rounding.
+- The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
+  It needs a basis of at least 1 MiB, a target with at least four rows per column, row tasks deep
+  enough to hold the basis' triangular block, and a cost estimate that says the row split's three
+  sections pay; otherwise the column split is used. On the row split each task reads only its own
+  rows of `V`, so `V` traffic does not grow with the task count, and results differ from the column
+  split by rounding.
+
+## Documentation
+
+- The README has a parallelism section again: a team of N participants is the calling thread and
+  N-1 reserved workers, `team::with_team` is for a one-off call, and repeated work should own a
+  `threadteam::Pool` and `Team`, with an example (#73). No behaviour change.
 
 # colmat 0.37.0 — threadteam 0.7 release chain
 
