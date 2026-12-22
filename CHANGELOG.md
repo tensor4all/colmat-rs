@@ -1,3 +1,14 @@
+# Unreleased
+
+Numbers are tensor4all/colmat-rs issues or PRs.
+
+## Performance
+
+- The block Householder apply splits the target's rows, not its columns, when the basis is at least
+  1 MiB and the target has at least four rows per column, so each task reads only its own rows of
+  `V` and `V` traffic no longer grows with the thread count on those shapes (#40, #454). Other
+  shapes keep the column split. Results differ from the column split by rounding.
+
 # colmat 0.37.0 — threadteam 0.7 release chain
 
 - Breaking: Colmat's public API now exposes `threadteam` 0.7 types instead of 0.6 types.

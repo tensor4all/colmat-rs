@@ -35,4 +35,8 @@
 - **What remains.** Targets with fewer than four rows per column, and bases under 1 MiB, still use
   the column split, so their `V` traffic still grows with the task count. A 2-D split would be the
   candidate there; unmeasured.
+- **Forcing the row split on those shapes did not pay on an Apple M5 Max** (6 + 12 cores, loaded
+  host, a scan and not a paired campaign comparison). Geometric mean of column / row time over 20
+  cells: 1.02 at 2T, 0.99 at 8T, 0.84 at 16T. The floors stay. Numbers are in the pull request that
+  added this line.
 - The row-split code is this fork's own. Upstream was not measured.
