@@ -551,15 +551,26 @@ mod preflight {
 
 	/// The parent process's `Cpus_allowed_list`, or `None` when `status` names
 	/// no parent or the parent's status does not give one.
+	fn parent_cpus_allowed_with<F>(
+		proc_dir: &Path,
+		status: Option<&ProcStatus>,
+		read_status: &mut F,
+	) -> Result<Option<Vec<usize>>, String>
+	where
+		F: FnMut(&Path, &str) -> Result<Option<ProcStatus>, String>,
+	{
+		match status.and_then(|s| s.ppid) {
+			Some(p) if p > 0 => Ok(read_status(proc_dir, &p.to_string())?
+				.and_then(|s| s.cpus_allowed)),
+			_ => Ok(None),
+		}
+	}
+
 	fn parent_cpus_allowed(
 		proc_dir: &Path,
 		status: Option<&ProcStatus>,
 	) -> Result<Option<Vec<usize>>, String> {
-		match status.and_then(|s| s.ppid) {
-			Some(p) if p > 0 => Ok(read_proc_status(proc_dir, &p.to_string())?
-				.and_then(|s| s.cpus_allowed)),
-			_ => Ok(None),
-		}
+		parent_cpus_allowed_with(proc_dir, status, &mut read_proc_status)
 	}
 
 	fn list_sysfs_cpus(cpu_sysfs: &Path) -> Result<Vec<usize>, String> {
@@ -1376,16 +1387,37 @@ mod preflight {
 	/// the process affinity (`with_team` places the team inside it), so
 	/// `--mask`, and a `--measured` that differs from the affinity, are
 	/// refused. The observer is `--observer` or the parent's affinity; when
-	/// neither is known the command is refused.
+	/// neither is known the command is refused. Both sides are resolved once
+	/// and passed directly to [`check_domain_pair`], never falling back to
+	/// standalone hypothetical placement.
 	pub fn run_bench_domain_preflight(
 		paths: &SysPaths,
 		opts: &DomainOpts,
 	) -> Result<DomainPreflightReport, String> {
-		let self_status = read_proc_status(&paths.proc_dir, "self")?;
+		run_bench_domain_preflight_with(paths, opts, read_proc_status)
+	}
+
+	fn run_bench_domain_preflight_with<F>(
+		paths: &SysPaths,
+		opts: &DomainOpts,
+		mut read_status: F,
+	) -> Result<DomainPreflightReport, String>
+	where
+		F: FnMut(&Path, &str) -> Result<Option<ProcStatus>, String>,
+	{
+		let self_status = read_status(&paths.proc_dir, "self")?;
 		let affinity =
 			self_status.as_ref().and_then(|s| s.cpus_allowed.as_deref());
 		let measured_opt =
 			opts.measured.as_deref().map(parse_cpu_list).transpose()?;
+		let observer_opt = match opts.observer.as_deref() {
+			Some(spec) => Some(parse_cpu_list(spec)?),
+			None => parent_cpus_allowed_with(
+				&paths.proc_dir,
+				self_status.as_ref(),
+				&mut read_status,
+			)?,
+		};
 
 		let mut violations = Vec::new();
 		if opts.mask.is_some() {
@@ -1411,42 +1443,39 @@ mod preflight {
 				));
 			}
 		}
-		let observer_known = opts.observer.is_some()
-			|| parent_cpus_allowed(&paths.proc_dir, self_status.as_ref())?
-				.is_some();
-		if !observer_known {
+		if observer_opt.is_none() {
 			violations.push(
 				"cannot determine observer CPUs from the parent process's affinity; pass --observer <cpulist>"
 					.into(),
 			);
 		}
 
-		// The pair check needs both real sides: without them
-		// `run_domain_preflight` would judge a hypothetical placement instead.
-		if affinity.is_some() && observer_known {
-			let mut report = run_domain_preflight(
-				paths,
-				&DomainOpts {
-					mask: None,
-					measured: None,
-					..opts.clone()
-				},
-			)?;
-			if !violations.is_empty() {
-				if let Err(errs) = report.outcome {
-					violations.extend(errs);
-				}
-				report.outcome = Err(violations);
-			}
-			return Ok(report);
-		}
-
 		let domains = discover_l3_domains(&paths.cpu_sysfs)?;
 		let domain_lines = domains.iter().map(L3Domain::format_line).collect();
+
+		let outcome = match (affinity, observer_opt.as_deref()) {
+			(Some(measured), Some(observer)) => {
+				match check_domain_pair(
+					&domains,
+					measured,
+					observer,
+					opts.threads,
+				) {
+					Ok(summary) if violations.is_empty() => Ok(summary),
+					Ok(_) => Err(violations),
+					Err(errs) => {
+						violations.extend(errs);
+						Err(violations)
+					},
+				}
+			},
+			_ => Err(violations),
+		};
+
 		Ok(DomainPreflightReport {
 			domains,
 			domain_lines,
-			outcome: Err(violations),
+			outcome,
 		})
 	}
 
@@ -2354,6 +2383,87 @@ mod preflight {
 			d.set_proc_status("self", 99, "0-3");
 			let rep = run_bench_domain_preflight(&d.paths(), &opts).unwrap();
 			assert!(rep.outcome.is_ok(), "{:?}", rep.outcome);
+		}
+
+		#[test]
+		fn bench_preflight_retains_observer_when_parent_disappears_after_read()
+		{
+			let d = TempDir::new("bench-parent-disappears");
+			d.populate_ryzen_hx_470();
+			let paths = d.paths();
+
+			// Cross-domain self affinity `2-5` with 2 threads: if the parent
+			// exits right after the first read, benchmark preflight must still
+			// validate the retained pair via `check_domain_pair` and never
+			// fall back to standalone `check_slot_mask` (which would accept
+			// `2-5` for 2 threads).
+			d.set_proc_status("self", 99, "2-5");
+			d.set_proc_status("99", 1, "8-11");
+			let opts = DomainOpts {
+				threads: Some(2),
+				..DomainOpts::default()
+			};
+			let mut parent_reads = 0usize;
+			let rep = run_bench_domain_preflight_with(
+				&paths,
+				&opts,
+				|proc_dir, pid| {
+					let res = read_proc_status(proc_dir, pid);
+					if pid == "99" {
+						parent_reads += 1;
+						let _ =
+							fs::remove_file(proc_dir.join(pid).join("status"));
+					}
+					res
+				},
+			)
+			.unwrap();
+			assert_eq!(parent_reads, 1, "parent status must be read once");
+			let errs = rep.outcome.unwrap_err();
+			assert_eq!(errs.len(), 2, "{errs:?}");
+			assert!(
+				errs[0].contains("span multiple L3 domains"),
+				"{}",
+				errs[0]
+			);
+			assert!(errs[1].contains("share L3 domain 1"), "{}", errs[1]);
+
+			// Conforming pair (`0-3` vs `8-11`) also succeeds without a second
+			// read when the parent exits right after the first read.
+			d.set_proc_status("self", 99, "0-3");
+			d.set_proc_status("99", 1, "8-11");
+			let opts4 = DomainOpts {
+				threads: Some(4),
+				..DomainOpts::default()
+			};
+			let mut parent_reads = 0usize;
+			let rep = run_bench_domain_preflight_with(
+				&paths,
+				&opts4,
+				|proc_dir, pid| {
+					let res = read_proc_status(proc_dir, pid);
+					if pid == "99" {
+						parent_reads += 1;
+						let _ =
+							fs::remove_file(proc_dir.join(pid).join("status"));
+					}
+					res
+				},
+			)
+			.unwrap();
+			assert_eq!(parent_reads, 1, "parent status must be read once");
+			assert_eq!(
+				rep.outcome.unwrap(),
+				"domain_check measured=0-3 measured_domain=0 observer=8-11 observer_domains=1 status=ok"
+			);
+
+			// Once the parent is already gone, `2-5` with 2 threads is still
+			// refused (never accepted by hypothetical slot fallback).
+			d.set_proc_status("self", 99, "2-5");
+			let rep = run_bench_domain_preflight(&paths, &opts).unwrap();
+			let errs = rep.outcome.unwrap_err();
+			assert_eq!(errs.len(), 1, "{errs:?}");
+			assert!(errs[0].contains("pass --observer"), "{}", errs[0]);
 		}
 
 		#[test]
