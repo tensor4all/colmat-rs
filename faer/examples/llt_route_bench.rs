@@ -573,6 +573,15 @@ mod preflight {
 	/// Reads boost, scaling governor (where available) and 1-minute load
 	/// average (where available), returning every violation that invalidates
 	/// a benchmark row.
+	///
+	/// "Where available" applies to the governor and the load average only: a
+	/// `scaling_governor` or `/proc/loadavg` file that does not exist is
+	/// accepted. The load average is then reported as `unavailable`; the
+	/// governor is reported as `unavailable` when no checked CPU has the file,
+	/// and `performance` summarizes only the CPUs that have it. A file that
+	/// exists but cannot be read, or an unparseable load average, is a
+	/// violation. Boost state has no such allowance: at least one of its two
+	/// files must exist.
 	pub fn check_host_state(
 		paths: &SysPaths,
 		cpus_to_check: Option<&[usize]>,
@@ -642,12 +651,17 @@ mod preflight {
 		}
 
 		// 2. Scaling governor (where available, must be "performance")
+		// A `cpu*` listing that cannot be read is a violation: the governors
+		// were not checked, which is not the same as their being absent.
 		let owned_cpus;
 		let target_cpus: &[usize] = match cpus_to_check {
 			Some(c) if !c.is_empty() => c,
 			_ => {
 				owned_cpus =
-					list_sysfs_cpus(&paths.cpu_sysfs).unwrap_or_default();
+					list_sysfs_cpus(&paths.cpu_sysfs).unwrap_or_else(|e| {
+						violations.push(e);
+						Vec::new()
+					});
 				&owned_cpus
 			},
 		};
@@ -1025,15 +1039,12 @@ mod preflight {
 
 		match (measured_opt, observer_opt) {
 			(Some(measured), Some(observer)) => {
-				if let Err(mut e) =
-					check_domain_pair(domains, measured, observer, threads)
-				{
-					violations.append(&mut e);
+				match check_domain_pair(domains, measured, observer, threads) {
+					Ok(summary) if violations.is_empty() => return Ok(summary),
+					Ok(_) => {},
+					Err(mut e) => violations.append(&mut e),
 				}
-				if !violations.is_empty() {
-					return Err(violations);
-				}
-				return check_domain_pair(domains, measured, observer, threads);
+				return Err(violations);
 			},
 			(Some(measured), None) => {
 				let m_ids =
@@ -1174,6 +1185,31 @@ mod preflight {
 		pub domains: Vec<L3Domain>,
 		pub domain_lines: Vec<String>,
 		pub outcome: Result<String, Vec<String>>,
+	}
+
+	impl DomainPreflightReport {
+		/// The stdout lines (every domain, then the summary) of an accepted
+		/// report. A refused report has none: its violations, followed by the
+		/// discovered domains, are returned for stderr.
+		pub fn into_lines(self) -> Result<Vec<String>, Vec<String>> {
+			match self.outcome {
+				Ok(summary) => {
+					let mut lines = self.domain_lines;
+					lines.push(summary);
+					Ok(lines)
+				},
+				Err(mut violations) => {
+					let listed = self
+						.domains
+						.iter()
+						.map(L3Domain::format_short)
+						.collect::<Vec<_>>()
+						.join("; ");
+					violations.push(format!("discovered L3 domains: {listed}"));
+					Err(violations)
+				},
+			}
+		}
 	}
 
 	/// Runs the `--domain` L3 preflight: discovers and formats all L3 domains,
@@ -1391,22 +1427,9 @@ mod preflight {
 		let mut domain_lines = Vec::new();
 		if opts.wants_domain_check() {
 			match run_domain_preflight(paths, &opts.domain) {
-				Ok(rep) => match rep.outcome {
-					Ok(summary) => {
-						domain_lines = rep.domain_lines;
-						domain_lines.push(summary);
-					},
-					Err(mut errs) => {
-						let listed = rep
-							.domains
-							.iter()
-							.map(L3Domain::format_short)
-							.collect::<Vec<_>>()
-							.join("; ");
-						violations.append(&mut errs);
-						violations
-							.push(format!("discovered L3 domains: {listed}"));
-					},
+				Ok(rep) => match rep.into_lines() {
+					Ok(lines) => domain_lines = lines,
+					Err(mut errs) => violations.append(&mut errs),
 				},
 				Err(e) => violations.push(e),
 			}
@@ -2188,6 +2211,58 @@ mod preflight {
 		}
 
 		#[test]
+		fn host_state_fails_closed_on_unreadable_files() {
+			// A regular file where the cpu directory belongs: the `cpu*` listing
+			// fails, and must not pass as "no governor files".
+			let d = TempDir::new("unlistable-cpus");
+			d.write("sys/devices/system/cpu", "not a directory\n");
+			let paths = d.paths();
+			let errs = check_host_state(&paths, None, MAX_LOADAVG).unwrap_err();
+			let listing =
+				format!("cannot read {}: ", paths.cpu_sysfs.display());
+			assert!(errs.iter().any(|e| e.starts_with(&listing)), "{errs:?}");
+
+			// Directories where the governor and loadavg files belong exist but
+			// cannot be read as files.
+			let d = TempDir::new("unreadable-files");
+			d.write("sys/devices/system/cpu/cpufreq/boost", "0\n");
+			d.write(
+				"sys/devices/system/cpu/cpu0/cpufreq/scaling_governor/x",
+				"",
+			);
+			d.write("proc/loadavg/x", "");
+			let errs = check_host_state(&d.paths(), Some(&[0]), MAX_LOADAVG)
+				.unwrap_err();
+			assert_eq!(errs.len(), 2, "{errs:?}");
+			assert!(errs[0].contains("scaling_governor"), "{}", errs[0]);
+			assert!(errs[1].contains("loadavg"), "{}", errs[1]);
+		}
+
+		#[test]
+		fn domain_report_has_stdout_lines_only_when_accepted() {
+			let d = TempDir::new("report-lines");
+			d.populate_ryzen_hx_470();
+			let report = |mask: &str| {
+				let opts = DomainOpts {
+					mask: Some(mask.into()),
+					..DomainOpts::default()
+				};
+				run_domain_preflight(&d.paths(), &opts).unwrap()
+			};
+
+			let lines = report("0-11").into_lines().unwrap();
+			assert_eq!(lines.len(), 3, "{lines:?}");
+			assert!(lines[2].ends_with("status=ok"), "{}", lines[2]);
+
+			let errs = report("4-11").into_lines().unwrap_err();
+			assert!(errs[0].contains("within a single L3"), "{}", errs[0]);
+			assert!(
+				errs.last().unwrap().starts_with("discovered L3 domains: "),
+				"{errs:?}"
+			);
+		}
+
+		#[test]
 		fn cli_parsing_handles_all_subcommands_and_errors() {
 			assert_eq!(
 				parse_cli(&args("--domain")).unwrap(),
@@ -2523,23 +2598,22 @@ mod imp {
 
 	fn domain_cmd(d: &DomainOpts) {
 		match preflight::run_domain_preflight(&SysPaths::live(), d) {
-			Ok(rep) => {
-				for line in &rep.domain_lines {
-					println!("{line}");
-				}
-				match rep.outcome {
-					Ok(summary) => println!("{summary}"),
-					Err(violations) => {
-						eprintln!(
-							"llt_route_bench: {}",
-							preflight::format_refusal(
-								"L3 domain preflight failed",
-								&violations
-							)
-						);
-						std::process::exit(3);
-					},
-				}
+			Ok(rep) => match rep.into_lines() {
+				Ok(lines) => {
+					for line in lines {
+						println!("{line}");
+					}
+				},
+				Err(violations) => {
+					eprintln!(
+						"llt_route_bench: {}",
+						preflight::format_refusal(
+							"L3 domain preflight failed",
+							&violations
+						)
+					);
+					std::process::exit(3);
+				},
 			},
 			Err(e) => {
 				eprintln!("llt_route_bench: {e}");
@@ -2733,31 +2807,7 @@ mod imp {
 
 	fn blocks_cmd(o: &Opts) {
 		if o.wants_domain_check() {
-			match preflight::run_domain_preflight(&SysPaths::live(), &o.domain)
-			{
-				Ok(rep) => {
-					for line in &rep.domain_lines {
-						println!("{line}");
-					}
-					match rep.outcome {
-						Ok(summary) => println!("{summary}"),
-						Err(violations) => {
-							eprintln!(
-								"llt_route_bench: {}",
-								preflight::format_refusal(
-									"L3 domain preflight failed",
-									&violations
-								)
-							);
-							std::process::exit(3);
-						},
-					}
-				},
-				Err(e) => {
-					eprintln!("llt_route_bench: {e}");
-					std::process::exit(3);
-				},
-			}
+			domain_cmd(&o.domain);
 		}
 		host_line(o.threads, None);
 		assert!(set_llt_update_route(LltUpdateRoute::Production));
