@@ -1,5 +1,16 @@
 # Unreleased
 
+Numbers are tensor4all/colmat-rs issues or PRs.
+
+## Performance
+
+- The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
+  It needs a basis of at least 1 MiB, a target with at least four rows per column, row tasks deep
+  enough to hold the basis' triangular block, and a cost estimate that says the row split's three
+  sections pay; otherwise the column split is used. On the row split each task reads only its own
+  rows of `V`, so `V` traffic does not grow with the task count, and results differ from the column
+  split by rounding.
+
 ## Documentation
 
 - The README has a parallelism section again: a team of N participants is the calling thread and
