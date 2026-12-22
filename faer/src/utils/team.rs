@@ -558,17 +558,83 @@ pub(crate) mod kernel {
 		}
 	}
 
-	/// The width at which `team` runs a product of serial time `estimate` through the kernel, or
-	/// `None` (run sequentially on the caller) when no width pays. The kernel forks twice per
-	/// call (packing, then compute): the paying width with the lowest predicted parallel cost for
-	/// two sections.
+	/// The depth block of the x86 kernel: `t4a-private-gemm-x86`'s `DEPTH_BLOCK` (`512`).
+	const DEPTH_BLOCK: usize = 512;
+
+	/// The fork sections of the kernel's job grid (`gemm_with`) for an `m x n` destination of
+	/// strides `rs`, `cs`, depth `k` and scalar `E`: per depth block one for the job queue, and
+	/// one more for packing the right-hand side only when the kernel's `tall` predicate holds for
+	/// that block's depth. The kernel's spatial leaf blocks at very large shapes are not counted.
+	pub(crate) fn grid_sections<E>(
+		m: usize,
+		n: usize,
+		k: usize,
+		rs: isize,
+		cs: isize,
+	) -> u32 {
+		// the kernel transposes the product so that the destination's rows are the closer ones
+		let (m, n) = if rs.unsigned_abs() > cs.unsigned_abs() {
+			(n, m)
+		} else {
+			(m, n)
+		};
+		sections_for(m, n, k, core::mem::size_of::<E>(), l3_bytes())
+	}
+
+	/// [`grid_sections`] of a column-oriented destination on a host with `l3` bytes of L3.
+	pub(super) fn sections_for(
+		m: usize,
+		n: usize,
+		k: usize,
+		sizeof: usize,
+		l3: usize,
+	) -> u32 {
+		// the kernel's own `tall`, recomputed per depth block `kc`: the condition under which it
+		// packs the rhs on the fork
+		let per_block = |kc: usize| -> u32 {
+			let f = kc.div_ceil(64);
+			let tall =
+				m >= n.saturating_mul(3) / 2 && m >= l3 / sizeof / 64 / f;
+			if tall { 2 } else { 1 }
+		};
+		let full = u32::try_from(k / DEPTH_BLOCK).unwrap_or(u32::MAX);
+		let mut sections = full.saturating_mul(per_block(DEPTH_BLOCK));
+		let tail = k % DEPTH_BLOCK;
+		if tail > 0 {
+			sections = sections.saturating_add(per_block(tail));
+		}
+		sections
+	}
+
+	/// The L3 size the kernel blocks with, from the kernel's own cache query. `gemm-common`
+	/// detects its sizes differently (on Linux the kernel scales one core's share of an L3
+	/// domain by the physical cores, so several domains add up), and a gate that asks it can
+	/// disagree with the kernel about `tall` (colmat-rs#44).
+	pub(super) fn l3_bytes() -> usize {
+		private_gemm_x86::bench_internals::cache_elems()
+			.2
+			.saturating_mul(core::mem::size_of::<f64>())
+	}
+
+	/// The width at which `team` runs a product of serial time `estimate` through a kernel
+	/// route that opens `sections` team sections, or `None` (run sequentially on the caller)
+	/// when no width pays: the paying width with the lowest predicted parallel cost.
 	pub(crate) fn kernel_width(
 		team: &TeamExec<'_>,
 		estimate: Duration,
+		sections: u32,
 	) -> Option<usize> {
+		if sections == 0 {
+			stats::bump(&stats::GEMM_BELOW_FLOOR);
+			return None;
+		}
 		// the paying width with the lowest predicted parallel cost (`cost::par_width_team`)
-		match crate::utils::cost::par_width_team(team, estimate, 2, usize::MAX)
-		{
+		match crate::utils::cost::par_width_team(
+			team,
+			estimate,
+			sections,
+			usize::MAX,
+		) {
 			1 => {
 				stats::bump(&stats::GEMM_BELOW_FLOOR);
 				None
@@ -662,8 +728,9 @@ fn job_tables<R>(
 /// [`SHORT_DESTINATION_MAX_ROWS`](crate::utils::cost::SHORT_DESTINATION_MAX_ROWS) rows), is cut
 /// into one tile per member, each a sequential kernel call ([`tile_split`], [`run_tiles`], one
 /// section); a longer one with a taller destination is handed to the kernel whole, which packs
-/// the shared panels once and runs its own job queue ([`kernel::with_fork`], width from the gate
-/// [`kernel::kernel_width`], two sections). The route decision lives in
+/// the shared panels once per depth block and runs its own job queue ([`kernel::with_fork`],
+/// width from the gate [`kernel::kernel_width`], sections from [`kernel::grid_sections`]). The route
+/// decision lives in
 /// [`gemm_tile_route`](crate::utils::cost::gemm_tile_route). Below both gates the same kernel
 /// runs on the calling thread. Other targets and dtypes take [`gemm_tiled`].
 ///
@@ -780,7 +847,8 @@ pub(crate) unsafe fn gemm_team<E: 'static + Copy + Send + Sync>(
 				return;
 			}
 		}
-		match kernel::kernel_width(&team, estimate) {
+		let sections = kernel::grid_sections::<E>(m, n, k, dst_rs, dst_cs);
+		match kernel::kernel_width(&team, estimate, sections) {
 			Some(width) => {
 				kernel::with_fork(team, width, |fork| call(Some(fork)))
 			},
@@ -1396,8 +1464,12 @@ mod tests {
 			.expect("an idle pool");
 		let mut exec = team.exec(6);
 		exec.team(|team| {
-			assert_eq!(kernel::kernel_width(&team, us(13)), Some(2));
-			assert_eq!(kernel::kernel_width(&team, us(11)), None);
+			assert_eq!(kernel::kernel_width(&team, us(13), 2), Some(2));
+			assert_eq!(kernel::kernel_width(&team, us(11), 2), None);
+			// Four sections: the same 13 us no longer pays at
+			// width 2 (3 * 4 * 2 us = 24 us), while 30 us does.
+			assert_eq!(kernel::kernel_width(&team, us(13), 4), None);
+			assert_eq!(kernel::kernel_width(&team, us(30), 4), Some(2));
 			let par = Par::Team(team);
 			assert!(crate::utils::cost::par_can_pay_time(&par, us(6), 1));
 			assert!(!crate::utils::cost::par_can_pay_time(&par, us(5), 1));
@@ -1427,8 +1499,8 @@ mod tests {
 			.expect("an idle pool");
 		let mut exec = team.exec(6);
 		exec.team(|team| {
-			assert_eq!(kernel::kernel_width(&team, us(7)), Some(6));
-			assert_eq!(kernel::kernel_width(&team, us(5)), None);
+			assert_eq!(kernel::kernel_width(&team, us(7), 2), Some(6));
+			assert_eq!(kernel::kernel_width(&team, us(5), 2), None);
 		})
 		.expect("a team token");
 	}
@@ -3545,6 +3617,152 @@ mod tests {
 			check::<f64>(&mut par, 1.0, |x| x, |w, g| (w - g).abs(), false)
 		});
 		assert!(st.gemm_tiled >= 2 && st.gemm_below_floor == 0, "{st:?}");
+	}
+
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn kernel_sections_count_the_rhs_packing_only_when_tall() {
+		let l3 = 32 << 20;
+		// 2048 deep: four depth blocks; 8192 rows of f64 fill the full-block tall threshold,
+		// 65536 rows fill the 1-deep tail threshold (`f = 1`)
+		assert_eq!(kernel::sections_for(64, 64, 2048, 8, l3), 4);
+		assert_eq!(kernel::sections_for(8192, 64, 2048, 8, l3), 8);
+		assert_eq!(kernel::sections_for(8191, 64, 2048, 8, l3), 4);
+		// A non-tall single block opens one section (no floor at two).
+		assert_eq!(kernel::sections_for(64, 64, 64, 8, l3), 1);
+		assert_eq!(kernel::sections_for(64, 64, 0, 8, l3), 0);
+
+		// Boundary depths 511, 512, 513 across both orientations of the `tall` predicate:
+		// non-tall (by row count or by aspect), tall only on full blocks (recomputed to non-tall
+		// on the 1-deep tail at 513), and tall on both full and tail blocks.
+		for (k, non_tall, tall_full_only, tall_both) in
+			[(511usize, 1u32, 2u32, 2u32), (512, 1, 2, 2), (513, 2, 3, 4)]
+		{
+			assert_eq!(
+				kernel::sections_for(8191, 64, k, 8, l3),
+				non_tall,
+				"non-tall by rows at k={k}"
+			);
+			assert_eq!(
+				kernel::sections_for(8192, 8192, k, 8, l3),
+				non_tall,
+				"non-tall by aspect at k={k}"
+			);
+			assert_eq!(
+				kernel::sections_for(8192, 64, k, 8, l3),
+				tall_full_only,
+				"tall full block, non-tall tail at k={k}"
+			);
+			assert_eq!(
+				kernel::sections_for(65536, 64, k, 8, l3),
+				tall_both,
+				"tall full and tail blocks at k={k}"
+			);
+		}
+	}
+
+	/// [`kernel::grid_sections`] against the forks the kernel itself makes, on both sides of
+	/// its `tall` threshold on this host and in both destination orientations. The expectation
+	/// is the running kernel's own count, so a gate that reads another cache size than the
+	/// kernel does fails here.
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn kernel_sections_match_the_forks_the_kernel_makes() {
+		use private_gemm_x86::{
+			Accum as KAccum, DType, DstKind, IType, bench_internals, gemm_with,
+		};
+		let Some((feat, _)) = super::kernel::available::<f64>() else {
+			return;
+		};
+		// the rows that make a 512-deep f64 block tall (`l3 / 64 / 8`, l3 in elements)
+		let tall_rows = bench_internals::cache_elems().2 / 64 / 8;
+		let n = 4usize;
+		let _turn = team_turn();
+		let team = team_of(2);
+		let mut exec = team.exec(2);
+		exec.team(|mut token| {
+			for k in [511usize, 512, 513] {
+				for m in [tall_rows - 1, tall_rows] {
+					for row_major in [false, true] {
+						// the kernel's `(m, n)` is `(m, n)` either way: a row-major
+						// destination is the transposed product
+						let (rows, cols) =
+							if row_major { (n, m) } else { (m, n) };
+						let (dst_rs, dst_cs) = if row_major {
+							(m as isize, 1isize)
+						} else {
+							(1isize, m as isize)
+						};
+						// every row of depth aliases one vector (stride 0), so the tall
+						// operand costs `m` elements and not `m * k`
+						let long = vec![1.0f64; m];
+						let short = vec![1.0f64; k * n];
+						let (lhs, lhs_rs, lhs_cs) = if row_major {
+							(short.as_ptr(), k as isize, 1isize)
+						} else {
+							(long.as_ptr(), 1isize, 0isize)
+						};
+						let (rhs, rhs_rs, rhs_cs) = if row_major {
+							(long.as_ptr(), 0isize, 1isize)
+						} else {
+							(short.as_ptr(), 1isize, k as isize)
+						};
+						let mut dst = vec![0.0f64; m * n];
+						let alpha = 1.0f64;
+						let forks = AtomicUsize::new(0);
+						super::kernel::with_fork(token.reborrow(), 2, |fork| {
+							let recording = Recording {
+								inner: fork,
+								seen: Default::default(),
+								runs: AtomicUsize::new(0),
+							};
+							unsafe {
+								gemm_with(
+									DType::F64,
+									IType::U64,
+									feat,
+									rows,
+									cols,
+									k,
+									dst.as_mut_ptr() as *mut (),
+									dst_rs,
+									dst_cs,
+									core::ptr::null(),
+									core::ptr::null(),
+									DstKind::Full,
+									KAccum::Replace,
+									lhs as *const (),
+									lhs_rs,
+									lhs_cs,
+									false,
+									core::ptr::null(),
+									0,
+									rhs as *const (),
+									rhs_rs,
+									rhs_cs,
+									false,
+									&raw const alpha as *const (),
+									&recording,
+								);
+							}
+							forks.store(
+								recording.runs.into_inner(),
+								Ordering::Relaxed,
+							);
+						});
+						assert!(dst.iter().all(|&x| x == k as f64));
+						assert_eq!(
+							kernel::grid_sections::<f64>(
+								rows, cols, k, dst_rs, dst_cs
+							) as usize,
+							forks.into_inner(),
+							"m={m} k={k} row_major={row_major}"
+						);
+					}
+				}
+			}
+		})
+		.expect("a team token");
 	}
 
 	/// Records the thread of every participant of the fork it wraps.

@@ -270,8 +270,8 @@ fn upgrade_impl<T: ComplexField>(
 	// split either. Two of the three conditions are shapes, not costs, and stay as such: the
 	// reduction must be deep against its `n x n` output (`2 * n`, else the partials are not
 	// small against the basis) and give every thread at least four rows (`4 * threads`). The
-	// third is the cost rule: `deep_rows * n * n` multiply-adds at the GEMM rate must pay for one
-	// section.
+	// third is the cost rule: `deep_rows * n * n` multiply-adds at the GEMM rate must pay for the
+	// two sections of the split (the row-split product and the reduction of its partials).
 	// The width is the widest that pays, with at least four rows per participant; a narrower
 	// width than the token's reruns this call on a sub-team of that width, where the same
 	// decision then takes the whole sub-team.
@@ -283,7 +283,7 @@ fn upgrade_impl<T: ComplexField>(
 			&par,
 			deep_rows.saturating_mul(n).saturating_mul(n),
 			crate::utils::cost::rate::gemm_mac(),
-			1,
+			2,
 			deep_rows / 4,
 		)
 	} else {
@@ -375,7 +375,7 @@ fn upgrade_impl<T: ComplexField>(
 				&par,
 				rows.saturating_mul(n).saturating_mul(n),
 				crate::utils::cost::rate::gemm_mac(),
-				1,
+				2,
 				rows / 4,
 			)
 		} else {
@@ -432,46 +432,67 @@ fn upgrade_impl<T: ComplexField>(
 					},
 				};
 				let source = basis_bot;
-				crate::utils::thread::with_width(par, threads, |par| {
-					crate::utils::thread::for_each(
-						par,
-						n_chunks,
-						partials.par_chunks_mut(n * n).enumerate(),
-						|(index, part)| {
-							let (lo, len) =
-								crate::utils::thread::par_split_indices(
-									rows, index, n_chunks,
+				crate::utils::thread::with_width(
+					par,
+					threads,
+					|mut par| {
+						crate::utils::thread::for_each(
+							par.reborrow(),
+							n_chunks,
+							partials.par_chunks_mut(n * n).enumerate(),
+							|(index, part)| {
+								let (lo, len) =
+									crate::utils::thread::par_split_indices(
+										rows, index, n_chunks,
+									);
+								let hi = lo + len;
+								let mut part =
+									MatMut::from_column_major_slice_mut(
+										part, n, n,
+									);
+								matmul_with_conj(
+									part.rb_mut(),
+									Accum::Replace,
+									source.subrows(lo, hi - lo).transpose(),
+									Conj::Yes,
+									source.subrows(lo, hi - lo),
+									Conj::No,
+									one(),
+									Par::Seq,
 								);
-							let hi = lo + len;
-							let mut part =
-								MatMut::from_column_major_slice_mut(part, n, n);
-							matmul_with_conj(
-								part.rb_mut(),
-								Accum::Replace,
-								source.subrows(lo, hi - lo).transpose(),
-								Conj::Yes,
-								source.subrows(lo, hi - lo),
-								Conj::No,
-								one(),
-								Par::Seq,
-							);
-						},
-					)
-				});
-				for index in 0..n_chunks {
-					let part = MatRef::from_column_major_slice(
-						&partials[index * n * n..(index + 1) * n * n],
-						n,
-						n,
-					);
-					for col in 0..n {
-						for row in 0..col {
-							householder_factor[(row, col)] =
-								householder_factor[(row, col)].clone()
-									+ part[(row, col)].clone();
-						}
-					}
-				}
+							},
+						);
+						// Reduce the per-chunk partials in parallel over columns of the
+						// strict upper triangle. Each column's entries are independent, and
+						// each entry adds the chunks in the same order as the sequential
+						// loop, so the result is bitwise the same.
+						let parts: &[T] = &partials[..];
+						let factor = householder_factor
+							.rb_mut()
+							.submatrix_mut(0, 0, n, n);
+						crate::utils::thread::for_each(
+							par,
+							n,
+							factor.par_col_iter_mut().enumerate(),
+							|(col, mut dst)| {
+								for index in 0..n_chunks {
+									let part =
+										MatRef::from_column_major_slice(
+											&parts[index * n * n
+												..(index + 1) * n * n],
+											n,
+											n,
+										);
+									for row in 0..col {
+										let v = dst[row].clone();
+										dst[row] =
+											v + part[(row, col)].clone();
+									}
+								}
+							},
+						);
+					},
+				);
 			}
 		} else {
 			triangular::matmul(
@@ -2419,6 +2440,54 @@ mod gate_tests {
 				);
 			}
 		});
+	}
+
+	/// The deep branch of `upgrade_householder_factor` opens two team sections at the chosen
+	/// width: one for the row-split `V_bot^H V_bot` partials and one for the parallel reduction
+	/// over strict-upper columns (colmat-rs#43). With `m = 4096, n = 16, block_size = 16`,
+	/// `basis_top` (`16 x 16`) stays sequential and `n > NARROW_BASIS`, so reverting only the
+	/// reduction to serial drops `st.split[4]` from 2 to 1.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn upgrade_factor_deep_reduction_dispatches() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, n, team_width) = (4096usize, 16usize, 4usize);
+		let rows = m - n;
+		let ns = crate::utils::cost::rate::gemm_mac().of::<f64>();
+		let d = Duration::from_nanos(
+			(((rows * n * n) as f64 * ns / 100.0) as u64).max(600),
+		);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(team_width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(team_width)
+			.expect("an idle pool");
+		let mut exec = team.exec(team_width);
+		let want = upgrade::<f64>(m, n, Par::Seq);
+		let (got, st) = exec
+			.team(|team| {
+				stats::enable(true);
+				let _ = stats::take();
+				let got = upgrade::<f64>(m, n, Par::Team(team));
+				stats::enable(false);
+				(got, stats::take())
+			})
+			.expect("a team token");
+		close(want.as_ref(), got.as_ref());
+		assert_eq!(
+			st.split[team_width], 2,
+			"expected both row-split partials and parallel reduction at width {team_width}: {st:?}"
+		);
+		assert_eq!(st.split.iter().skip(2).sum::<usize>(), 2, "{st:?}");
+		assert_eq!(st.run.iter().skip(2).sum::<usize>(), 0, "{st:?}");
 	}
 
 	fn matvec<T: ComplexField<Real = f64>>(

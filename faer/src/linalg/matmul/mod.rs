@@ -952,6 +952,27 @@ mod matvec_colmajor {
 		f(MemStack::new(&mut MemBuffer::new(req)))
 	}
 
+	/// The width of the column split of an `m x k` product among at most `width` participants
+	/// (1: sequential). The split adds a sequential reduction of up to `cap` partials of `m`
+	/// rows, which the sequential product does not do, so it is subtracted from the work the gate
+	/// sees.
+	pub(super) fn column_split_width<T: ComplexField>(
+		par: &Par,
+		m: usize,
+		k: usize,
+		width: usize,
+	) -> usize {
+		let cap = width.min(k);
+		let units = m.saturating_mul(k).saturating_sub(m.saturating_mul(cap));
+		crate::utils::cost::par_width_upto::<T>(
+			par,
+			units,
+			crate::utils::cost::rate::matvec(),
+			1,
+			cap,
+		)
+	}
+
 	use colmat_traits::SimdArch;
 	#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 	pub fn matvec<'M, 'K, T: ComplexField>(
@@ -979,6 +1000,33 @@ mod matvec_colmajor {
 				1,
 			)
 		};
+		// Split rows when the destination can give every participant a row slice: each
+		// participant then owns its output rows and walks the K columns in order, with no
+		// partial buffer and no reduction (colmat-rs#43). The column split is kept only when
+		// the rows cannot fill the width, its width capped at K so a K == 1 product never
+		// selects it, and its reduction (`width * rows`) is taken off the work the gate sees.
+		// When that does not pay, a row split no wider than `rows` is asked for the whole work.
+		let m = *lhs.nrows();
+		let k = *lhs.ncols();
+		let width = if width < 2 {
+			1
+		} else if m >= width {
+			width
+		} else {
+			match column_split_width::<T>(&par, m, k, width) {
+				// no reduction on a row split, so it is charged the whole work
+				1 => crate::utils::cost::par_width_upto::<T>(
+					&par,
+					size,
+					crate::utils::cost::rate::matvec(),
+					1,
+					m,
+				),
+				columns => columns,
+			}
+		};
+		#[cfg(feature = "rayon")]
+		let row_split = width >= 2 && m >= width;
 		crate::utils::thread::with_width(par, width, |par| match par {
 			Par::Seq => {
 				pub struct Impl<'a, 'M, 'K, T: ComplexField> {
@@ -1061,6 +1109,37 @@ mod matvec_colmajor {
 					Impl,
 					T
 				)
+			},
+			#[cfg(feature = "rayon")]
+			_ if row_split => {
+				let nthreads =
+					core::num::NonZeroUsize::new(par.degree()).unwrap();
+				use rayon::prelude::*;
+				let nthreads = nthreads.get();
+				let mut dst = dst;
+				crate::utils::thread::for_each(
+					par,
+					nthreads,
+					dst.rb_mut()
+						.par_partition_mut(nthreads)
+						.zip_eq(lhs.par_row_partition(nthreads)),
+					|(dst, lhs)| {
+						make_guard!(M);
+						let nrows = dst.nrows().bind(M);
+						let dst = dst.as_row_shape_mut(nrows);
+						let lhs = lhs.as_row_shape(nrows);
+						matvec(
+							dst,
+							beta,
+							lhs,
+							conj_lhs,
+							rhs,
+							conj_rhs,
+							alpha,
+							Par::Seq,
+						);
+					},
+				);
 			},
 			#[cfg(feature = "rayon")]
 			_ => {
@@ -2785,6 +2864,436 @@ mod tests {
 			}
 		});
 	}
+	/// A small product into a lower triangle on a team stays on the caller: the x86 kernel
+	/// route asks the same cost gate as the plain product (colmat-rs#44).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn triangular_lower_product_gate_keeps_small_work_on_the_caller() {
+		use crate::utils::team::stats;
+		let _gate = crate::utils::team::team_turn();
+		let n = 32usize;
+		let a = Mat::<f64>::from_fn(n, n, |i, j| {
+			((i * 7 + j * 3) % 11) as f64 * 0.25 - 1.0
+		});
+		let b = Mat::<f64>::from_fn(n, n, |i, j| {
+			((i * 5 + j * 2) % 7) as f64 * 0.5 - 1.0
+		});
+		let run = |mut par: Par| {
+			let mut c = Mat::<f64>::zeros(n, n);
+			crate::linalg::matmul::triangular::matmul(
+				c.as_mut(),
+				BlockStructure::TriangularLower,
+				Accum::Replace,
+				a.as_ref(),
+				BlockStructure::Rectangular,
+				b.as_ref(),
+				BlockStructure::Rectangular,
+				1.0,
+				par.reborrow(),
+			);
+			c
+		};
+		let want = run(Par::Seq);
+		let (got, st) = crate::team::with_team(4, |mut par| {
+			stats::enable(true);
+			let _ = stats::take();
+			let got = run(par.reborrow());
+			stats::enable(false);
+			(got, stats::take())
+		});
+		assert_eq!(got, want);
+		let sections = st.run.iter().skip(2).sum::<usize>()
+			+ st.split.iter().skip(2).sum::<usize>()
+			+ st.width.iter().skip(2).sum::<usize>();
+		assert_eq!(sections, 0, "{st:?}");
+		assert_eq!(
+			st.gemm_team_kernel + st.gemm_lower_by_area,
+			0,
+			"{st:?}"
+		);
+	}
+
+	/// A `K == 1` column-major product large enough to dispatch splits the destination rows,
+	/// so it agrees with `Par::Seq` and still engages the team (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_k1_splits_rows_and_matches_sequential() {
+		use crate::utils::team::stats;
+		let _gate = crate::utils::team::team_turn();
+		let m = 1usize << 18;
+		let lhs = Mat::<f64>::from_fn(m, 1, |i, _| {
+			((i % 13) as f64 - 6.0) * 0.25
+		});
+		let rhs = Mat::<f64>::from_fn(1, 1, |_, _| 1.5);
+		let run = |mut par: Par| {
+			let mut dst = Mat::<f64>::zeros(m, 1);
+			matmul(
+				dst.as_mut(),
+				Accum::Replace,
+				lhs.as_ref(),
+				rhs.as_ref(),
+				2.0,
+				par.reborrow(),
+			);
+			dst
+		};
+		let want = run(Par::Seq);
+		let (got, st) = crate::team::with_team(4, |mut par| {
+			stats::enable(true);
+			let _ = stats::take();
+			let got = run(par.reborrow());
+			stats::enable(false);
+			(got, stats::take())
+		});
+		assert_eq!(got, want);
+		let sections = st.run.iter().skip(2).sum::<usize>()
+			+ st.split.iter().skip(2).sum::<usize>()
+			+ st.width.iter().skip(2).sum::<usize>();
+		assert!(sections > 0, "{st:?}");
+	}
+
+	/// A deep product with a small lower-triangular output is charged the one section its
+	/// equal-area route opens, not two per 512 of depth, and dispatches (colmat-rs#44).
+	#[cfg(all(feature = "threadteam", target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn deep_lower_product_with_a_small_output_dispatches() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		if crate::utils::team::kernel::available::<f64>().is_none() {
+			return;
+		}
+		let _gate = crate::utils::team::team_turn();
+		let (n, k) = (16usize, 1usize << 16);
+		let a = Mat::<f64>::from_fn(n, k, |i, j| {
+			((i + 3 * j) % 11) as f64 - 5.0
+		});
+		let b = Mat::<f64>::from_fn(k, n, |i, j| {
+			((5 * i + j) % 7) as f64 - 3.0
+		});
+		let run = |mut par: Par| {
+			let mut c = Mat::<f64>::zeros(n, n);
+			crate::linalg::matmul::triangular::matmul(
+				c.as_mut(),
+				BlockStructure::TriangularLower,
+				Accum::Replace,
+				a.as_ref(),
+				BlockStructure::Rectangular,
+				b.as_ref(),
+				BlockStructure::Rectangular,
+				1.0,
+				par.reborrow(),
+			);
+			c
+		};
+		let want = run(Par::Seq);
+		// A section cost at which the region pays for one section and not for two: restoring
+		// the fixed two-section gate keeps this product on the caller.
+		let estimate = crate::utils::cost::serial_time(
+			n * n * k / 2,
+			crate::utils::cost::rate::gemm_mac().of::<f64>(),
+		);
+		let d = Duration::from_secs_f64(
+			estimate.as_secs_f64() / (1.5 * crate::utils::cost::PAYS),
+		);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(4)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(4)
+			.expect("an idle pool");
+		let mut exec = team.exec(4);
+		let (got, st) = exec
+			.team(|team| {
+				stats::enable(true);
+				let _ = stats::take();
+				let got = run(Par::Team(team));
+				stats::enable(false);
+				(got, stats::take())
+			})
+			.expect("a team token");
+		// integer data: every partial sum is exact
+		assert_eq!(got, want);
+		assert_eq!(st.gemm_lower_by_area, 1, "{st:?}");
+	}
+
+	/// The reduction of the column split counts against dispatching: a product whose gross work
+	/// pays for the section, but not once the reduction is taken off, stays on the caller.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_column_split_charges_its_reduction_against_the_gate() {
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, k, width) = (15usize, 8192usize, 16usize);
+		let ns = crate::utils::cost::rate::matvec().of::<f64>();
+		// the section cost at which `units` of work are exactly at the paying floor
+		let floor = |units: usize| {
+			Duration::from_nanos(
+				(units as f64 * ns / crate::utils::cost::PAYS) as u64,
+			)
+		};
+		let pick = |d: Duration| {
+			let costs =
+				DispatchCosts::for_class(threadteam::HostClass::Generic)
+					.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+			let team = Pool::builder()
+				.threads(width)
+				.acquire_timeout(std::time::Duration::from_secs(30))
+				.dispatch_costs(costs)
+				.build()
+				.unwrap()
+				.into_team(width)
+				.expect("an idle pool");
+			let mut exec = team.exec(width);
+			exec.team(|team| {
+				super::matvec_colmajor::column_split_width::<f64>(
+					&Par::Team(team),
+					m,
+					k,
+					width,
+				)
+			})
+			.expect("a team token")
+		};
+		// the gross work is `m * k`, the reduction `m * width`
+		assert_eq!(pick(floor(m * k - m * width / 2)), 1);
+		assert!(pick(floor(m * k - 2 * m * width)) >= 2);
+	}
+
+	/// Runs a `15 x 8192` column-major matvec on a team of 16 whose sections cost `row`, after
+	/// checking it against `Par::Seq`. Returns the team regions opened, one entry per region
+	/// with its width, the width the gross work picks, and the width the column split would
+	/// take of the whole team.
+	#[cfg(feature = "threadteam")]
+	fn short_matvec_on_16(
+		row: impl FnOnce(f64, f64) -> threadteam::WidthCosts,
+	) -> (Vec<usize>, usize, usize) {
+		use crate::utils::team::stats;
+		use threadteam::{DispatchCosts, DispatchKind, Pool};
+		let _gate = crate::utils::team::team_turn();
+		let (m, k, width) = (15usize, 8192usize, 16usize);
+		let ns = crate::utils::cost::rate::matvec().of::<f64>();
+		// the section costs at which the gross work `m * k`, and a work half a reduction
+		// below it, are exactly at the paying floor
+		let gross = (m * k) as f64 * ns / crate::utils::cost::PAYS;
+		let between =
+			(m * k - m * width / 2) as f64 * ns / crate::utils::cost::PAYS;
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, row(gross, between));
+		let team = Pool::builder()
+			.threads(width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(width)
+			.expect("an idle pool");
+		let mut exec = team.exec(width);
+		let lhs = Mat::<f64>::from_fn(m, k, |i, j| {
+			((i + 3 * j) % 17) as f64 - 8.0
+		});
+		let rhs = Mat::<f64>::from_fn(k, 1, |j, _| (j % 5) as f64 - 2.0);
+		let run = |par: Par| {
+			let mut dst = Mat::<f64>::from_fn(m, 1, |i, _| i as f64);
+			matmul(
+				dst.as_mut(),
+				Accum::Add,
+				lhs.as_ref(),
+				rhs.as_ref(),
+				2.0,
+				par,
+			);
+			dst
+		};
+		let want = run(Par::Seq);
+		let (got, st, gross_width, column_width) = exec
+			.team(|team| {
+				let par = Par::Team(team);
+				let gross_width = crate::utils::cost::par_width::<f64>(
+					&par,
+					m * k,
+					crate::utils::cost::rate::matvec(),
+					1,
+				);
+				let column_width = super::matvec_colmajor::column_split_width::<
+					f64,
+				>(&par, m, k, width);
+				stats::enable(true);
+				let _ = stats::take();
+				let got = run(par);
+				stats::enable(false);
+				(got, stats::take(), gross_width, column_width)
+			})
+			.expect("a team token");
+		// integer data: every partial sum is exact
+		assert_eq!(got, want);
+		let regions = [&st.run[..], &st.split[..], &st.width[..]]
+			.iter()
+			.flat_map(|hist| {
+				hist.iter()
+					.enumerate()
+					.skip(2)
+					.flat_map(|(w, &count)| core::iter::repeat_n(w, count))
+			})
+			.collect();
+		(regions, gross_width, column_width)
+	}
+
+	/// The production product takes the reduction off the gated work: the gross work of this
+	/// one picks a width above its row count, the net work does not pay, and no narrower
+	/// width pays either, so it stays on the caller. Using the gross width for the column
+	/// split would dispatch (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_reduction_charge_keeps_the_product_on_the_caller() {
+		use core::time::Duration;
+		use threadteam::WidthCosts;
+		// only the full width is cheap enough to pay
+		let (regions, gross_width, column_width) =
+			short_matvec_on_16(|gross, between| {
+				let narrow = Duration::from_nanos(2 * gross as u64);
+				WidthCosts::from_anchors(&[
+					(2, narrow),
+					(15, narrow),
+					(16, Duration::from_nanos(between as u64)),
+				])
+				.expect("increasing widths")
+			});
+		assert_eq!((gross_width, column_width), (16, 1));
+		assert!(regions.is_empty(), "{regions:?}");
+	}
+
+	/// With one cost at every width the gross work already picks fewer participants than
+	/// rows, so the rows are split although the column split of the whole team does not pay.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_uniform_costs_split_rows_narrower_than_the_team() {
+		use core::time::Duration;
+		use threadteam::WidthCosts;
+		let (regions, gross_width, column_width) =
+			short_matvec_on_16(|_, between| {
+				let d = Duration::from_nanos(between as u64);
+				WidthCosts::new([d, d, d])
+			});
+		assert_eq!((gross_width, column_width), (2, 1));
+		// the sub-team and the one section of the row split
+		assert_eq!(regions, [2, 2]);
+	}
+
+	/// The gross work picks a width above the row count and the column split does not pay for
+	/// its reduction: a row split no wider than the rows, which has none, still runs
+	/// (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_falls_back_to_a_narrower_row_split() {
+		use core::time::Duration;
+		use threadteam::WidthCosts;
+		// The anchor past the team makes a further participant nearly free in the cost
+		// model, so the gross work picks the widest section; every section of the team
+		// still costs more than the net work pays.
+		let (regions, gross_width, column_width) =
+			short_matvec_on_16(|_, between| {
+				let d = Duration::from_nanos(between as u64);
+				WidthCosts::from_anchors(&[
+					(2, d),
+					(16, d),
+					(32, Duration::from_nanos(1)),
+				])
+				.expect("increasing widths")
+			});
+		assert_eq!((gross_width, column_width), (16, 1));
+		// the sub-team and the one section of the row split
+		assert_eq!(regions, [15, 15]);
+	}
+
+	/// With fewer rows than participants the column-major product splits the columns when there
+	/// are several, and stays on the caller when `K == 1` (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_with_fewer_rows_than_width_matches_sequential() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, team_width) = (3usize, 8usize);
+		let large_k = 1usize << 18;
+		let ns = crate::utils::cost::rate::matvec().of::<f64>();
+		// Controlled uniform dispatch cost well below the large-K serial work so the cost model
+		// picks `team_width` (> m, exercising the column split) regardless of host class.
+		let d = Duration::from_nanos(
+			(((m * large_k) as f64 * ns / 100.0) as u64).max(600),
+		);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(team_width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(team_width)
+			.expect("an idle pool");
+		let mut exec = team.exec(team_width);
+		for k in [1usize, large_k] {
+			let lhs = Mat::<f64>::from_fn(m, k, |i, j| {
+				((i + 3 * j) % 17) as f64 - 8.0
+			});
+			let rhs = Mat::<f64>::from_fn(k, 1, |j, _| (j % 5) as f64 - 2.0);
+			let run = |mut par: Par| {
+				let mut dst = Mat::<f64>::from_fn(m, 1, |i, _| i as f64);
+				matmul(
+					dst.as_mut(),
+					Accum::Add,
+					lhs.as_ref(),
+					rhs.as_ref(),
+					2.0,
+					par.reborrow(),
+				);
+				dst
+			};
+			let want = run(Par::Seq);
+			let (got, st, col_w) = exec
+				.team(|team| {
+					let mut par = Par::Team(team);
+					let col_w =
+						super::matvec_colmajor::column_split_width::<f64>(
+							&par, m, k, team_width,
+						);
+					stats::enable(true);
+					let _ = stats::take();
+					let got = run(par.reborrow());
+					stats::enable(false);
+					(got, stats::take(), col_w)
+				})
+				.expect("a team token");
+			assert_eq!(got, want, "K = {k}");
+			let sections = st.run.iter().skip(2).sum::<usize>()
+				+ st.split.iter().skip(2).sum::<usize>();
+			if k == 1 {
+				assert_eq!(col_w, 1, "K = 1 must not choose a column split");
+				assert_eq!(sections, 0, "K = 1 dispatched: {st:?}");
+				assert_eq!(
+					st.width.iter().skip(2).sum::<usize>(),
+					0,
+					"K = 1 narrowed a sub-team: {st:?}"
+				);
+			} else {
+				// Width exceeds `m` (`team_width = 8 > m = 3`), which only the column split
+				// can run; a row split is bounded by `m`.
+				assert_eq!(col_w, team_width);
+				assert_eq!(
+					st.split[team_width], 1,
+					"K = {k} did not run the column split at width {team_width}: {st:?}"
+				);
+			}
+		}
+	}
+
 	/// Below the flop floor `matmul` runs the sequential kernel whatever budget
 	/// the caller passes, above it the team splits the product into tiles, and above
 	/// `cost::TILED_CEILING` it hands it to the kernel's own job grid: all three must compute
