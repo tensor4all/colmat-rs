@@ -1066,8 +1066,8 @@ fn apply_block_householder_on_the_left_in_place_generic<
 			{
 				use rayon::prelude::*;
 				#[cfg(all(test, feature = "std"))]
-					COLUMN_SPLITS.with(|count| count.set(count.get() + 1));
-					crate::utils::thread::with_width(par, split_width, |par| {
+				COLUMN_SPLITS.with(|count| count.set(count.get() + 1));
+				crate::utils::thread::with_width(par, split_width, |par| {
 					crate::utils::thread::for_each_with_par(
 						par,
 						n_tasks,
