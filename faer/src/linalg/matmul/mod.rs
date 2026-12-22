@@ -893,7 +893,6 @@ mod matvec_rowmajor {
 mod matvec_colmajor {
 	use super::*;
 	use crate::col::ColMut;
-	use crate::utils::bound::IdxInc;
 	#[cfg(feature = "rayon")]
 	use dyn_stack::StackReq;
 
@@ -974,6 +973,178 @@ mod matvec_colmajor {
 	}
 
 	use colmat_traits::SimdArch;
+
+	/// Adds `src` into `dst` using SIMD over contiguous columns.
+	#[cfg(feature = "rayon")]
+	fn add_assign_col_simd<'M, T: ComplexField>(
+		dst: ColMut<'_, T, Dim<'M>, ContiguousFwd>,
+		src: ColRef<'_, T, Dim<'M>, ContiguousFwd>,
+	) {
+		struct Impl<'a, 'M, T: ComplexField> {
+			dst: ColMut<'a, T, Dim<'M>, ContiguousFwd>,
+			src: ColRef<'a, T, Dim<'M>, ContiguousFwd>,
+		}
+		impl<T: ComplexField> pulp::WithSimd for Impl<'_, '_, T> {
+			type Output = ();
+
+			#[inline(always)]
+			fn with_simd<S: Simd>(self, simd: S) {
+				let Self { mut dst, src } = self;
+				let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), dst.nrows());
+				let indices = simd.indices();
+				simd_iter!(for i in [indices] {
+					let y = simd.add(simd.read(dst.rb(), i), simd.read(src, i));
+					simd.write(dst.rb_mut(), i, y);
+				});
+			}
+		}
+		dispatch!(Impl { dst, src }, Impl, T);
+	}
+
+	/// Adds columns `col_start..tmp.ncols()` of `tmp` into `dst` in 4-column SIMD batches.
+	#[cfg(feature = "rayon")]
+	fn add_assign_mat_cols_simd<T: ComplexField>(
+		dst: ColMut<'_, T, usize, ContiguousFwd>,
+		tmp: MatRef<'_, T, usize, usize, ContiguousFwd, isize>,
+		col_start: usize,
+	) {
+		struct Impl<'a, 'M, T: ComplexField> {
+			dst: ColMut<'a, T, Dim<'M>, ContiguousFwd>,
+			tmp: MatRef<'a, T, Dim<'M>, usize, ContiguousFwd, isize>,
+			col_start: usize,
+		}
+		impl<T: ComplexField> pulp::WithSimd for Impl<'_, '_, T> {
+			type Output = ();
+
+			#[inline(always)]
+			fn with_simd<S: Simd>(self, simd: S) {
+				let Self {
+					mut dst,
+					tmp,
+					col_start,
+				} = self;
+				let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), dst.nrows());
+				let indices = simd.indices();
+				let ncols = tmp.ncols();
+				let mut j = col_start;
+				while j + 4 <= ncols {
+					let c0 = tmp.col(j);
+					let c1 = tmp.col(j + 1);
+					let c2 = tmp.col(j + 2);
+					let c3 = tmp.col(j + 3);
+					simd_iter!(for i in [indices] {
+						let mut y = simd.read(dst.rb(), i);
+						y = simd.add(y, simd.read(c0, i));
+						y = simd.add(y, simd.read(c1, i));
+						y = simd.add(y, simd.read(c2, i));
+						y = simd.add(y, simd.read(c3, i));
+						simd.write(dst.rb_mut(), i, y);
+					});
+					j += 4;
+				}
+				while j < ncols {
+					let c0 = tmp.col(j);
+					simd_iter!(for i in [indices] {
+						let y = simd.add(simd.read(dst.rb(), i), simd.read(c0, i));
+						simd.write(dst.rb_mut(), i, y);
+					});
+					j += 1;
+				}
+			}
+		}
+		with_dim!(M, dst.nrows());
+		dispatch!(
+			Impl {
+				dst: dst.as_row_shape_mut(M),
+				tmp: tmp.as_row_shape(M),
+				col_start,
+			},
+			Impl,
+			T
+		);
+	}
+
+	/// In-place binary-tree (pairwise) reduction over `tmp`'s columns (`O(log p)` rounds),
+	/// dispatching each round in parallel when `m * pairs` pays for a section and using SIMD
+	/// locally otherwise, then writing or accumulating the root column into `dst`.
+	#[cfg(feature = "rayon")]
+	pub(super) fn reduce_cols_tree<'M, T: ComplexField>(
+		mut dst: ColMut<'_, T, Dim<'M>, ContiguousFwd>,
+		beta: Accum,
+		mut tmp: MatMut<'_, T, Dim<'M>, usize, ContiguousFwd, isize>,
+		mut par: Par,
+	) {
+		use rayon::prelude::*;
+		let m = *dst.nrows();
+		let mut active = tmp.ncols();
+		while active > 1 {
+			let half = active.div_ceil(2);
+			let pairs = active - half;
+			let (mut left_all, right_all) =
+				tmp.rb_mut().subcols_mut(0, active).split_at_col_mut(half);
+			let mut left = left_all.rb_mut().subcols_mut(0, pairs);
+			let right = right_all.rb();
+			let rw = crate::utils::cost::par_width_upto::<T>(
+				&par,
+				m.saturating_mul(pairs),
+				crate::utils::cost::rate::matvec(),
+				1,
+				pairs,
+			);
+			if rw >= 2 {
+				crate::utils::thread::with_width(par.reborrow(), rw, |par| {
+					crate::utils::thread::for_each(
+						par,
+						rw,
+						left.rb_mut()
+							.par_col_iter_mut()
+							.zip_eq(right.par_col_iter()),
+						|(dst_col, src_col)| {
+							add_assign_col_simd(dst_col, src_col);
+						},
+					);
+				});
+			} else {
+				for j in 0..pairs {
+					add_assign_col_simd(left.rb_mut().col_mut(j), right.col(j));
+				}
+			}
+			active = half;
+		}
+		match beta {
+			Accum::Replace => dst.copy_from(tmp.rb().col(0)),
+			Accum::Add => add_assign_col_simd(dst, tmp.rb().col(0)),
+		}
+	}
+
+	/// Cache-line-aligned row partition boundary so adjacent threads do not false-share `dst`.
+	#[cfg(feature = "rayon")]
+	#[inline]
+	fn aligned_row_bound(
+		tid: usize,
+		parts: usize,
+		m: usize,
+		cl_elems: usize,
+		align_off: usize,
+	) -> usize {
+		if tid == 0 {
+			return 0;
+		}
+		if tid >= parts {
+			return m;
+		}
+		let (raw, _) = crate::utils::thread::par_split_indices(m, tid, parts);
+		if cl_elems > 1 && m >= parts.saturating_mul(cl_elems) {
+			if raw <= align_off {
+				align_off.min(m)
+			} else {
+				(align_off + ((raw - align_off) / cl_elems) * cl_elems).min(m)
+			}
+		} else {
+			raw.min(m)
+		}
+	}
+
 	#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 	pub fn matvec<'M, 'K, T: ComplexField>(
 		dst: ColMut<'_, T, Dim<'M>, ContiguousFwd>,
@@ -1000,33 +1171,43 @@ mod matvec_colmajor {
 				1,
 			)
 		};
-		// Split rows when the destination can give every participant a row slice: each
-		// participant then owns its output rows and walks the K columns in order, with no
-		// partial buffer and no reduction (colmat-rs#43). The column split is kept only when
-		// the rows cannot fill the width, its width capped at K so a K == 1 product never
-		// selects it, and its reduction (`width * rows`) is taken off the work the gate sees.
-		// When that does not pay, a row split no wider than `rows` is asked for the whole work.
+		// Split rows when the destination can give every participant at least four cache lines
+		// of rows: each participant then owns disjoint cache lines of `dst` and walks the K
+		// columns in order, with no partial buffer and no reduction (colmat-rs#43). When `m` is
+		// narrower than that, prefer the column split (contiguous column streaming, zero false
+		// sharing, followed by a parallel row-chunk or binary-tree reduction); if the column split
+		// does not pay (e.g. `K == 1` or small `K`), fall back to a row split capped at `m`.
 		let m = *lhs.nrows();
 		let k = *lhs.ncols();
-		let width = if width < 2 {
+		let elem_size = core::mem::size_of::<T>();
+		let cl_elems = if elem_size > 0 && 64 % elem_size == 0 {
+			64 / elem_size
+		} else {
 			1
-		} else if m >= width {
-			width
+		};
+		let min_row_slice = cl_elems.saturating_mul(4);
+		let (width, row_split) = if width < 2 {
+			(1, false)
+		} else if m >= min_row_slice.saturating_mul(width) {
+			(width, true)
 		} else {
 			match column_split_width::<T>(&par, m, k, width) {
 				// no reduction on a row split, so it is charged the whole work
-				1 => crate::utils::cost::par_width_upto::<T>(
-					&par,
-					size,
-					crate::utils::cost::rate::matvec(),
-					1,
-					m,
-				),
-				columns => columns,
+				1 => {
+					let rw = crate::utils::cost::par_width_upto::<T>(
+						&par,
+						size,
+						crate::utils::cost::rate::matvec(),
+						1,
+						m,
+					);
+					(rw, rw >= 2)
+				},
+				columns => (columns, false),
 			}
 		};
-		#[cfg(feature = "rayon")]
-		let row_split = width >= 2 && m >= width;
+		#[cfg(not(feature = "rayon"))]
+		let _ = row_split;
 		crate::utils::thread::with_width(par, width, |par| match par {
 			Par::Seq => {
 				pub struct Impl<'a, 'M, 'K, T: ComplexField> {
@@ -1116,22 +1297,44 @@ mod matvec_colmajor {
 					core::num::NonZeroUsize::new(par.degree()).unwrap();
 				use rayon::prelude::*;
 				let nthreads = nthreads.get();
-				let mut dst = dst;
+				let align_off = if cl_elems > 1 {
+					((64 - (dst.as_ptr() as usize % 64)) % 64) / elem_size
+				} else {
+					0
+				};
+				let dst_ref = dst.rb().as_dyn_rows();
+				let lhs_dyn = lhs.as_dyn_rows();
 				crate::utils::thread::for_each(
 					par,
 					nthreads,
-					dst.rb_mut()
-						.par_partition_mut(nthreads)
-						.zip_eq(lhs.par_row_partition(nthreads)),
-					|(dst, lhs)| {
-						make_guard!(M);
-						let nrows = dst.nrows().bind(M);
-						let dst = dst.as_row_shape_mut(nrows);
-						let lhs = lhs.as_row_shape(nrows);
+					(0..nthreads).into_par_iter(),
+					|tid| {
+						let lo = aligned_row_bound(
+							tid, nthreads, m, cl_elems, align_off,
+						);
+						let hi = aligned_row_bound(
+							tid + 1, nthreads, m, cl_elems, align_off,
+						);
+						if lo >= hi {
+							return;
+						}
+						let len = hi - lo;
+						make_guard!(M_SUB);
+						let nrows = len.bind(M_SUB);
+						// SAFETY: `aligned_row_bound` is non-decreasing in `tid` from 0 to `m`
+						// and `for_each` visits each `tid` once, so each `dst` slice is disjoint.
+						let dst_sub = unsafe {
+							dst_ref
+								.subrows(lo, len)
+								.const_cast()
+								.as_row_shape_mut(nrows)
+						};
+						let lhs_sub =
+							lhs_dyn.subrows(lo, len).as_row_shape(nrows);
 						matvec(
-							dst,
+							dst_sub,
 							beta,
-							lhs,
+							lhs_sub,
 							conj_lhs,
 							rhs,
 							conj_rhs,
@@ -1143,6 +1346,7 @@ mod matvec_colmajor {
 			},
 			#[cfg(feature = "rayon")]
 			_ => {
+				let mut par = par;
 				let nthreads =
 					core::num::NonZeroUsize::new(par.degree()).unwrap();
 				use rayon::prelude::*;
@@ -1155,12 +1359,8 @@ mod matvec_colmajor {
 							unsafe { mat![uninit::<T>, dst.nrows(), nthreads] };
 					});
 					let mut tmp = tmp.try_as_col_major_mut().unwrap();
-					let mut dst = dst;
-					make_guard!(Z);
-					let Z = 0usize.bind(Z);
-					let z = IdxInc::new_checked(0, lhs.ncols());
 					crate::utils::thread::for_each(
-						par,
+						par.reborrow(),
 						nthreads,
 						tmp.rb_mut()
 							.par_col_iter_mut()
@@ -1183,19 +1383,89 @@ mod matvec_colmajor {
 							);
 						},
 					);
-					matvec(
-						dst.rb_mut(),
-						beta,
-						lhs.subcols(z, Z),
-						conj_lhs,
-						rhs.subrows(z, Z),
-						conj_rhs,
-						&zero(),
-						Par::Seq,
-					);
-					for j in 0..nthreads {
-						zip!(dst.rb_mut(), tmp.rb().col(j))
-							.for_each(|unzip!(dst, src)| *dst = &*dst + src)
+					// Reduce the `nthreads` partial columns of `tmp` (`m x nthreads`):
+					// when `m` is wide enough to split into cache-line-aligned row chunks
+					// and the reduction pays for a section, do one parallel row-chunk pass
+					// (`O(m)` per thread); otherwise do an in-place binary-tree (pairwise)
+					// reduction over the partial columns (`O(log p)` rounds, parallelized per
+					// round whenever `m * pairs` pays for a section).
+					let max_row_chunks = nthreads.min(m / cl_elems.max(1));
+					let row_red_width = if max_row_chunks >= 2 {
+						crate::utils::cost::par_width_upto::<T>(
+							&par,
+							m.saturating_mul(nthreads),
+							crate::utils::cost::rate::matvec(),
+							1,
+							max_row_chunks,
+						)
+					} else {
+						1
+					};
+					if row_red_width >= 2 {
+						let align_off = if cl_elems > 1 {
+							((64 - (dst.as_ptr() as usize % 64)) % 64)
+								/ elem_size
+						} else {
+							0
+						};
+						let dst_ref = dst.rb().as_dyn_rows();
+						let tmp_ref = tmp.rb().as_dyn_rows();
+						crate::utils::thread::with_width(
+							par.reborrow(),
+							row_red_width,
+							|par| {
+								crate::utils::thread::for_each(
+									par,
+									row_red_width,
+									(0..row_red_width).into_par_iter(),
+									|tid| {
+										let lo = aligned_row_bound(
+											tid,
+											row_red_width,
+											m,
+											cl_elems,
+											align_off,
+										);
+										let hi = aligned_row_bound(
+											tid + 1,
+											row_red_width,
+											m,
+											cl_elems,
+											align_off,
+										);
+										if lo >= hi {
+											return;
+										}
+										let len = hi - lo;
+										// SAFETY: `aligned_row_bound` is non-decreasing in `tid`
+										// from 0 to `m`, so each `dst` slice is disjoint.
+										let mut dst_sub = unsafe {
+											dst_ref
+												.subrows(lo, len)
+												.const_cast()
+										};
+										let tmp_sub = tmp_ref.subrows(lo, len);
+										match beta {
+											Accum::Replace => {
+												dst_sub.copy_from(
+													tmp_sub.col(0),
+												);
+												add_assign_mat_cols_simd(
+													dst_sub, tmp_sub, 1,
+												);
+											},
+											Accum::Add => {
+												add_assign_mat_cols_simd(
+													dst_sub, tmp_sub, 0,
+												);
+											},
+										}
+									},
+								);
+							},
+						);
+					} else {
+						reduce_cols_tree(dst, beta, tmp, par);
 					}
 				});
 			},
@@ -3291,6 +3561,186 @@ mod tests {
 					"K = {k} did not run the column split at width {team_width}: {st:?}"
 				);
 			}
+		}
+	}
+
+	/// Exercises the column-split parallel binary-tree reduction, the column-split parallel
+	/// row-chunk reduction, and the cache-line-aligned row split (including an unaligned
+	/// destination subslice) across `f64`/`c64` and `Accum::Replace`/`Accum::Add`, checking
+	/// agreement with `Par::Seq` and bitwise repeatability at a pinned width (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_parallel_tree_and_row_chunk_reductions() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let team_width = 7usize; // odd width to test uneven tree halves
+		// Tiny synthetic dispatch cost so both tree rounds (`rw >= 2`) and row-chunk
+		// reductions (`row_red_width >= 2`) actually dispatch in parallel.
+		let d = Duration::from_nanos(1);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(team_width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(team_width)
+			.expect("an idle pool");
+		let mut exec = team.exec(team_width);
+
+		// 1. Small `m = 4, k = 16384`: column split + binary-tree reduction.
+		// 2. Medium `m = 64, k = 1024`: column split (`m < 32 * 7 = 224`).
+		// 3. Wide `m = 300, k = 128`: cache-line-aligned row split (on an unaligned subslice).
+		for (m, k) in [(4usize, 16384usize), (64, 1024), (300, 128)] {
+			let lhs_f64 = Mat::<f64>::from_fn(m, k, |i, j| {
+				(((i * 7 + j * 13) % 29) as f64 - 14.0) * 0.125
+			});
+			let rhs_f64 = Mat::<f64>::from_fn(k, 1, |j, _| {
+				(((j * 5 + 3) % 19) as f64 - 9.0) * 0.25
+			});
+			for beta in [Accum::Replace, Accum::Add] {
+				let init = Mat::<f64>::from_fn(m + 1, 1, |i, _| {
+					(i as f64) * 0.5 - 3.0
+				});
+				let run_f64 = |par: Par| {
+					let mut buf = init.clone();
+					// Start at row 1 to exercise non-zero cache-line alignment offset.
+					let dst = buf.as_mut().subrows_mut(1, m);
+					matmul(
+						dst,
+						beta,
+						lhs_f64.as_ref(),
+						rhs_f64.as_ref(),
+						1.75,
+						par,
+					);
+					buf
+				};
+				let want = run_f64(Par::Seq);
+				let (got1, got2, st) = exec
+					.team(|team| {
+						let mut par = Par::Team(team);
+						stats::enable(true);
+						let _ = stats::take();
+						let g1 = run_f64(par.reborrow());
+						stats::enable(false);
+						let st = stats::take();
+						let g2 = run_f64(par);
+						(g1, g2, st)
+					})
+					.expect("a team token");
+				assert_eq!(got1, got2, "f64 m={m} k={k} not bitwise repeatable");
+				for i in 0..m + 1 {
+					let diff = (got1[(i, 0)] - want[(i, 0)]).abs();
+					assert!(
+						diff <= 1e-10 * (1.0 + want[(i, 0)].abs()),
+						"f64 m={m} k={k} row {i}: {} vs {}",
+						got1[(i, 0)],
+						want[(i, 0)]
+					);
+				}
+				assert!(
+					st.split[7] >= 1,
+					"expected team dispatch at width 7 for m={m} k={k}: {st:?}"
+				);
+			}
+
+			// Complex64 check for the same shapes.
+			let lhs_c64 = Mat::<c64>::from_fn(m, k, |i, j| {
+				c64::new(
+					(((i * 3 + j * 11) % 23) as f64 - 11.0) * 0.125,
+					(((i * 5 + j * 7) % 17) as f64 - 8.0) * 0.125,
+				)
+			});
+			let rhs_c64 = Mat::<c64>::from_fn(k, 1, |j, _| {
+				c64::new(
+					(((j * 7 + 1) % 13) as f64 - 6.0) * 0.25,
+					(((j * 3 + 2) % 11) as f64 - 5.0) * 0.25,
+				)
+			});
+			let init_c = Mat::<c64>::from_fn(m, 1, |i, _| {
+				c64::new(i as f64 * 0.25, -(i as f64) * 0.125)
+			});
+			for beta in [Accum::Replace, Accum::Add] {
+				let run_c64 = |par: Par| {
+					let mut dst = init_c.clone();
+					matmul(
+						dst.as_mut(),
+						beta,
+						lhs_c64.as_ref(),
+						rhs_c64.as_ref(),
+						c64::new(1.5, -0.5),
+						par,
+					);
+					dst
+				};
+				let want = run_c64(Par::Seq);
+				let (got1, got2) = exec
+					.team(|team| {
+						let mut par = Par::Team(team);
+						(run_c64(par.reborrow()), run_c64(par))
+					})
+					.expect("a team token");
+				assert_eq!(got1, got2, "c64 m={m} k={k} not bitwise repeatable");
+				for i in 0..m {
+					let diff = (got1[(i, 0)] - want[(i, 0)]).norm();
+					assert!(
+						diff <= 1e-10 * (1.0 + want[(i, 0)].norm()),
+						"c64 m={m} k={k} row {i}"
+					);
+				}
+			}
+		}
+
+		// Directly exercise parallel binary-tree rounds (`rw >= 2`) above `min_team_section_ns`:
+		// 7 columns x 16384 rows -> rounds of 3 pairs (width 3) and 2 pairs (width 2) dispatch.
+		let tree_m = 16384usize;
+		let tmp_init = Mat::<f64>::from_fn(tree_m, team_width, |i, j| {
+			((i * 5 + j * 11) % 23) as f64 - 11.0
+		});
+		let dst_init = Mat::<f64>::from_fn(tree_m, 1, |i, _| (i % 7) as f64);
+		for beta in [Accum::Replace, Accum::Add] {
+			let mut want = dst_init.clone();
+			if beta == Accum::Replace {
+				want.fill(0.0);
+			}
+			for j in 0..team_width {
+				for i in 0..tree_m {
+					want[(i, 0)] += tmp_init[(i, j)];
+				}
+			}
+			let (got, st) = exec
+				.team(|team| {
+					let mut dst = dst_init.clone();
+					let mut tmp = tmp_init.clone();
+					with_dim!(M, tree_m);
+					stats::enable(true);
+					let _ = stats::take();
+					super::matvec_colmajor::reduce_cols_tree(
+						dst.as_mut()
+							.col_mut(0)
+							.as_row_shape_mut(M)
+							.try_as_col_major_mut()
+							.unwrap(),
+						beta,
+						tmp.as_mut()
+							.as_row_shape_mut(M)
+							.try_as_col_major_mut()
+							.unwrap(),
+						Par::Team(team),
+					);
+					stats::enable(false);
+					(dst, stats::take())
+				})
+				.expect("a team token");
+			assert_eq!(got, want, "parallel tree reduction mismatch for {beta:?}");
+			assert!(
+				st.split[3] >= 1 && st.split[2] >= 1,
+				"expected parallel tree rounds at widths 3 and 2: {st:?}"
+			);
 		}
 	}
 

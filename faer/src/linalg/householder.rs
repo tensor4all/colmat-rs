@@ -242,6 +242,51 @@ pub(crate) fn upgrade_householder_factor_with_scratch<T: ComplexField>(
 		Some(stack),
 	)
 }
+/// In-place binary-tree reduction of `n_chunks` column-major `n x n` partial
+/// matrices into `householder_factor`'s strict upper triangle (`O(n^2 * log p)`
+/// parallel depth). Used when `threads` exceeds the `n * (n - 1) / 2` entries
+/// of the strict upper triangle.
+#[cfg(feature = "rayon")]
+fn reduce_strict_upper_tree<T: ComplexField>(
+	mut householder_factor: MatMut<'_, T>,
+	partials: &mut [T],
+	n: usize,
+	n_chunks: usize,
+	mut par: Par,
+) {
+	use rayon::prelude::*;
+	let stride = n * n;
+	let mut active = n_chunks;
+	while active > 1 {
+		let half = active.div_ceil(2);
+		let pairs = active - half;
+		let (left_buf, right_buf) =
+			partials[..active * stride].split_at_mut(half * stride);
+		crate::utils::thread::for_each(
+			par.reborrow(),
+			pairs,
+			left_buf[..pairs * stride]
+				.par_chunks_mut(stride)
+				.zip_eq(right_buf.par_chunks(stride)),
+			|(dst_part, src_part)| {
+				for col in 1..n {
+					let base = col * n;
+					for row in 0..col {
+						dst_part[base + row] += &src_part[base + row];
+					}
+				}
+			},
+		);
+		active = half;
+	}
+	let root = &partials[..stride];
+	for col in 1..n {
+		let base = col * n;
+		for row in 0..col {
+			householder_factor[(row, col)] += &root[base + row];
+		}
+	}
+}
 fn upgrade_impl<T: ComplexField>(
 	householder_factor: MatMut<'_, T>,
 	essentials: MatRef<'_, T>,
@@ -462,35 +507,80 @@ fn upgrade_impl<T: ComplexField>(
 								);
 							},
 						);
-						// Reduce the per-chunk partials in parallel over columns of the
-						// strict upper triangle. Each column's entries are independent, and
-						// each entry adds the chunks in the same order as the sequential
-						// loop, so the result is bitwise the same.
-						let parts: &[T] = &partials[..];
-						let factor = householder_factor
-							.rb_mut()
-							.submatrix_mut(0, 0, n, n);
-						crate::utils::thread::for_each(
-							par,
-							n,
-							factor.par_col_iter_mut().enumerate(),
-							|(col, mut dst)| {
-								for index in 0..n_chunks {
-									let part =
-										MatRef::from_column_major_slice(
-											&parts[index * n * n
-												..(index + 1) * n * n],
-											n,
-											n,
+						// Reduce the per-chunk partials in parallel over the strict upper
+						// triangle (`upper_len = n * (n - 1) / 2` entries):
+						// - When `upper_len >= threads`, partition `0..upper_len` evenly across
+						//   all `threads` in one parallel section (`O(n^2)` work per thread,
+						//   balanced across the triangular shape and active even when `n < threads`),
+						//   summing chunks in `0..n_chunks` order so the result is bitwise the same.
+						// - When `upper_len < threads`, run an in-place binary-tree reduction over
+						//   the `n_chunks` partials (`O(n^2 * log p)` tail) and add the root.
+						let upper_len = n * n.saturating_sub(1) / 2;
+						if upper_len >= threads {
+							let parts: &[T] = &partials[..];
+							let factor = householder_factor
+								.rb_mut()
+								.submatrix_mut(0, 0, n, n);
+							let factor_ref = factor.rb();
+							crate::utils::thread::for_each(
+								par,
+								threads,
+								(0..threads).into_par_iter(),
+								|tid| {
+									let (lo, len) =
+										crate::utils::thread::par_split_indices(
+											upper_len, tid, threads,
 										);
-									for row in 0..col {
-										let v = dst[row].clone();
-										dst[row] =
-											v + part[(row, col)].clone();
+									if len == 0 {
+										return;
 									}
-								}
-							},
-						);
+									let mut col = (((1.0
+										+ libm::sqrt(1.0 + 8.0 * lo as f64))
+										* 0.5) as usize)
+										.max(1);
+									while col * (col - 1) / 2 > lo {
+										col -= 1;
+									}
+									while col * (col + 1) / 2 <= lo {
+										col += 1;
+									}
+									let mut row = lo - col * (col - 1) / 2;
+									let mut rem = len;
+									while rem > 0 {
+										let take = rem.min(col - row);
+										// SAFETY: the linear ranges `[lo, lo + len)` partition
+										// `0..upper_len` disjointly across `tid in 0..threads`,
+										// so each `(row..row + take, col)` sub-column is disjoint.
+										let mut dst = unsafe {
+											factor_ref
+												.col(col)
+												.subrows(row, take)
+												.const_cast()
+										};
+										for index in 0..n_chunks {
+											let base =
+												index * n * n + col * n + row;
+											let src =
+												&parts[base..base + take];
+											for r in 0..take {
+												dst[r] += &src[r];
+											}
+										}
+										rem -= take;
+										col += 1;
+										row = 0;
+									}
+								},
+							);
+						} else if upper_len > 0 {
+							reduce_strict_upper_tree(
+								householder_factor.rb_mut(),
+								partials,
+								n,
+								n_chunks,
+								par,
+							);
+						}
 					},
 				);
 			}
@@ -2488,6 +2578,74 @@ mod gate_tests {
 		);
 		assert_eq!(st.split.iter().skip(2).sum::<usize>(), 2, "{st:?}");
 		assert_eq!(st.run.iter().skip(2).sum::<usize>(), 0, "{st:?}");
+	}
+
+	/// Verifies that the balanced strict-upper entry partition in `upgrade_householder_factor`
+	/// is bitwise repeatable at a pinned width for `f64` and `c64`, and that the binary-tree
+	/// fallback (`reduce_strict_upper_tree`) agrees with sequential summation on odd and even
+	/// chunk counts (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn upgrade_factor_deep_reduction_bitwise_repeatable_and_tree_matches_serial()
+	{
+		let _gate = crate::utils::team::team_turn();
+		let (m, n) = (4096usize, 16usize);
+		let want_f64 = upgrade::<f64>(m, n, Par::Seq);
+		let want_c64 = upgrade::<c64>(m, n, Par::Seq);
+		crate::team::with_team(8, |mut par| {
+			let g1 = upgrade::<f64>(m, n, par.reborrow());
+			let g2 = upgrade::<f64>(m, n, par.reborrow());
+			assert_eq!(g1, g2, "f64 upgrade not bitwise repeatable");
+			close(want_f64.as_ref(), g1.as_ref());
+
+			let c1 = upgrade::<c64>(m, n, par.reborrow());
+			let c2 = upgrade::<c64>(m, n, par.reborrow());
+			assert_eq!(c1, c2, "c64 upgrade not bitwise repeatable");
+			close(want_c64.as_ref(), c1.as_ref());
+
+			// Exercise `reduce_strict_upper_tree` directly on odd (7) and even (8) chunks.
+			for n_chunks in [7usize, 8] {
+				let k = 6usize;
+				let mut partials =
+					alloc::vec![0.0f64; n_chunks * k * k];
+				for c in 0..n_chunks {
+					for col in 0..k {
+						for row in 0..k {
+							partials[c * k * k + col * k + row] =
+								((c * 13 + col * 5 + row * 3) % 19) as f64
+									- 9.0;
+						}
+					}
+				}
+				let init = Mat::<f64>::from_fn(k, k, |i, j| {
+					if i == j {
+						2.0 + i as f64
+					} else if i < j {
+						(i + 2 * j) as f64 * 0.5
+					} else {
+						-99.0
+					}
+				});
+				let mut want = init.clone();
+				for c in 0..n_chunks {
+					for col in 1..k {
+						for row in 0..col {
+							want[(row, col)] +=
+								partials[c * k * k + col * k + row];
+						}
+					}
+				}
+				let mut got = init.clone();
+				super::reduce_strict_upper_tree(
+					got.as_mut(),
+					&mut partials,
+					k,
+					n_chunks,
+					par.reborrow(),
+				);
+				assert_eq!(got, want, "tree mismatch for n_chunks={n_chunks}");
+			}
+		});
 	}
 
 	fn matvec<T: ComplexField<Real = f64>>(

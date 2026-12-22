@@ -105,12 +105,6 @@ fn sparse_sparse_matmul_numeric_with_width<
 ) {
 	let m = lhs.nrows();
 	let n = rhs.ncols();
-	let mut dst = dst;
-	if let Accum::Replace = beta {
-		for j in 0..n {
-			dst.rb_mut().val_of_col_mut(j).fill(zero());
-		}
-	}
 	let alpha = &alpha;
 	let (c_symbolic, c_values) = dst.parts_mut();
 	let total_flop_count = info.flops_prefix_sum[n];
@@ -134,16 +128,48 @@ fn sparse_sparse_matmul_numeric_with_width<
 			) -> impl FnMut(&f64) -> bool {
 				move |&x| x < total_flop_count * (tid as f64 / nthreads as f64)
 			}
-			let col_start = info.flops_prefix_sum.partition_point(partition_fn(
-				total_flop_count,
-				nthreads,
-				tid,
-			));
-			let col_end = col_start
-				+ info.flops_prefix_sum[col_start..].partition_point(
-					partition_fn(total_flop_count, nthreads, tid + 1),
-				);
+			let col_start = if tid == 0 {
+				0
+			} else {
+				info.flops_prefix_sum
+					.partition_point(partition_fn(
+						total_flop_count,
+						nthreads,
+						tid,
+					))
+					.min(n)
+			};
+			let col_end = if tid + 1 == nthreads {
+				n
+			} else {
+				(col_start
+					+ info.flops_prefix_sum[col_start..].partition_point(
+						partition_fn(total_flop_count, nthreads, tid + 1),
+					))
+				.min(n)
+			};
 			if col_start >= col_end {
+				return;
+			}
+			let c_values = unsafe {
+				&*({ c_values }.0 as *const UnsafeCell<[T]>
+					as *const [UnsafeCell<T>])
+			};
+			if info.flops_prefix_sum[col_end]
+				== info.flops_prefix_sum[col_start]
+			{
+				if let Accum::Replace = beta {
+					for j in col_start..col_end {
+						let c_col = unsafe {
+							&mut *UnsafeCell::raw_get(
+								(&c_values[c_symbolic.col_range(j)])
+									as *const [UnsafeCell<T>]
+									as *const UnsafeCell<[T]>,
+							)
+						};
+						c_col.fill(zero());
+					}
+				}
 				return;
 			}
 			// SAFETY: `for_each` (or the sequential `job(0)` path) invokes `job`
@@ -160,10 +186,6 @@ fn sparse_sparse_matmul_numeric_with_width<
 					unsafe { ptr.add(i).write(zero()) };
 				}
 			}
-			let c_values = unsafe {
-				&*({ c_values }.0 as *const UnsafeCell<[T]>
-					as *const [UnsafeCell<T>])
-			};
 			for j in col_start..col_end {
 				for (k, b_k) in
 					iter::zip(rhs.row_idx_of_col(j), rhs.val_of_col(j))
@@ -182,11 +204,23 @@ fn sparse_sparse_matmul_numeric_with_width<
 							as *const [UnsafeCell<T>] as *const UnsafeCell<[T]>,
 					)
 				};
-				for (i, c_i) in
-					iter::zip(c_symbolic.row_idx_of_col(j), c_values)
-				{
-					*c_i += &work[i];
-					work[i] = zero();
+				match beta {
+					Accum::Replace => {
+						for (i, c_i) in
+							iter::zip(c_symbolic.row_idx_of_col(j), c_values)
+						{
+							*c_i = work[i].copy();
+							work[i] = zero();
+						}
+					},
+					Accum::Add => {
+						for (i, c_i) in
+							iter::zip(c_symbolic.row_idx_of_col(j), c_values)
+						{
+							*c_i += &work[i];
+							work[i] = zero();
+						}
+					},
 				}
 			}
 		};
@@ -943,5 +977,77 @@ mod tests {
 		check::<f64>(1e-12, |re, _| re);
 		check::<c32>(1e-5, |re, im| c32::new(re as f32, im as f32));
 		check::<c64>(1e-12, c64::new);
+	}
+
+	/// Trailing zero-flop columns in a skewed parallel sparse-sparse product leave
+	/// `Accum::Replace` and `Accum::Add` exact without touching uninitialized workspace bytes
+	/// (colmat-rs#43).
+	#[test]
+	fn sparse_matmul_trailing_empty_cols_replace_and_add() {
+		let m = 600usize;
+		let n = 64usize;
+		let a_triplets: alloc::vec::Vec<_> = (0..n)
+			.flat_map(|j| {
+				(0..12).map(move |t| {
+					Triplet::new((j * 7 + t * 43) % m, j, ((t % 5) as f64) - 2.0)
+				})
+			})
+			.collect();
+		let a = SparseColMat::<usize, f64>::try_new_from_triplets(
+			m, n, &a_triplets,
+		)
+		.unwrap();
+		// Only the first 16 columns of B have entries; the trailing 48 columns have 0 flops.
+		let b_triplets: alloc::vec::Vec<_> = (0..16)
+			.flat_map(|j| {
+				(0..8).map(move |t| {
+					Triplet::new((j * 3 + t * 5) % n, j, ((j + t) % 7) as f64 + 0.5)
+				})
+			})
+			.collect();
+		let b = SparseColMat::<usize, f64>::try_new_from_triplets(
+			n, n, &b_triplets,
+		)
+		.unwrap();
+		let (sym, info) =
+			sparse_sparse_matmul_symbolic(a.symbolic(), b.symbolic()).unwrap();
+		for beta in [Accum::Replace, Accum::Add] {
+			let init: alloc::vec::Vec<f64> =
+				(0..sym.row_idx().len()).map(|i| (i % 11) as f64 - 5.0).collect();
+			let mut want = init.clone();
+			let mut buf_seq = MemBuffer::new(
+				sparse_sparse_matmul_numeric_scratch::<usize, f64>(
+					sym.rb(),
+					ParShape::Seq,
+				),
+			);
+			buf_seq.fill(core::mem::MaybeUninit::new(0xFFu8));
+			sparse_sparse_matmul_numeric(
+				SparseColMatMut::new(sym.rb(), &mut want),
+				beta,
+				a.rb(),
+				b.rb(),
+				1.5,
+				&info,
+				Par::Seq,
+				MemStack::new(&mut buf_seq),
+			);
+			let mut got = init.clone();
+			let mut buf = MemBuffer::new(temp_mat_scratch::<f64>(m, 4));
+			buf.fill(core::mem::MaybeUninit::new(0xFFu8));
+			crate::team::with_team(4, |par| {
+				sparse_sparse_matmul_numeric(
+					SparseColMatMut::new(sym.rb(), &mut got),
+					beta,
+					a.rb(),
+					b.rb(),
+					1.5,
+					&info,
+					par,
+					MemStack::new(&mut buf),
+				);
+			});
+			assert!(got == want, "beta = {beta:?}");
+		}
 	}
 }
