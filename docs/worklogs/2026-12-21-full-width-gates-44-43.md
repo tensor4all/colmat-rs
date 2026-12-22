@@ -14,7 +14,8 @@
   its output rows and walks the `K` columns in order, with no partial buffer and no reduction. The
   column split remains only when `rows < width`, capped at `min(width, K)` so `K == 1` never
   selects it, and its `width * rows` reduction is subtracted from the work
-  the gate sees.
+  the gate sees. When the column split does not pay, a row split capped at `rows` is asked for
+  the whole `rows * K` work before the product stays on the caller.
 - **Tridiagonal reduction and the compact-WY upgrade reduce in parallel.** Tridiagonalization
   reduces the per-column `z` partials over row slices; the compact-WY deep branch reduces its
   `n x n` per-chunk partials over strict-upper columns. Each entry adds the partials in the same

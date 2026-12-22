@@ -1005,6 +1005,7 @@ mod matvec_colmajor {
 		// partial buffer and no reduction (colmat-rs#43). The column split is kept only when
 		// the rows cannot fill the width, its width capped at K so a K == 1 product never
 		// selects it, and its reduction (`width * rows`) is taken off the work the gate sees.
+		// When that does not pay, a row split no wider than `rows` is asked for the whole work.
 		let m = *lhs.nrows();
 		let k = *lhs.ncols();
 		let width = if width < 2 {
@@ -1012,7 +1013,17 @@ mod matvec_colmajor {
 		} else if m >= width {
 			width
 		} else {
-			column_split_width::<T>(&par, m, k, width)
+			match column_split_width::<T>(&par, m, k, width) {
+				// no reduction on a row split, so it is charged the whole work
+				1 => crate::utils::cost::par_width_upto::<T>(
+					&par,
+					size,
+					crate::utils::cost::rate::matvec(),
+					1,
+					m,
+				),
+				columns => columns,
+			}
 		};
 		#[cfg(feature = "rayon")]
 		let row_split = width >= 2 && m >= width;
@@ -3052,35 +3063,26 @@ mod tests {
 		assert!(pick(floor(m * k - 2 * m * width)) >= 2);
 	}
 
-	/// The production product takes the reduction off the gated work: the gross work of this
-	/// one picks a width above its row count, and the net work does not pay, so it stays on
-	/// the caller. Using the gross width for the column split would dispatch (colmat-rs#43).
+	/// Runs a `15 x 8192` column-major matvec on a team of 16 whose sections cost `row`, after
+	/// checking it against `Par::Seq`. Returns the team regions opened, one entry per region
+	/// with its width, the width the gross work picks, and the width the column split would
+	/// take of the whole team.
 	#[cfg(feature = "threadteam")]
-	#[test]
-	fn matvec_colmajor_reduction_charge_keeps_the_product_on_the_caller() {
+	fn short_matvec_on_16(
+		row: impl FnOnce(f64, f64) -> threadteam::WidthCosts,
+	) -> (Vec<usize>, usize, usize) {
 		use crate::utils::team::stats;
-		use core::time::Duration;
-		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		use threadteam::{DispatchCosts, DispatchKind, Pool};
 		let _gate = crate::utils::team::team_turn();
 		let (m, k, width) = (15usize, 8192usize, 16usize);
 		let ns = crate::utils::cost::rate::matvec().of::<f64>();
-		// Only the full width is cheap enough to pay, for a section cost between the gross
-		// work `m * k` and the net work `m * (k - width)`: every narrower section costs more
-		// than the gross work can pay.
+		// the section costs at which the gross work `m * k`, and a work half a reduction
+		// below it, are exactly at the paying floor
 		let gross = (m * k) as f64 * ns / crate::utils::cost::PAYS;
-		let full = Duration::from_nanos(
-			((m * k - m * width / 2) as f64 * ns / crate::utils::cost::PAYS)
-				as u64,
-		);
-		let narrow = Duration::from_nanos(2 * gross as u64);
-		let row = WidthCosts::from_anchors(&[
-			(2, narrow),
-			(width - 1, narrow),
-			(width, full),
-		])
-		.expect("increasing widths");
+		let between =
+			(m * k - m * width / 2) as f64 * ns / crate::utils::cost::PAYS;
 		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
-			.with(DispatchKind::Team, row);
+			.with(DispatchKind::Team, row(gross, between));
 		let team = Pool::builder()
 			.threads(width)
 			.acquire_timeout(std::time::Duration::from_secs(30))
@@ -3107,7 +3109,7 @@ mod tests {
 			dst
 		};
 		let want = run(Par::Seq);
-		let (got, st, gross_width) = exec
+		let (got, st, gross_width, column_width) = exec
 			.team(|team| {
 				let par = Par::Team(team);
 				let gross_width = crate::utils::cost::par_width::<f64>(
@@ -3116,20 +3118,95 @@ mod tests {
 					crate::utils::cost::rate::matvec(),
 					1,
 				);
+				let column_width = super::matvec_colmajor::column_split_width::<
+					f64,
+				>(&par, m, k, width);
 				stats::enable(true);
 				let _ = stats::take();
 				let got = run(par);
 				stats::enable(false);
-				(got, stats::take(), gross_width)
+				(got, stats::take(), gross_width, column_width)
 			})
 			.expect("a team token");
-		assert_eq!(gross_width, width);
-		let regions = st.run[2..].iter().sum::<usize>()
-			+ st.split[2..].iter().sum::<usize>()
-			+ st.width[2..].iter().sum::<usize>();
-		assert_eq!(regions, 0, "{st:?}");
 		// integer data: every partial sum is exact
 		assert_eq!(got, want);
+		let regions = [&st.run[..], &st.split[..], &st.width[..]]
+			.iter()
+			.flat_map(|hist| {
+				hist.iter()
+					.enumerate()
+					.skip(2)
+					.flat_map(|(w, &count)| core::iter::repeat_n(w, count))
+			})
+			.collect();
+		(regions, gross_width, column_width)
+	}
+
+	/// The production product takes the reduction off the gated work: the gross work of this
+	/// one picks a width above its row count, the net work does not pay, and no narrower
+	/// width pays either, so it stays on the caller. Using the gross width for the column
+	/// split would dispatch (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_reduction_charge_keeps_the_product_on_the_caller() {
+		use core::time::Duration;
+		use threadteam::WidthCosts;
+		// only the full width is cheap enough to pay
+		let (regions, gross_width, column_width) =
+			short_matvec_on_16(|gross, between| {
+				let narrow = Duration::from_nanos(2 * gross as u64);
+				WidthCosts::from_anchors(&[
+					(2, narrow),
+					(15, narrow),
+					(16, Duration::from_nanos(between as u64)),
+				])
+				.expect("increasing widths")
+			});
+		assert_eq!((gross_width, column_width), (16, 1));
+		assert!(regions.is_empty(), "{regions:?}");
+	}
+
+	/// With one cost at every width the gross work already picks fewer participants than
+	/// rows, so the rows are split although the column split of the whole team does not pay.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_uniform_costs_split_rows_narrower_than_the_team() {
+		use core::time::Duration;
+		use threadteam::WidthCosts;
+		let (regions, gross_width, column_width) =
+			short_matvec_on_16(|_, between| {
+				let d = Duration::from_nanos(between as u64);
+				WidthCosts::new([d, d, d])
+			});
+		assert_eq!((gross_width, column_width), (2, 1));
+		// the sub-team and the one section of the row split
+		assert_eq!(regions, [2, 2]);
+	}
+
+	/// The gross work picks a width above the row count and the column split does not pay for
+	/// its reduction: a row split no wider than the rows, which has none, still runs
+	/// (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_colmajor_falls_back_to_a_narrower_row_split() {
+		use core::time::Duration;
+		use threadteam::WidthCosts;
+		// The anchor past the team makes a further participant nearly free in the cost
+		// model, so the gross work picks the widest section; every section of the team
+		// still costs more than the net work pays.
+		let (regions, gross_width, column_width) =
+			short_matvec_on_16(|_, between| {
+				let d = Duration::from_nanos(between as u64);
+				WidthCosts::from_anchors(&[
+					(2, d),
+					(16, d),
+					(32, Duration::from_nanos(1)),
+				])
+				.expect("increasing widths")
+			});
+		assert_eq!((gross_width, column_width), (16, 1));
+		// the sub-team and the one section of the row split
+		assert_eq!(regions, [15, 15]);
 	}
 
 	/// With fewer rows than participants the column-major product splits the columns when there
