@@ -2085,6 +2085,54 @@ mod gate_tests {
 		});
 	}
 
+	/// The deep branch of `upgrade_householder_factor` opens two team sections at the chosen
+	/// width: one for the row-split `V_bot^H V_bot` partials and one for the parallel reduction
+	/// over strict-upper columns (colmat-rs#43). With `m = 4096, n = 16, block_size = 16`,
+	/// `basis_top` (`16 x 16`) stays sequential and `n > NARROW_BASIS`, so reverting only the
+	/// reduction to serial drops `st.split[4]` from 2 to 1.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn upgrade_factor_deep_reduction_dispatches() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, n, team_width) = (4096usize, 16usize, 4usize);
+		let rows = m - n;
+		let ns = crate::utils::cost::rate::gemm_mac().of::<f64>();
+		let d = Duration::from_nanos(
+			(((rows * n * n) as f64 * ns / 100.0) as u64).max(600),
+		);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(team_width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(team_width)
+			.expect("an idle pool");
+		let mut exec = team.exec(team_width);
+		let want = upgrade::<f64>(m, n, Par::Seq);
+		let (got, st) = exec
+			.team(|team| {
+				stats::enable(true);
+				let _ = stats::take();
+				let got = upgrade::<f64>(m, n, Par::Team(team));
+				stats::enable(false);
+				(got, stats::take())
+			})
+			.expect("a team token");
+		close(want.as_ref(), got.as_ref());
+		assert_eq!(
+			st.split[team_width], 2,
+			"expected both row-split partials and parallel reduction at width {team_width}: {st:?}"
+		);
+		assert_eq!(st.split.iter().skip(2).sum::<usize>(), 2, "{st:?}");
+		assert_eq!(st.run.iter().skip(2).sum::<usize>(), 0, "{st:?}");
+	}
+
 	fn matvec<T: ComplexField<Real = f64>>(
 		n: usize,
 		row_major: bool,
