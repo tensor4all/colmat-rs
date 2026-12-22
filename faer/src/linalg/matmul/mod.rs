@@ -2284,10 +2284,12 @@ where
 /// Side of an output tile processed by [`mixed_c64_product`].
 const MIXED_C64_BLOCK: usize = 16;
 
-/// Runs `f` with one packing buffer sized for `req`, reusing this thread's buffer under `std`
-/// (so a warm call allocates nothing) and allocating one per call without `std`. The buffer is
+/// Runs `f` with one buffer sized for `req` (a packing buffer, or the block apply's row-split
+/// partials), reusing this thread's buffer under `std`
+/// (so a warm call allocates nothing) and allocating one per call without `std`. A nested use on
+/// the same thread allocates its own. In a product call the buffer is
 /// shared by every output tile of one product call.
-fn with_c64_panel<R>(
+pub(crate) fn with_thread_panel<R>(
 	req: StackReq,
 	f: impl FnOnce(&mut [MaybeUninit<u8>]) -> R,
 ) -> R {
@@ -2363,7 +2365,7 @@ pub(crate) unsafe fn mixed_c64_product(
 		gemm::Parallelism::None,
 	);
 	let mut product = [zero; MIXED_C64_BLOCK * MIXED_C64_BLOCK];
-	with_c64_panel(req, |buf| {
+	with_thread_panel(req, |buf| {
 		let mut j0 = 0;
 		while j0 < n {
 			let nc = (n - j0).min(MIXED_C64_BLOCK);
