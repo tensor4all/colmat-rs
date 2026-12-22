@@ -748,16 +748,38 @@ mod tests {
 			(V, H)
 		};
 		let (want_v, want_h) = run(Par::Seq);
-		let ((got_v, got_h), st) = crate::team::with_team(4, |mut par| {
-			stats::enable(true);
-			let _ = stats::take();
-			let got = run(par.reborrow());
-			stats::enable(false);
-			(got, stats::take())
-		});
-		let sections = st.run.iter().skip(2).sum::<usize>()
-			+ st.split.iter().skip(2).sum::<usize>();
-		assert!(sections > 0, "{st:?}");
+		let ((got_v, got_h), st, par_steps, par_reductions) =
+			crate::team::with_team(4, |mut par| {
+				let mut par_steps = 0usize;
+				let mut par_reductions = 0usize;
+				for k in 1..n - 1 {
+					let rem = n - k - 1;
+					let width = ParThreshold::Derived.region_width::<f64>(
+						&par,
+						rem * rem / 2,
+						crate::utils::cost::rate::tridiag(),
+						2,
+					);
+					if width >= 2 {
+						par_steps += 1;
+						let n2 = n - k - 2;
+						if width.min(n2) >= 2 {
+							par_reductions += 1;
+						}
+					}
+				}
+				stats::enable(true);
+				let _ = stats::take();
+				let got = run(par.reborrow());
+				stats::enable(false);
+				(got, stats::take(), par_steps, par_reductions)
+			});
+		let split_sections = st.split.iter().skip(2).sum::<usize>();
+		assert!(par_reductions > 0, "expected parallel reduction steps");
+		assert!(
+			split_sections >= par_steps + par_reductions,
+			"expected both fused update ({par_steps}) and parallel reduction ({par_reductions}) to dispatch: {st:?}"
+		);
 		for j in 0..n {
 			for i in 0..n {
 				assert!(
@@ -779,6 +801,71 @@ mod tests {
 							&& (got - want).abs()
 								<= 1e-10 * (1.0 + want.abs())),
 					"H[{i}, {j}]: {got} vs {want}"
+				);
+			}
+		}
+	}
+
+	/// Exact section-count check isolating the tridiagonal partial reduction: with `b = 1`
+	/// (`upgrade_householder_factor` opens no sections) and `n = 16` (the `k == 0` triangular
+	/// matvecs stay sequential) under `ParThreshold::Fixed(1)`, steps `k = 1..=13` run the fused
+	/// update at width 4 (13 `for_each` splits) and the reduction at width `min(4, n2)` (10 at
+	/// width 4, 1 at width 3, 1 at width 2, and 1 inline). Reverting only the reduction to serial
+	/// drops `st.split[4]` from 23 to 13 and zeroes `st.split[3]` and `st.split[2]`.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn tridiag_parallel_reduction_itself_dispatches() {
+		use crate::utils::team::stats;
+		let _gate = crate::utils::team::team_turn();
+		let n = 16usize;
+		let b = 1usize;
+		let rng = &mut StdRng::seed_from_u64(1);
+		let A = CwiseMatDistribution {
+			nrows: n,
+			ncols: n,
+			dist: StandardNormal,
+		}
+		.rand::<Mat<f64>>(rng);
+		let A = A.rb() + A.adjoint();
+		let params = Spec::new(TridiagParams {
+			par_threshold: ParThreshold::Fixed(1),
+			non_exhaustive: NonExhaustive(()),
+		});
+		let run = |mut par: Par| {
+			let mut H = Mat::zeros(b, n - 1);
+			let mut V = A.clone();
+			let mut mem = MemBuffer::new(tridiag_in_place_scratch::<f64>(
+				n,
+				par.shape(),
+				params,
+			));
+			tridiag_in_place(
+				V.as_mut(),
+				H.as_mut(),
+				par.reborrow(),
+				MemStack::new(&mut mem),
+				params,
+			);
+			(V, H)
+		};
+		let (want_v, _want_h) = run(Par::Seq);
+		let ((got_v, _got_h), st) = crate::team::with_team(4, |mut par| {
+			stats::enable(true);
+			let _ = stats::take();
+			let got = run(par.reborrow());
+			stats::enable(false);
+			(got, stats::take())
+		});
+		assert_eq!(st.split[4], 13 + 10, "{st:?}");
+		assert_eq!(st.split[3], 1, "{st:?}");
+		assert_eq!(st.split[2], 1, "{st:?}");
+		assert_eq!(st.split.iter().skip(2).sum::<usize>(), 13 + 12, "{st:?}");
+		for j in 0..n {
+			for i in 0..n {
+				assert!(
+					(got_v[(i, j)] - want_v[(i, j)]).abs()
+						<= 1e-10 * (1.0 + want_v[(i, j)].abs()),
+					"V[{i}, {j}]"
 				);
 			}
 		}

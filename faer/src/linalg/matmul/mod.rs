@@ -3033,9 +3033,30 @@ mod tests {
 	#[cfg(feature = "threadteam")]
 	#[test]
 	fn matvec_colmajor_with_fewer_rows_than_width_matches_sequential() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
 		let _gate = crate::utils::team::team_turn();
-		for k in [1usize, 1 << 18] {
-			let m = 3usize;
+		let (m, team_width) = (3usize, 8usize);
+		let large_k = 1usize << 18;
+		let ns = crate::utils::cost::rate::matvec().of::<f64>();
+		// Controlled uniform dispatch cost well below the large-K serial work so the cost model
+		// picks `team_width` (> m, exercising the column split) regardless of host class.
+		let d = Duration::from_nanos(
+			(((m * large_k) as f64 * ns / 100.0) as u64).max(600),
+		);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(team_width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(team_width)
+			.expect("an idle pool");
+		let mut exec = team.exec(team_width);
+		for k in [1usize, large_k] {
 			let lhs = Mat::<f64>::from_fn(m, k, |i, j| {
 				((i + 3 * j) % 17) as f64 - 8.0
 			});
@@ -3053,8 +3074,40 @@ mod tests {
 				dst
 			};
 			let want = run(Par::Seq);
-			let got = crate::team::with_team(8, |mut par| run(par.reborrow()));
+			let (got, st, col_w) = exec
+				.team(|team| {
+					let mut par = Par::Team(team);
+					let col_w =
+						super::matvec_colmajor::column_split_width::<f64>(
+							&par, m, k, team_width,
+						);
+					stats::enable(true);
+					let _ = stats::take();
+					let got = run(par.reborrow());
+					stats::enable(false);
+					(got, stats::take(), col_w)
+				})
+				.expect("a team token");
 			assert_eq!(got, want, "K = {k}");
+			let sections = st.run.iter().skip(2).sum::<usize>()
+				+ st.split.iter().skip(2).sum::<usize>();
+			if k == 1 {
+				assert_eq!(col_w, 1, "K = 1 must not choose a column split");
+				assert_eq!(sections, 0, "K = 1 dispatched: {st:?}");
+				assert_eq!(
+					st.width.iter().skip(2).sum::<usize>(),
+					0,
+					"K = 1 narrowed a sub-team: {st:?}"
+				);
+			} else {
+				// Width exceeds `m` (`team_width = 8 > m = 3`), which only the column split
+				// can run; a row split is bounded by `m`.
+				assert_eq!(col_w, team_width);
+				assert_eq!(
+					st.split[team_width], 1,
+					"K = {k} did not run the column split at width {team_width}: {st:?}"
+				);
+			}
 		}
 	}
 

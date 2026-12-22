@@ -563,8 +563,8 @@ pub(crate) mod kernel {
 
 	/// The fork sections of the kernel's job grid (`gemm_with`) for an `m x n` destination of
 	/// strides `rs`, `cs`, depth `k` and scalar `E`: per depth block one for the job queue, and
-	/// one more for packing the right-hand side only when the destination is tall, at least two
-	/// in total. The kernel's spatial leaf blocks at very large shapes are not counted.
+	/// one more for packing the right-hand side only when the kernel's `tall` predicate holds for
+	/// that block's depth. The kernel's spatial leaf blocks at very large shapes are not counted.
 	pub(crate) fn grid_sections<E>(
 		m: usize,
 		n: usize,
@@ -589,19 +589,26 @@ pub(crate) mod kernel {
 		sizeof: usize,
 		l3: usize,
 	) -> u32 {
-		// the kernel's own `tall`, the condition under which it packs the rhs on the fork
-		let f = k.min(DEPTH_BLOCK).div_ceil(64).max(1);
-		let tall = m >= n.saturating_mul(3) / 2 && m >= l3 / sizeof / 64 / f;
-		let per_block = if tall { 2 } else { 1 };
-		u32::try_from(k.div_ceil(DEPTH_BLOCK))
-			.unwrap_or(u32::MAX)
-			.saturating_mul(per_block)
-			.max(2)
+		// the kernel's own `tall`, recomputed per depth block `kc`: the condition under which it
+		// packs the rhs on the fork
+		let per_block = |kc: usize| -> u32 {
+			let f = kc.div_ceil(64);
+			let tall =
+				m >= n.saturating_mul(3) / 2 && m >= l3 / sizeof / 64 / f;
+			if tall { 2 } else { 1 }
+		};
+		let full = u32::try_from(k / DEPTH_BLOCK).unwrap_or(u32::MAX);
+		let mut sections = full.saturating_mul(per_block(DEPTH_BLOCK));
+		let tail = k % DEPTH_BLOCK;
+		if tail > 0 {
+			sections = sections.saturating_add(per_block(tail));
+		}
+		sections
 	}
 
 	/// The L3 size the kernel blocks with: the detected sizes under the floors the kernel
 	/// applies to them.
-	fn l3_bytes() -> usize {
+	pub(super) fn l3_bytes() -> usize {
 		let info = *gemm_common::cache::CACHE_INFO;
 		let l1 = info[0].cache_bytes.max(32 * 1024);
 		let l2 = info[1].cache_bytes.max(256 * 1024).max(l1.saturating_mul(4));
@@ -619,6 +626,10 @@ pub(crate) mod kernel {
 		estimate: Duration,
 		sections: u32,
 	) -> Option<usize> {
+		if sections == 0 {
+			stats::bump(&stats::GEMM_BELOW_FLOOR);
+			return None;
+		}
 		// the paying width with the lowest predicted parallel cost (`cost::par_width_team`)
 		match crate::utils::cost::par_width_team(
 			team,
@@ -3614,11 +3625,108 @@ mod tests {
 	#[test]
 	fn kernel_sections_count_the_rhs_packing_only_when_tall() {
 		let l3 = 32 << 20;
-		// 2048 deep: four depth blocks; 8192 rows of f64 fill the tall threshold
+		// 2048 deep: four depth blocks; 8192 rows of f64 fill the full-block tall threshold,
+		// 65536 rows fill the 1-deep tail threshold (`f = 1`)
 		assert_eq!(kernel::sections_for(64, 64, 2048, 8, l3), 4);
 		assert_eq!(kernel::sections_for(8192, 64, 2048, 8, l3), 8);
 		assert_eq!(kernel::sections_for(8191, 64, 2048, 8, l3), 4);
-		assert_eq!(kernel::sections_for(64, 64, 64, 8, l3), 2);
+		// A non-tall single block opens one section (no floor at two).
+		assert_eq!(kernel::sections_for(64, 64, 64, 8, l3), 1);
+		assert_eq!(kernel::sections_for(64, 64, 0, 8, l3), 0);
+
+		// Boundary depths 511, 512, 513 across both orientations of the `tall` predicate:
+		// non-tall (by row count or by aspect), tall only on full blocks (recomputed to non-tall
+		// on the 1-deep tail at 513), and tall on both full and tail blocks.
+		for (k, non_tall, tall_full_only, tall_both) in
+			[(511usize, 1u32, 2u32, 2u32), (512, 1, 2, 2), (513, 2, 3, 4)]
+		{
+			assert_eq!(
+				kernel::sections_for(8191, 64, k, 8, l3),
+				non_tall,
+				"non-tall by rows at k={k}"
+			);
+			assert_eq!(
+				kernel::sections_for(8192, 8192, k, 8, l3),
+				non_tall,
+				"non-tall by aspect at k={k}"
+			);
+			assert_eq!(
+				kernel::sections_for(8192, 64, k, 8, l3),
+				tall_full_only,
+				"tall full block, non-tall tail at k={k}"
+			);
+			assert_eq!(
+				kernel::sections_for(65536, 64, k, 8, l3),
+				tall_both,
+				"tall full and tail blocks at k={k}"
+			);
+		}
+
+		// Both destination orientations (column-major vs row-major) through `grid_sections`.
+		let host_l3 = kernel::l3_bytes();
+		let tall_full = host_l3 / 8 / 64 / 8;
+		let tall_tail = host_l3 / 8 / 64;
+		for (k, non_tall, tall_full_only, tall_both) in
+			[(511usize, 1u32, 2u32, 2u32), (512, 1, 2, 2), (513, 2, 3, 4)]
+		{
+			// Column-major (`|rs| <= |cs|`): `(tall_full, 64)` is tall on full blocks,
+			// `(64, tall_full)` is not.
+			assert_eq!(
+				kernel::grid_sections::<f64>(
+					tall_full,
+					64,
+					k,
+					1,
+					tall_full as isize
+				),
+				tall_full_only,
+				"col-major tall at k={k}"
+			);
+			assert_eq!(
+				kernel::grid_sections::<f64>(
+					tall_tail,
+					64,
+					k,
+					1,
+					tall_tail as isize
+				),
+				tall_both,
+				"col-major tall-with-tail at k={k}"
+			);
+			assert_eq!(
+				kernel::grid_sections::<f64>(64, tall_full, k, 1, 64),
+				non_tall,
+				"col-major wide at k={k}"
+			);
+			// Row-major (`|rs| > |cs|`): the kernel transposes `(m, n)`, flipping the predicate.
+			assert_eq!(
+				kernel::grid_sections::<f64>(tall_full, 64, k, 64, 1),
+				non_tall,
+				"row-major swapped-to-wide at k={k}"
+			);
+			assert_eq!(
+				kernel::grid_sections::<f64>(
+					64,
+					tall_full,
+					k,
+					tall_full as isize,
+					1
+				),
+				tall_full_only,
+				"row-major swapped-to-tall at k={k}"
+			);
+			assert_eq!(
+				kernel::grid_sections::<f64>(
+					64,
+					tall_tail,
+					k,
+					tall_tail as isize,
+					1
+				),
+				tall_both,
+				"row-major swapped-to-tall-with-tail at k={k}"
+			);
+		}
 	}
 
 	/// Records the thread of every participant of the fork it wraps.

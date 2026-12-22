@@ -10,31 +10,43 @@ use colmat::utils::thread::with_width;
 use colmat::{Accum, Mat, Par};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Counting;
-static COUNTING: AtomicBool = AtomicBool::new(false);
 thread_local! {
-	// only the measuring thread counts: the harness, the other test and a pool's starting
-	// workers allocate on their own threads while the counted call runs
-	static MINE: Cell<bool> = const { Cell::new(false) };
+	// per-thread enable flag and byte counter: concurrent tests, the harness, and a pool's
+	// worker threads never interfere with one another's measurement window
+	static COUNTING: Cell<bool> = const { Cell::new(false) };
+	static BYTES: Cell<usize> = const { Cell::new(0) };
 }
-fn counting() -> bool {
-	COUNTING.load(Ordering::Relaxed)
-		&& MINE.try_with(|m| m.get()).unwrap_or(false)
+fn record(bytes: usize) {
+	let _ = COUNTING.try_with(|on| {
+		if on.get() {
+			let _ = BYTES.try_with(|b| b.set(b.get().saturating_add(bytes)));
+		}
+	});
 }
-static BYTES: AtomicUsize = AtomicUsize::new(0);
+fn count_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
+	struct Reset;
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			COUNTING.with(|on| on.set(false));
+		}
+	}
+	BYTES.with(|b| b.set(0));
+	COUNTING.with(|on| on.set(true));
+	let _reset = Reset;
+	let out = f();
+	drop(_reset);
+	let bytes = BYTES.with(|b| b.get());
+	(out, bytes)
+}
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-		if counting() {
-			BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-		}
+		record(layout.size());
 		unsafe { System.alloc(layout) }
 	}
 	unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-		if counting() {
-			BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-		}
+		record(layout.size());
 		unsafe { System.alloc_zeroed(layout) }
 	}
 	unsafe fn realloc(
@@ -43,9 +55,7 @@ unsafe impl GlobalAlloc for Counting {
 		layout: Layout,
 		new_size: usize,
 	) -> *mut u8 {
-		if counting() {
-			BYTES.fetch_add(new_size, Ordering::Relaxed);
-		}
+		record(new_size);
 		unsafe { System.realloc(ptr, layout, new_size) }
 	}
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -114,19 +124,16 @@ fn matvec_on_a_team_of_one_takes_the_sequential_branch() {
 		s.spawn(|| {
 			with_team_of_one(|par| {
 				let mut dst = Mat::<f64>::from_fn(n, 1, |i, _| i as f64);
-				MINE.with(|m| m.set(true));
-				BYTES.store(0, Ordering::Relaxed);
-				COUNTING.store(true, Ordering::Relaxed);
-				colmat::linalg::matmul::matmul(
-					dst.as_mut(),
-					Accum::Add,
-					lhs.as_ref(),
-					rhs.as_ref(),
-					2.0,
-					par,
-				);
-				COUNTING.store(false, Ordering::Relaxed);
-				let bytes = BYTES.load(Ordering::Relaxed);
+				let (_, bytes) = count_allocations(|| {
+					colmat::linalg::matmul::matmul(
+						dst.as_mut(),
+						Accum::Add,
+						lhs.as_ref(),
+						rhs.as_ref(),
+						2.0,
+						par,
+					);
+				});
 				assert_eq!(
 					bytes, 0,
 					"an n x 1 product on a team of one allocated {bytes} bytes (Par::Seq allocates none)"
@@ -158,19 +165,16 @@ fn matvec_colmajor_k1_on_a_team_allocates_nothing() {
 		s.spawn(|| {
 			colmat::team::with_team(4, |par| {
 				let mut dst = Mat::<f64>::zeros(m, 1);
-				MINE.with(|m| m.set(true));
-				BYTES.store(0, Ordering::Relaxed);
-				COUNTING.store(true, Ordering::Relaxed);
-				colmat::linalg::matmul::matmul(
-					dst.as_mut(),
-					Accum::Replace,
-					lhs.as_ref(),
-					rhs.as_ref(),
-					2.0,
-					par,
-				);
-				COUNTING.store(false, Ordering::Relaxed);
-				let bytes = BYTES.load(Ordering::Relaxed);
+				let (_, bytes) = count_allocations(|| {
+					colmat::linalg::matmul::matmul(
+						dst.as_mut(),
+						Accum::Replace,
+						lhs.as_ref(),
+						rhs.as_ref(),
+						2.0,
+						par,
+					);
+				});
 				assert_eq!(
 					bytes, 0,
 					"K == 1 column-major matvec on a team allocated {bytes} bytes"

@@ -4,9 +4,9 @@
 
 - **GEMM kernel sections follow the route.** `kernel_width` takes the section count. The kernel's
   job grid (`grid_sections`) forks once per `DEPTH_BLOCK` for the job queue, and once more to pack
-  the right-hand side only when the destination is tall (`m >= 3n/2` and `m` at least the L3 row
-  block), at least two in total. The equal-area lower-triangular route opens one flat section at
-  any depth. The x86 triangular product's non-team route asks a two-section gate. The `K == 1`
+  the right-hand side only when the kernel's `tall` predicate (`m >= 3n/2` and `m` at least the L3
+  row block for that block's depth) holds. The equal-area lower-triangular route opens one flat
+  section at any depth. The x86 triangular product's non-team route asks a two-section gate. The `K == 1`
   rank update was already on `cost::par_width` on main (`#417`). The counts come from reading
   `t4a-private-gemm-x86` 0.1.33, not from a measurement.
 - **`matvec_colmajor` splits rows when the destination can fill the width.** Each participant owns
