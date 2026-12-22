@@ -29,9 +29,13 @@
 //! `/sys/devices/system/cpu/cpu*/cache/index*` with `level == 3`) and refuses
 //! any mask or `(measured, observer)` pair where measured and observer CPUs
 //! fall in the same L3 domain, or where measured CPUs span multiple L3 domains.
-//! It can be run standalone (`llt_route_bench --domain ...`) or passed as a
-//! flag to `check` / `route` (with `--observer` or the parent process's
-//! `Cpus_allowed_list` from `/proc/<ppid>/status`).
+//! It can be run standalone (`llt_route_bench --domain ...`), where `--mask`,
+//! `--measured` and `--observer` may describe a hypothetical placement, or
+//! passed as a flag to `check` / `route` / `blocks`. There the measured CPUs
+//! are the process affinity: `--mask`, and a `--measured` that differs from the
+//! affinity, are refused. The observer is `--observer` or the parent process's
+//! `Cpus_allowed_list` from `/proc/<ppid>/status`; when the parent's cannot be
+//! determined, `--observer` is required.
 //!
 //! # `route`: packed SYRK against the generic product (#281)
 //!
@@ -543,6 +547,19 @@ mod preflight {
 			}
 		}
 		Ok(Some(ProcStatus { cpus_allowed, ppid }))
+	}
+
+	/// The parent process's `Cpus_allowed_list`, or `None` when `status` names
+	/// no parent or the parent's status does not give one.
+	fn parent_cpus_allowed(
+		proc_dir: &Path,
+		status: Option<&ProcStatus>,
+	) -> Result<Option<Vec<usize>>, String> {
+		match status.and_then(|s| s.ppid) {
+			Some(p) if p > 0 => Ok(read_proc_status(proc_dir, &p.to_string())?
+				.and_then(|s| s.cpus_allowed)),
+			_ => Ok(None),
+		}
 	}
 
 	fn list_sysfs_cpus(cpu_sysfs: &Path) -> Result<Vec<usize>, String> {
@@ -1251,15 +1268,10 @@ mod preflight {
 					let self_mask = self_status
 						.as_ref()
 						.and_then(|s| s.cpus_allowed.as_deref());
-					let ppid_mask =
-						match self_status.as_ref().and_then(|s| s.ppid) {
-							Some(p) if p > 0 => read_proc_status(
-								&paths.proc_dir,
-								&p.to_string(),
-							)?
-							.and_then(|s| s.cpus_allowed),
-							_ => None,
-						};
+					let ppid_mask = parent_cpus_allowed(
+						&paths.proc_dir,
+						self_status.as_ref(),
+					)?;
 					if let Some(obs) = ppid_mask.as_deref() {
 						check_domain_pair(&domains, measured, obs, opts.threads)
 					} else if let Some(mask) = self_mask {
@@ -1299,15 +1311,10 @@ mod preflight {
 					let self_mask = self_status
 						.as_ref()
 						.and_then(|s| s.cpus_allowed.as_deref());
-					let ppid_mask =
-						match self_status.as_ref().and_then(|s| s.ppid) {
-							Some(p) if p > 0 => read_proc_status(
-								&paths.proc_dir,
-								&p.to_string(),
-							)?
-							.and_then(|s| s.cpus_allowed),
-							_ => None,
-						};
+					let ppid_mask = parent_cpus_allowed(
+						&paths.proc_dir,
+						self_status.as_ref(),
+					)?;
 					match (self_mask, ppid_mask.as_deref()) {
 						(Some(measured), Some(observer)) => {
 							let res = check_domain_pair(
@@ -1362,6 +1369,87 @@ mod preflight {
 		})
 	}
 
+	/// The L3 preflight of a benchmark command (`check`, `route`, `blocks`).
+	///
+	/// Unlike [`run_domain_preflight`], which can judge a hypothetical
+	/// placement, this validates the placement that runs: the measured CPUs are
+	/// the process affinity (`with_team` places the team inside it), so
+	/// `--mask`, and a `--measured` that differs from the affinity, are
+	/// refused. The observer is `--observer` or the parent's affinity; when
+	/// neither is known the command is refused.
+	pub fn run_bench_domain_preflight(
+		paths: &SysPaths,
+		opts: &DomainOpts,
+	) -> Result<DomainPreflightReport, String> {
+		let self_status = read_proc_status(&paths.proc_dir, "self")?;
+		let affinity =
+			self_status.as_ref().and_then(|s| s.cpus_allowed.as_deref());
+		let measured_opt =
+			opts.measured.as_deref().map(parse_cpu_list).transpose()?;
+
+		let mut violations = Vec::new();
+		if opts.mask.is_some() {
+			violations.push(
+				"--mask describes a hypothetical placement; benchmark commands measure on the process affinity (use it with standalone --domain)"
+					.into(),
+			);
+		}
+		if affinity.is_none() {
+			violations.push(
+				"cannot read the measured CPUs (process affinity) from /proc/self/status"
+					.into(),
+			);
+		}
+		if let (Some(measured), Some(affinity)) =
+			(measured_opt.as_deref(), affinity)
+		{
+			if measured != affinity {
+				violations.push(format!(
+					"--measured {} conflicts with the process affinity {}; benchmark commands measure on the process affinity",
+					format_cpu_list(measured),
+					format_cpu_list(affinity)
+				));
+			}
+		}
+		let observer_known = opts.observer.is_some()
+			|| parent_cpus_allowed(&paths.proc_dir, self_status.as_ref())?
+				.is_some();
+		if !observer_known {
+			violations.push(
+				"cannot determine observer CPUs from the parent process's affinity; pass --observer <cpulist>"
+					.into(),
+			);
+		}
+
+		// The pair check needs both real sides: without them
+		// `run_domain_preflight` would judge a hypothetical placement instead.
+		if affinity.is_some() && observer_known {
+			let mut report = run_domain_preflight(
+				paths,
+				&DomainOpts {
+					mask: None,
+					measured: None,
+					..opts.clone()
+				},
+			)?;
+			if !violations.is_empty() {
+				if let Err(errs) = report.outcome {
+					violations.extend(errs);
+				}
+				report.outcome = Err(violations);
+			}
+			return Ok(report);
+		}
+
+		let domains = discover_l3_domains(&paths.cpu_sysfs)?;
+		let domain_lines = domains.iter().map(L3Domain::format_line).collect();
+		Ok(DomainPreflightReport {
+			domains,
+			domain_lines,
+			outcome: Err(violations),
+		})
+	}
+
 	#[derive(Clone, Debug, PartialEq)]
 	pub struct RoutePreflightReport {
 		pub host: HostState,
@@ -1386,32 +1474,14 @@ mod preflight {
 	) -> Result<RoutePreflightReport, String> {
 		let mut violations = Vec::new();
 
-		let measured_for_gov = if let Some(m) = opts.domain.measured.as_deref()
-		{
-			match parse_cpu_list(m) {
-				Ok(v) => Some(v),
-				Err(e) => {
-					violations.push(e);
-					None
-				},
-			}
-		} else if let Some(m) = opts.domain.mask.as_deref() {
-			match parse_cpu_list(m) {
-				Ok(v) => Some(v),
-				Err(e) => {
-					violations.push(e);
-					None
-				},
-			}
-		} else {
-			match read_proc_status(&paths.proc_dir, "self") {
-				Ok(Some(st)) => st.cpus_allowed,
-				Ok(None) => None,
-				Err(e) => {
-					violations.push(e);
-					None
-				},
-			}
+		// The governors of the CPUs that run, whatever the selectors name.
+		let measured_for_gov = match read_proc_status(&paths.proc_dir, "self") {
+			Ok(Some(st)) => st.cpus_allowed,
+			Ok(None) => None,
+			Err(e) => {
+				violations.push(e);
+				None
+			},
 		};
 
 		let host_res =
@@ -1426,7 +1496,7 @@ mod preflight {
 
 		let mut domain_lines = Vec::new();
 		if opts.wants_domain_check() {
-			match run_domain_preflight(paths, &opts.domain) {
+			match run_bench_domain_preflight(paths, &opts.domain) {
 				Ok(rep) => match rep.into_lines() {
 					Ok(lines) => domain_lines = lines,
 					Err(mut errs) => violations.append(&mut errs),
@@ -2211,6 +2281,82 @@ mod preflight {
 		}
 
 		#[test]
+		fn bench_preflight_validates_the_cpus_that_run() {
+			let d = TempDir::new("bench-affinity");
+			d.populate_ryzen_hx_470();
+			d.write("sys/devices/system/cpu/cpufreq/boost", "0\n");
+			d.set_governors(&[0, 1, 2, 3], "performance");
+			d.set_governors(&[4, 5, 6, 7], "powersave");
+			d.set_proc_status("self", 99, "4-7");
+			d.set_proc_status("99", 1, "8-11");
+			let run = |cmd: &str| {
+				let Command::Route(opts) = parse_cli(&args(cmd)).unwrap()
+				else {
+					panic!("expected Route");
+				};
+				run_route_preflight(&d.paths(), &opts)
+			};
+
+			// `taskset -c 4-7` with `--measured 0-3`: the selector must not
+			// move the governor or L3 checks off the CPUs that run.
+			let err = run("route 4 --domain --measured 0-3 --observer 8-11")
+				.unwrap_err();
+			assert!(
+				err.contains(
+					"--measured 0-3 conflicts with the process affinity 4-7"
+				),
+				"{err}"
+			);
+			assert!(err.contains("cpu4=powersave"), "{err}");
+			assert!(
+				err.contains("measured CPUs 4-7 and observer CPUs 8-11 share"),
+				"{err}"
+			);
+
+			// A broad `--mask` must not stand in for the actual placement.
+			let err = run("route 4 --domain --mask 0-11").unwrap_err();
+			assert!(err.contains("--mask describes a hypothetical"), "{err}");
+			assert!(
+				err.contains("measured CPUs 4-7 and observer CPUs 8-11 share"),
+				"{err}"
+			);
+
+			// A `--measured` equal to the affinity does not conflict.
+			d.set_governors(&[0, 1, 2, 3], "performance");
+			d.set_proc_status("self", 99, "0-3");
+			run("route 4 --measured 0-3 --observer 8-11").unwrap();
+		}
+
+		#[test]
+		fn bench_preflight_requires_observer_without_parent_affinity() {
+			let d = TempDir::new("bench-no-parent");
+			d.populate_ryzen_hx_470();
+			// The mask spans both L3 domains and `proc/99/status` is missing.
+			d.set_proc_status("self", 99, "2-5");
+			let opts = DomainOpts {
+				threads: Some(2),
+				..DomainOpts::default()
+			};
+			let rep = run_bench_domain_preflight(&d.paths(), &opts).unwrap();
+			let errs = rep.outcome.unwrap_err();
+			assert_eq!(errs.len(), 1, "{errs:?}");
+			assert!(errs[0].contains("pass --observer"), "{}", errs[0]);
+
+			// An explicit observer gives the pair check both sides.
+			let opts = DomainOpts {
+				observer: Some("8-11".into()),
+				..opts
+			};
+			let rep = run_bench_domain_preflight(&d.paths(), &opts).unwrap();
+			let errs = rep.outcome.unwrap_err();
+			assert!(errs[0].contains("span multiple L3"), "{}", errs[0]);
+
+			d.set_proc_status("self", 99, "0-3");
+			let rep = run_bench_domain_preflight(&d.paths(), &opts).unwrap();
+			assert!(rep.outcome.is_ok(), "{:?}", rep.outcome);
+		}
+
+		#[test]
 		fn host_state_fails_closed_on_unreadable_files() {
 			// A regular file where the cpu directory belongs: the `cpu*` listing
 			// fails, and must not pass as "no governor files".
@@ -2597,7 +2743,17 @@ mod imp {
 	}
 
 	fn domain_cmd(d: &DomainOpts) {
-		match preflight::run_domain_preflight(&SysPaths::live(), d) {
+		emit_domain_report(preflight::run_domain_preflight(
+			&SysPaths::live(),
+			d,
+		));
+	}
+
+	/// Prints an accepted report; exits `3` on a refusal or an error.
+	fn emit_domain_report(
+		report: Result<preflight::DomainPreflightReport, String>,
+	) {
+		match report {
 			Ok(rep) => match rep.into_lines() {
 				Ok(lines) => {
 					for line in lines {
@@ -2807,7 +2963,10 @@ mod imp {
 
 	fn blocks_cmd(o: &Opts) {
 		if o.wants_domain_check() {
-			domain_cmd(&o.domain);
+			emit_domain_report(preflight::run_bench_domain_preflight(
+				&SysPaths::live(),
+				&o.domain,
+			));
 		}
 		host_line(o.threads, None);
 		assert!(set_llt_update_route(LltUpdateRoute::Production));
