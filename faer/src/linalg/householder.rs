@@ -2648,6 +2648,144 @@ mod gate_tests {
 		});
 	}
 
+	/// The dispatch boundary of the deep reduction: `n = 9` has `upper_len = 36`, so a width of 36
+	/// takes the strict-upper entry partition and a width of 37 the binary tree (37 partials, with
+	/// odd steps). Each result is compared bit for bit with its own summation order (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn upgrade_factor_deep_reduction_dispatch_boundary() {
+		use crate::utils::team::stats;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, n) = (4096usize, 9usize);
+		let rows = m - n;
+		let essentials = fill::<f64>(m, n, 4);
+		let (top, bot) = essentials.as_ref().split_at_row(n);
+
+		let bits = |a: &Mat<f64>| {
+			(0..n)
+				.flat_map(|j| (0..n).map(move |i| a[(i, j)].to_bits()))
+				.collect::<alloc::vec::Vec<_>>()
+		};
+		// the factor before the reduction of the partials, and one partial per row range
+		let reference = |width: usize| {
+			let mut factor = Mat::<f64>::zeros(n, n);
+			for i in 0..n {
+				factor[(i, i)] = 1.5;
+			}
+			tmatmul(
+				factor.as_mut(),
+				BlockStructure::UnitTriangularUpper,
+				Accum::Replace,
+				top.adjoint(),
+				BlockStructure::UnitTriangularUpper,
+				top,
+				BlockStructure::UnitTriangularLower,
+				1.0,
+				Par::Seq,
+			);
+			let partials = (0..width)
+				.map(|index| {
+					let (lo, len) = crate::utils::thread::par_split_indices(
+						rows, index, width,
+					);
+					let mut part = Mat::<f64>::zeros(n, n);
+					crate::linalg::matmul::matmul_with_conj(
+						part.as_mut(),
+						Accum::Replace,
+						bot.subrows(lo, len).transpose(),
+						Conj::Yes,
+						bot.subrows(lo, len),
+						Conj::No,
+						1.0,
+						Par::Seq,
+					);
+					part
+				})
+				.collect::<alloc::vec::Vec<_>>();
+			(factor, partials)
+		};
+		let in_order = |width: usize| {
+			let (mut factor, partials) = reference(width);
+			for part in &partials {
+				for col in 1..n {
+					for row in 0..col {
+						factor[(row, col)] += part[(row, col)];
+					}
+				}
+			}
+			factor
+		};
+		let tree = |width: usize| {
+			let (mut factor, mut partials) = reference(width);
+			let mut active = width;
+			while active > 1 {
+				let half = active.div_ceil(2);
+				for k in 0..active - half {
+					for col in 1..n {
+						for row in 0..col {
+							let v = partials[k + half][(row, col)];
+							partials[k][(row, col)] += v;
+						}
+					}
+				}
+				active = half;
+			}
+			for col in 1..n {
+				for row in 0..col {
+					factor[(row, col)] += partials[0][(row, col)];
+				}
+			}
+			factor
+		};
+		// the two orders must be distinguishable on these inputs
+		assert_ne!(bits(&in_order(37)), bits(&tree(37)));
+
+		for width in [36usize, 37] {
+			let d = Duration::from_nanos(1);
+			let costs =
+				DispatchCosts::for_class(threadteam::HostClass::Generic)
+					.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+			let team = Pool::builder()
+				.threads(width)
+				.acquire_timeout(std::time::Duration::from_secs(30))
+				.dispatch_costs(costs)
+				.build()
+				.unwrap()
+				.into_team(width)
+				.expect("an idle pool");
+			let mut exec = team.exec(width);
+			let (got, again, st) = exec
+				.team(|team| {
+					let mut par = Par::Team(team);
+					stats::enable(true);
+					let _ = stats::take();
+					let got = upgrade::<f64>(m, n, par.reborrow());
+					stats::enable(false);
+					let st = stats::take();
+					(got, upgrade::<f64>(m, n, par), st)
+				})
+				.expect("a team token");
+			assert_eq!(
+				bits(&got),
+				bits(&again),
+				"width {width} not repeatable"
+			);
+			// the split counters collect every section of 16 parts or more in the last bin
+			let sections = st.split.iter().skip(2).sum::<usize>();
+			if width == 36 {
+				assert_eq!(sections, 2, "partials + entry partition: {st:?}");
+				assert_eq!(st.split[16], 2, "{st:?}");
+				assert_eq!(bits(&got), bits(&in_order(width)), "width {width}");
+			} else {
+				core::assert!(sections > 2, "partials + tree rounds: {st:?}");
+				assert_eq!(st.split[16], 2, "partials + first round: {st:?}");
+				assert_eq!(bits(&got), bits(&tree(width)), "width {width}");
+			}
+		}
+	}
+
 	fn matvec<T: ComplexField<Real = f64>>(
 		n: usize,
 		row_major: bool,

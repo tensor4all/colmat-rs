@@ -3564,6 +3564,20 @@ mod tests {
 		}
 	}
 
+	/// The order of `reduce_cols_tree`: adjacent halves folded until one value is left.
+	#[cfg(feature = "threadteam")]
+	fn pairwise<T: Copy>(mut v: alloc::vec::Vec<T>, add: fn(T, T) -> T) -> T {
+		let mut active = v.len();
+		while active > 1 {
+			let half = active.div_ceil(2);
+			for j in 0..active - half {
+				v[j] = add(v[j], v[j + half]);
+			}
+			active = half;
+		}
+		v[0]
+	}
+
 	/// Exercises the column-split parallel binary-tree reduction, the column-split parallel
 	/// row-chunk reduction, and the cache-line-aligned row split (including an unaligned
 	/// destination subslice) across `f64`/`c64` and `Accum::Replace`/`Accum::Add`, checking
@@ -3581,25 +3595,39 @@ mod tests {
 		let d = Duration::from_nanos(1);
 		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
 			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
-		let team = Pool::builder()
-			.threads(team_width)
-			.acquire_timeout(std::time::Duration::from_secs(30))
-			.dispatch_costs(costs)
-			.build()
-			.unwrap()
-			.into_team(team_width)
-			.expect("an idle pool");
-		let mut exec = team.exec(team_width);
+		let make_team = |width: usize| {
+			Pool::builder()
+				.threads(width)
+				.acquire_timeout(std::time::Duration::from_secs(30))
+				.dispatch_costs(costs.clone())
+				.build()
+				.unwrap()
+				.into_team(width)
+				.expect("an idle pool")
+		};
 
 		// 1. Small `m = 4, k = 16384`: column split + binary-tree reduction.
-		// 2. Medium `m = 64, k = 1024`: column split (`m < 32 * 7 = 224`).
-		// 3. Wide `m = 300, k = 128`: cache-line-aligned row split (on an unaligned subslice).
-		for (m, k) in [(4usize, 16384usize), (64, 1024), (300, 128)] {
+		// 2. Medium `m = 64, k = 1024`: column split (`m < 32 * 7 = 224`); `64 * 7` elements are
+		//    below the section floor, so the tree again.
+		// 3. `m = 500, k = 1024` at width 32: column split with `m * 32` elements above the floor,
+		//    so the parallel row-chunk reduction.
+		// 4. Wide `m = 300, k = 128`: cache-line-aligned row split (on an unaligned subslice).
+		for (m, k, width) in [
+			(4usize, 16384usize, team_width),
+			(64, 1024, team_width),
+			(500, 1024, 32),
+			(300, 128, team_width),
+		] {
+			let team = make_team(width);
+			let mut exec = team.exec(width);
+			// non-dyadic values of mixed magnitude: every change of summation order rounds
+			// differently somewhere
 			let lhs_f64 = Mat::<f64>::from_fn(m, k, |i, j| {
-				(((i * 7 + j * 13) % 29) as f64 - 14.0) * 0.125
+				(((i * 7 + j * 13) % 29) as f64 - 14.0) / 7.0
 			});
 			let rhs_f64 = Mat::<f64>::from_fn(k, 1, |j, _| {
-				(((j * 5 + 3) % 19) as f64 - 9.0) * 0.25
+				(((j * 5 + 3) % 19) as f64 - 9.0) / 3.0
+					* [1.0, 1.0e3, 1.0e-3][(j * 7 / k) % 3]
 			});
 			for beta in [Accum::Replace, Accum::Add] {
 				let init = Mat::<f64>::from_fn(m + 1, 1, |i, _| {
@@ -3632,34 +3660,80 @@ mod tests {
 						(g1, g2, st)
 					})
 					.expect("a team token");
-				assert_eq!(got1, got2, "f64 m={m} k={k} not bitwise repeatable");
-				for i in 0..m + 1 {
-					let diff = (got1[(i, 0)] - want[(i, 0)]).abs();
-					assert!(
-						diff <= 1e-10 * (1.0 + want[(i, 0)].abs()),
-						"f64 m={m} k={k} row {i}: {} vs {}",
-						got1[(i, 0)],
-						want[(i, 0)]
-					);
-				}
+				let bits = |a: &Mat<f64>| {
+					(0..a.nrows())
+						.map(|i| a[(i, 0)].to_bits())
+						.collect::<alloc::vec::Vec<_>>()
+				};
+				assert_eq!(
+					bits(&got1),
+					bits(&got2),
+					"f64 m={m} k={k} not bitwise repeatable"
+				);
+				// the pinned summation order: `Par::Seq` for the row split, otherwise the
+				// column partials added left to right (row chunks) or pairwise (tree)
+				let expected = if m == 300 {
+					want.clone()
+				} else {
+					let partials = (0..width)
+						.map(|t| {
+							let (lo, len) =
+								crate::utils::thread::par_split_indices(
+									k, t, width,
+								);
+							let mut part = Mat::<f64>::zeros(m, 1);
+							matmul(
+								part.as_mut(),
+								Accum::Replace,
+								lhs_f64.as_ref().subcols(lo, len),
+								rhs_f64.as_ref().subrows(lo, len),
+								1.75,
+								Par::Seq,
+							);
+							(0..m).map(|i| part[(i, 0)]).collect()
+						})
+						.collect::<alloc::vec::Vec<alloc::vec::Vec<f64>>>();
+					let mut expected = init.clone();
+					for i in 0..m {
+						let column = partials.iter().map(|p| p[i]);
+						let old =
+							(beta == Accum::Add).then(|| init[(i + 1, 0)]);
+						expected[(i + 1, 0)] = if m != 500 {
+							let root = pairwise(column.collect(), |a, b| a + b);
+							old.map_or(root, |old| old + root)
+						} else {
+							old.into_iter()
+								.chain(column)
+								.reduce(|a, b| a + b)
+								.unwrap()
+						};
+					}
+					expected
+				};
+				assert_eq!(
+					bits(&got1),
+					bits(&expected),
+					"f64 m={m} k={k} order"
+				);
+				// the last bin of the counters collects every width from 16 up
 				assert!(
-					st.split[7] >= 1,
-					"expected team dispatch at width 7 for m={m} k={k}: {st:?}"
+					st.split[width.min(16)] >= 1,
+					"expected team dispatch at width {width} for m={m} k={k}: {st:?}"
 				);
 			}
 
 			// Complex64 check for the same shapes.
 			let lhs_c64 = Mat::<c64>::from_fn(m, k, |i, j| {
 				c64::new(
-					(((i * 3 + j * 11) % 23) as f64 - 11.0) * 0.125,
-					(((i * 5 + j * 7) % 17) as f64 - 8.0) * 0.125,
+					(((i * 3 + j * 11) % 23) as f64 - 11.0) / 7.0,
+					(((i * 5 + j * 7) % 17) as f64 - 8.0) / 9.0,
 				)
 			});
 			let rhs_c64 = Mat::<c64>::from_fn(k, 1, |j, _| {
 				c64::new(
-					(((j * 7 + 1) % 13) as f64 - 6.0) * 0.25,
-					(((j * 3 + 2) % 11) as f64 - 5.0) * 0.25,
-				)
+					(((j * 7 + 1) % 13) as f64 - 6.0) / 3.0,
+					(((j * 3 + 2) % 11) as f64 - 5.0) / 11.0,
+				) * [1.0, 1.0e3, 1.0e-3][(j * 7 / k) % 3]
 			});
 			let init_c = Mat::<c64>::from_fn(m, 1, |i, _| {
 				c64::new(i as f64 * 0.25, -(i as f64) * 0.125)
@@ -3684,34 +3758,91 @@ mod tests {
 						(run_c64(par.reborrow()), run_c64(par))
 					})
 					.expect("a team token");
-				assert_eq!(got1, got2, "c64 m={m} k={k} not bitwise repeatable");
-				for i in 0..m {
-					let diff = (got1[(i, 0)] - want[(i, 0)]).norm();
-					assert!(
-						diff <= 1e-10 * (1.0 + want[(i, 0)].norm()),
-						"c64 m={m} k={k} row {i}"
-					);
-				}
+				let bits = |a: &Mat<c64>| {
+					(0..a.nrows())
+						.map(|i| {
+							(a[(i, 0)].re.to_bits(), a[(i, 0)].im.to_bits())
+						})
+						.collect::<alloc::vec::Vec<_>>()
+				};
+				assert_eq!(
+					bits(&got1),
+					bits(&got2),
+					"c64 m={m} k={k} not bitwise repeatable"
+				);
+				let expected = if m == 300 {
+					want
+				} else {
+					let partials = (0..width)
+						.map(|t| {
+							let (lo, len) =
+								crate::utils::thread::par_split_indices(
+									k, t, width,
+								);
+							let mut part = Mat::<c64>::zeros(m, 1);
+							matmul(
+								part.as_mut(),
+								Accum::Replace,
+								lhs_c64.as_ref().subcols(lo, len),
+								rhs_c64.as_ref().subrows(lo, len),
+								c64::new(1.5, -0.5),
+								Par::Seq,
+							);
+							(0..m).map(|i| part[(i, 0)]).collect()
+						})
+						.collect::<alloc::vec::Vec<alloc::vec::Vec<c64>>>();
+					Mat::<c64>::from_fn(m, 1, |i, _| {
+						let column = partials.iter().map(|p| p[i]);
+						let old = (beta == Accum::Add).then(|| init_c[(i, 0)]);
+						if m != 500 {
+							let root = pairwise(column.collect(), |a, b| a + b);
+							old.map_or(root, |old| old + root)
+						} else {
+							old.into_iter()
+								.chain(column)
+								.reduce(|a, b| a + b)
+								.unwrap()
+						}
+					})
+				};
+				assert_eq!(
+					bits(&got1),
+					bits(&expected),
+					"c64 m={m} k={k} order"
+				);
 			}
 		}
+
+		let team = make_team(team_width);
+		let mut exec = team.exec(team_width);
 
 		// Directly exercise parallel binary-tree rounds (`rw >= 2`) above `min_team_section_ns`:
 		// 7 columns x 16384 rows -> rounds of 3 pairs (width 3) and 2 pairs (width 2) dispatch.
 		let tree_m = 16384usize;
+		// row 0 is all `-0.0`: the tree copies its root, so `Replace` must keep the sign (a sum
+		// started from `+0.0` would lose it)
 		let tmp_init = Mat::<f64>::from_fn(tree_m, team_width, |i, j| {
-			((i * 5 + j * 11) % 23) as f64 - 11.0
+			if i == 0 {
+				-0.0
+			} else {
+				(((i * 5 + j * 11) % 23) as f64 - 11.0) / 7.0
+					* [1.0, 1.0e3, 1.0e-3][j % 3]
+			}
 		});
-		let dst_init = Mat::<f64>::from_fn(tree_m, 1, |i, _| (i % 7) as f64);
+		let dst_init = Mat::<f64>::from_fn(tree_m, 1, |i, _| {
+			if i == 0 { -0.0 } else { (i % 7) as f64 / 3.0 }
+		});
 		for beta in [Accum::Replace, Accum::Add] {
-			let mut want = dst_init.clone();
-			if beta == Accum::Replace {
-				want.fill(0.0);
-			}
-			for j in 0..team_width {
-				for i in 0..tree_m {
-					want[(i, 0)] += tmp_init[(i, j)];
+			let want = Mat::<f64>::from_fn(tree_m, 1, |i, _| {
+				let root = pairwise(
+					(0..team_width).map(|j| tmp_init[(i, j)]).collect(),
+					|a, b| a + b,
+				);
+				match beta {
+					Accum::Replace => root,
+					Accum::Add => dst_init[(i, 0)] + root,
 				}
-			}
+			});
 			let (got, st) = exec
 				.team(|team| {
 					let mut dst = dst_init.clone();
@@ -3736,7 +3867,13 @@ mod tests {
 					(dst, stats::take())
 				})
 				.expect("a team token");
-			assert_eq!(got, want, "parallel tree reduction mismatch for {beta:?}");
+			for i in 0..tree_m {
+				assert_eq!(
+					got[(i, 0)].to_bits(),
+					want[(i, 0)].to_bits(),
+					"parallel tree reduction mismatch for {beta:?}, row {i}"
+				);
+			}
 			assert!(
 				st.split[3] >= 1 && st.split[2] >= 1,
 				"expected parallel tree rounds at widths 3 and 2: {st:?}"
