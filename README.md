@@ -43,6 +43,41 @@ same library under the name `colmat` (`use colmat::...`). See the
 archived as [tensor4all/t4a-faer](https://github.com/tensor4all/t4a-faer), and each old issue has
 a copy here that links back to it.
 
+## Parallelism
+
+A team of N participants is the calling thread and N-1 reserved workers. Code that runs parallel work
+repeatedly should own a `threadteam::Pool` and `Team`: build them once, then lend a `Par` from the
+team to each call. Add `threadteam` to your dependencies at the version `colmat` resolves, because
+`Par::Team` carries its types.
+
+```rust
+use colmat::linalg::matmul::matmul;
+use colmat::{Accum, Mat, Par};
+
+fn main() {
+    let a = Mat::<f64>::from_fn(8, 8, |i, j| (i + j) as f64);
+    let mut dst = Mat::<f64>::zeros(8, 8);
+
+    // once: 4 participants, the calling thread and 3 reserved workers
+    let pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    let team = pool.into_team(4).ok().expect("an idle pool");
+
+    for _ in 0..3 {
+        // per call: lend the team to colmat for the duration of the closure
+        let mut exec = team.exec(4);
+        exec.team(|t| matmul(dst.as_mut(), Accum::Replace, &a, &a, 1.0, Par::Team(t)))
+            .ok()
+            .expect("a team token for an idle team");
+    }
+}
+```
+
+[`colmat::team::with_team(N, |par| ...)`](https://docs.rs/colmat/latest/colmat/team/fn.with_team.html)
+is for a one-off call. Every call builds a new pool and acquires its members again (threadteam may
+reuse cached threads, so this need not spawn new ones). The pool currently has N worker threads, of
+which the team uses N-1; the remaining one stays parked
+([#73](https://github.com/tensor4all/colmat-rs/issues/73)).
+
 ## Links
 
 - Crate and API docs: [crates.io/crates/colmat](https://crates.io/crates/colmat), [docs.rs/colmat](https://docs.rs/colmat)

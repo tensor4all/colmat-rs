@@ -1,3 +1,11 @@
+# Unreleased
+
+## Documentation
+
+- The README has a parallelism section again: a team of N participants is the calling thread and
+  N-1 reserved workers, `team::with_team` is for a one-off call, and repeated work should own a
+  `threadteam::Pool` and `Team`, with an example (#73). No behaviour change.
+
 # colmat 0.37.0 — threadteam 0.7 release chain
 
 - Breaking: Colmat's public API now exposes `threadteam` 0.7 types instead of 0.6 types.
