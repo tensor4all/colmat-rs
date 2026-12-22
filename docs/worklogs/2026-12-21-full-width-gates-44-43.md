@@ -12,7 +12,8 @@
 - **`matvec_colmajor` splits rows when the destination can fill the width.** Each participant owns
   its output rows and walks the `K` columns in order, with no partial buffer and no reduction. The
   column split remains only when `rows < width`, capped at `min(width, K)` so `K == 1` never
-  selects it, and its `width * rows` reduction is charged to the width estimate.
+  selects it, and its `width * rows` reduction is subtracted from the work
+  the gate sees.
 - **Tridiagonal reduction and the compact-WY upgrade reduce in parallel.** Tridiagonalization
   reduces the per-column `z` partials over row slices; the compact-WY deep branch reduces its
   `n x n` per-chunk partials over strict-upper columns. Each entry adds the partials in the same

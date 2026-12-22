@@ -770,11 +770,15 @@ mod tests {
 		for j in 0..n - 1 {
 			for i in 0..b {
 				// the last reflector is trivial: its factor is infinite
+				let (got, want) = (got_h[(i, j)], want_h[(i, j)]);
+				// infinities must match exactly: with one, the tolerance is infinite too
 				assert!(
-					got_h[(i, j)] == want_h[(i, j)]
-						|| (got_h[(i, j)] - want_h[(i, j)]).abs()
-						<= 1e-10 * (1.0 + want_h[(i, j)].abs()),
-					"H[{i}, {j}]"
+					got == want
+						|| (got.is_finite()
+							&& want.is_finite()
+							&& (got - want).abs()
+								<= 1e-10 * (1.0 + want.abs())),
+					"H[{i}, {j}]: {got} vs {want}"
 				);
 			}
 		}

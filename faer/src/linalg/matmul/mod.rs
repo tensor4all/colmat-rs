@@ -952,6 +952,27 @@ mod matvec_colmajor {
 		f(MemStack::new(&mut MemBuffer::new(req)))
 	}
 
+	/// The width of the column split of an `m x k` product among at most `width` participants
+	/// (1: sequential). The split adds a sequential reduction of up to `cap` partials of `m`
+	/// rows, which the sequential product does not do, so it is subtracted from the work the gate
+	/// sees.
+	pub(super) fn column_split_width<T: ComplexField>(
+		par: &Par,
+		m: usize,
+		k: usize,
+		width: usize,
+	) -> usize {
+		let cap = width.min(k);
+		let units = m.saturating_mul(k).saturating_sub(m.saturating_mul(cap));
+		crate::utils::cost::par_width_upto::<T>(
+			par,
+			units,
+			crate::utils::cost::rate::matvec(),
+			1,
+			cap,
+		)
+	}
+
 	use colmat_traits::SimdArch;
 	#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 	pub fn matvec<'M, 'K, T: ComplexField>(
@@ -983,7 +1004,7 @@ mod matvec_colmajor {
 		// participant then owns its output rows and walks the K columns in order, with no
 		// partial buffer and no reduction (colmat-rs#43). The column split is kept only when
 		// the rows cannot fill the width, its width capped at K so a K == 1 product never
-		// selects it, and its reduction (`width * rows`) is charged to the width estimate.
+		// selects it, and its reduction (`width * rows`) is taken off the work the gate sees.
 		let m = *lhs.nrows();
 		let k = *lhs.ncols();
 		let width = if width < 2 {
@@ -991,19 +1012,7 @@ mod matvec_colmajor {
 		} else if m >= width {
 			width
 		} else {
-			let cap = width.min(k);
-			if cap < 2 {
-				1
-			} else {
-				let units = size.saturating_add(m.saturating_mul(cap));
-				crate::utils::cost::par_width_upto::<T>(
-					&par,
-					units,
-					crate::utils::cost::rate::matvec(),
-					1,
-					cap,
-				)
-			}
+			column_split_width::<T>(&par, m, k, width)
 		};
 		#[cfg(feature = "rayon")]
 		let row_split = width >= 2 && m >= width;
@@ -2973,6 +2982,50 @@ mod tests {
 		// integer data: every partial sum is exact
 		assert_eq!(got, want);
 		assert_eq!(st.gemm_lower_by_area, 1, "{st:?}");
+	}
+
+	/// The reduction of the column split counts against dispatching: a product whose gross work
+	/// pays for the section, but not once the reduction is taken off, stays on the caller.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn matvec_column_split_charges_its_reduction_against_the_gate() {
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, k, width) = (15usize, 8192usize, 16usize);
+		let ns = crate::utils::cost::rate::matvec().of::<f64>();
+		// the section cost at which `units` of work are exactly at the paying floor
+		let floor = |units: usize| {
+			Duration::from_nanos(
+				(units as f64 * ns / crate::utils::cost::PAYS) as u64,
+			)
+		};
+		let pick = |d: Duration| {
+			let costs =
+				DispatchCosts::for_class(threadteam::HostClass::Generic)
+					.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+			let team = Pool::builder()
+				.threads(width)
+				.acquire_timeout(std::time::Duration::from_secs(30))
+				.dispatch_costs(costs)
+				.build()
+				.unwrap()
+				.into_team(width)
+				.expect("an idle pool");
+			let mut exec = team.exec(width);
+			exec.team(|team| {
+				super::matvec_colmajor::column_split_width::<f64>(
+					&Par::Team(team),
+					m,
+					k,
+					width,
+				)
+			})
+			.expect("a team token")
+		};
+		// the gross work is `m * k`, the reduction `m * width`
+		assert_eq!(pick(floor(m * k - m * width / 2)), 1);
+		assert!(pick(floor(m * k - 2 * m * width)) >= 2);
 	}
 
 	/// With fewer rows than participants the column-major product splits the columns when there
