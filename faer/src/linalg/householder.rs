@@ -1065,7 +1065,9 @@ fn apply_block_householder_on_the_left_in_place_generic<
 			#[cfg(feature = "rayon")]
 			{
 				use rayon::prelude::*;
-				crate::utils::thread::with_width(par, split_width, |par| {
+				#[cfg(all(test, feature = "std"))]
+					COLUMN_SPLITS.with(|count| count.set(count.get() + 1));
+					crate::utils::thread::with_width(par, split_width, |par| {
 					crate::utils::thread::for_each_with_par(
 						par,
 						n_tasks,
@@ -1109,6 +1111,8 @@ const ROW_SPLIT_MIN_BASIS_BYTES: usize = 1 << 20;
 std::thread_local! {
 	/// row-split applies started by this thread, so a test can tell which route it took
 	static ROW_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+	/// the same for column-split applies
+	static COLUMN_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 /// the row-split form of the block apply:`tmp = V^H matrix` as one partial per row task, then
 /// the partials summed and solved against the factor over `tmp`'s columns, then
@@ -2395,6 +2399,75 @@ mod gate_tests {
 		crate::team::with_team(4, |mut par| {
 			check_row_split::<f64>(par.reborrow(), |x| x);
 			check_row_split::<c64>(par, |x| c64::new(x, 0.5 - x * x));
+		});
+	}
+
+	/// Targets too shallow for the row split (fewer than four rows per column) over a basis above
+	/// its size floor: the apply splits the columns (tensor4all/colmat-rs#40), and each element of
+	/// the result carries the same bits as the sequential apply's. A change to the column split's
+	/// traversal that keeps the arithmetic keeps this test.
+	#[cfg(all(feature = "rayon", feature = "std"))]
+	fn check_column_split<T: ComplexField<Real = f64>>(
+		mut par: Par<'_>,
+		n: usize,
+		mixed: impl Fn(f64) -> T,
+	) {
+		let (m, k) = (4096, 1040);
+		let fill = |m: usize, n: usize, seed: usize| {
+			Mat::<T>::from_fn(m, n, |i, j| {
+				let h = (i * 7919 + j * 104729 + seed * 977) % 1000;
+				mixed(h as f64 / 500.0 - 1.0)
+			})
+		};
+		let basis = fill(m, n, 1);
+		let mut factor = fill(n, n, 2);
+		for i in 0..n {
+			// a dominant diagonal keeps the random triangle's solve finite
+			factor[(i, i)] = from_f64::<T>(1000.0);
+		}
+		let target = fill(m, k, 3);
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_on_the_left_in_place_scratch::<T>(m, n, k),
+		);
+		let mut run = |par: Par| {
+			let mut out = target.clone();
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				out.as_mut(),
+				par,
+				MemStack::new(&mut mem),
+			);
+			out
+		};
+		let seq = run(Par::Seq);
+		let rows_before = ROW_SPLITS.with(|count| count.get());
+		let columns_before = COLUMN_SPLITS.with(|count| count.get());
+		let split = run(par.reborrow());
+		core::assert_eq!(ROW_SPLITS.with(|count| count.get()), rows_before);
+		core::assert_eq!(
+			COLUMN_SPLITS.with(|count| count.get()),
+			columns_before + 1
+		);
+		for j in 0..k {
+			for i in 0..m {
+				core::assert!(
+					seq[(i, j)] == split[(i, j)],
+					"basis width {n}: element ({i}, {j}) differs"
+				);
+			}
+		}
+	}
+
+	#[test]
+	#[cfg(all(feature = "rayon", feature = "std"))]
+	fn block_apply_column_split_is_bit_identical_to_serial() {
+		crate::team::with_team(4, |mut par| {
+			for n in [64, 256] {
+				check_column_split::<f64>(par.reborrow(), n, |x| x);
+			}
+			check_column_split::<c64>(par, 64, |x| c64::new(x, 0.5 - x * x));
 		});
 	}
 
