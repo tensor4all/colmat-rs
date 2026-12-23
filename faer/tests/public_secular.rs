@@ -108,3 +108,201 @@ fn rejects_reversed_poles() {
 		1.0,
 	);
 }
+
+#[test]
+fn underflowing_weights_f64_repro() {
+	let poles = [0.0_f64, 1.0];
+	let weights = [2.0_f64.powi(-540), 2.0_f64.powi(-500)];
+	let rho = 2.0_f64.powi(100);
+	let d = ColRef::from_slice(&poles);
+	let z = ColRef::from_slice(&weights);
+
+	let (shift, mu) = secular_root(0, d, z, rho);
+	assert_eq!(shift, 0.0);
+	assert!((poles[0] - shift) - mu < 0.0);
+	assert!((poles[1] - shift) - mu > 0.0);
+	let expected = 2.0_f64.powi(-980);
+	assert!(
+		((mu - expected) / expected).abs() <= 4.0 * f64::EPSILON,
+		"shift={shift:e}, mu={mu:e}, expected={expected:e}"
+	);
+	let recip = rho.recip();
+	let (mut residual, mut magnitude) = (recip, recip);
+	for (&pole, &weight) in poles.iter().zip(&weights) {
+		let denom = (pole - shift) - mu;
+		let term = weight * (weight / denom);
+		residual += term;
+		magnitude += term.abs();
+	}
+	assert!(
+		residual.abs() <= 16.0 * f64::EPSILON * magnitude,
+		"residual={residual:e}, magnitude={magnitude:e}"
+	);
+
+	// Last root on the same underflowing-weight input and bitwise parity with `secular_roots`.
+	let (shift1, mu1) = secular_root(1, d, z, rho);
+	assert_eq!(shift1, 1.0);
+	assert!((poles[1] - shift1) - mu1 < 0.0);
+	let expected1 = 2.0_f64.powi(-900);
+	assert!(
+		((mu1 - expected1) / expected1).abs() <= 4.0 * f64::EPSILON,
+		"shift1={shift1:e}, mu1={mu1:e}, expected1={expected1:e}"
+	);
+	let mut shifts = [0.0_f64; 2];
+	let mut mus = [0.0_f64; 2];
+	secular_roots(
+		0,
+		ColMut::from_slice_mut(&mut shifts),
+		ColMut::from_slice_mut(&mut mus),
+		d,
+		z,
+		rho,
+		Par::Seq,
+	);
+	assert_eq!(
+		(shifts[0].to_bits(), mus[0].to_bits()),
+		(shift.to_bits(), mu.to_bits())
+	);
+	assert_eq!(
+		(shifts[1].to_bits(), mus[1].to_bits()),
+		(shift1.to_bits(), mu1.to_bits())
+	);
+}
+
+#[test]
+fn extreme_scale_native_f64_and_f32() {
+	// f64 last root where every z_k^2 underflows to 0.
+	let (s, m) = secular_root(
+		1,
+		ColRef::from_slice(&[0.0_f64, 1.0]),
+		ColRef::from_slice(&[2.0_f64.powi(-540), 2.0_f64.powi(-540)]),
+		2.0_f64.powi(100),
+	);
+	assert_eq!(s, 1.0);
+	let expected = 2.0_f64.powi(-980);
+	assert!(((m - expected) / expected).abs() <= 4.0 * f64::EPSILON);
+
+	// f64 mixed-scale interior root where both z[0]^2 and tau/delta underflow in f64 (near left).
+	let poles = [0.0_f64, 2.0_f64.powi(200)];
+	let weights = [2.0_f64.powi(-540), 1.0];
+	let rho = 2.0_f64.powi(200);
+	let (s, m) = secular_root(
+		0,
+		ColRef::from_slice(&poles),
+		ColRef::from_slice(&weights),
+		rho,
+	);
+	assert_eq!(s, 0.0);
+	assert!((poles[0] - s) - m < 0.0 && (poles[1] - s) - m > 0.0);
+	let expected = 2.0_f64.powi(-881);
+	assert!(((m - expected) / expected).abs() <= 4.0 * f64::EPSILON);
+
+	// f64 mixed-scale interior root near the right pole where z[1]^2 and tau/delta underflow.
+	let poles_r = [0.0_f64, 2.0_f64.powi(200)];
+	let weights_r = [1.0, 2.0_f64.powi(-540)];
+	let rho_r = 2.0_f64.powi(201);
+	let (s, m) = secular_root(
+		0,
+		ColRef::from_slice(&poles_r),
+		ColRef::from_slice(&weights_r),
+		rho_r,
+	);
+	assert_eq!(s, 2.0_f64.powi(200));
+	assert!((poles_r[0] - s) - m < 0.0 && (poles_r[1] - s) - m > 0.0);
+	let expected = -2.0_f64.powi(-879);
+	assert!(((m - expected) / expected).abs() <= 4.0 * f64::EPSILON);
+
+	// f64 overflowing z_k^2 (interior and last).
+	let (s, m) = secular_root(
+		0,
+		ColRef::from_slice(&[0.0_f64, 1.0]),
+		ColRef::from_slice(&[2.0_f64.powi(600), 2.0_f64.powi(600)]),
+		1.0,
+	);
+	assert!((0.0 - s) - m < 0.0 && (1.0 - s) - m > 0.0);
+	assert!(((s + m) - 0.5).abs() <= 4.0 * f64::EPSILON);
+
+	let (s, m) = secular_root(
+		1,
+		ColRef::from_slice(&[0.0_f64, 1.0]),
+		ColRef::from_slice(&[2.0_f64.powi(520), 2.0_f64.powi(520)]),
+		2.0_f64.powi(-500),
+	);
+	assert_eq!(s, 1.0);
+	let expected = 2.0_f64.powi(541);
+	assert!(((m - expected) / expected).abs() <= 4.0 * f64::EPSILON);
+
+	// f64 subnormal rho whose reciprocal overflows f64.
+	let (s, m) = secular_root(
+		0,
+		ColRef::from_slice(&[0.0_f64, 1.0]),
+		ColRef::from_slice(&[2.0_f64.powi(500), 2.0_f64.powi(500)]),
+		2.0_f64.powi(-1050),
+	);
+	assert_eq!(s, 0.0);
+	let expected = 2.0_f64.powi(-50);
+	assert!(((m - expected) / expected).abs() <= 4.0 * f64::EPSILON);
+
+	// f64 overflowing pole span d[1] - d[0].
+	let big = 2.0_f64.powi(1023);
+	let (s, m) = secular_root(
+		0,
+		ColRef::from_slice(&[-big, big]),
+		ColRef::from_slice(&[1.0_f64, 1.0]),
+		1.0,
+	);
+	assert_eq!(s, -big);
+	assert!((m - 1.0).abs() <= 4.0 * f64::EPSILON);
+
+	// f32 underflowing weights and rho_recip.
+	let poles32 = [0.0_f32, 1.0];
+	let weights32 = [2.0_f32.powi(-120), 2.0_f32.powi(-100)];
+	let rho32 = 2.0_f32.powi(120);
+	let (s0, m0) = secular_root(
+		0,
+		ColRef::from_slice(&poles32),
+		ColRef::from_slice(&weights32),
+		rho32,
+	);
+	assert_eq!(s0, 0.0);
+	assert!((poles32[0] - s0) - m0 < 0.0 && (poles32[1] - s0) - m0 > 0.0);
+	let expected0 = 2.0_f32.powi(-120);
+	assert!(((m0 - expected0) / expected0).abs() <= 4.0 * f32::EPSILON);
+
+	let (s1, m1) = secular_root(
+		1,
+		ColRef::from_slice(&poles32),
+		ColRef::from_slice(&weights32),
+		rho32,
+	);
+	assert_eq!(s1, 1.0);
+	let expected1 = 2.0_f32.powi(-80);
+	assert!(((m1 - expected1) / expected1).abs() <= 4.0 * f32::EPSILON);
+
+	// f32 overflowing intermediate eval_range_f32 (n = 3).
+	let poles3 = [0.0_f32, 1.0, 2.0];
+	let weights3 = [2.0_f32.powi(80); 3];
+	let (s, m) = secular_root(
+		0,
+		ColRef::from_slice(&poles3),
+		ColRef::from_slice(&weights3),
+		1.0_f32,
+	);
+	assert!((poles3[0] - s) - m < 0.0 && (poles3[1] - s) - m > 0.0);
+	// Symmetric poles [0, 1, 2] with equal huge weights -> root 0 is at 1 - 1/sqrt(3).
+	let expected = 1.0_f64 - (3.0_f64).sqrt().recip();
+	assert!(
+		((s as f64 + m as f64) - expected).abs() <= 8.0 * f32::EPSILON as f64
+	);
+}
+
+#[test]
+#[should_panic(expected = "secular root correction is not representable")]
+fn panics_when_root_correction_underflows_f64() {
+	secular_root(
+		0,
+		ColRef::from_slice(&[0.0_f64, 1.0]),
+		ColRef::from_slice(&[2.0_f64.powi(-600), 2.0_f64.powi(-600)]),
+		1.0,
+	);
+}

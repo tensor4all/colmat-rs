@@ -13,6 +13,632 @@ use crate::internal_prelude::*;
 use core::assert;
 
 const MAX_ITERS: usize = 128;
+const MAX_ITERS_BF: usize = 256;
+const MAG_SAFE_F64: f64 = f64::from_bits(((1023 - 900) as u64) << 52);
+const MAG_SAFE_F32: f64 = f64::from_bits(((1023 - 70) as u64) << 52);
+
+/// Extended-exponent floating-point scalar (`m * 2^e`) used by the overflow-
+/// and underflow-safe fallback for checked public secular root solves.
+#[derive(Clone, Copy)]
+struct BigFloat {
+	/// Either `0.0` (with `e == i32::MIN`), or a finite normal `f64` with
+	/// `0.5 <= |m| < 1.0`.
+	m: f64,
+	/// Binary exponent: value is `m * 2^e`.
+	e: i32,
+}
+
+impl BigFloat {
+	const EXP_MASK: u64 = 0x7FF_u64 << 52;
+	const HALF_EXP_BITS: u64 = 1022_u64 << 52;
+	const ONE: Self = Self { m: 0.5, e: 1 };
+	const TWO_POW_54: f64 = f64::from_bits(((1023 + 54) as u64) << 52);
+	const ZERO: Self = Self {
+		m: 0.0,
+		e: i32::MIN,
+	};
+
+	#[inline(always)]
+	fn from_f64(x: f64) -> Self {
+		if x == 0.0 {
+			return Self::ZERO;
+		}
+		let bits = x.to_bits();
+		let exp_bits = ((bits >> 52) & 0x7FF) as i32;
+		if exp_bits == 0 {
+			let scaled = x * Self::TWO_POW_54;
+			let sbits = scaled.to_bits();
+			let sexp = ((sbits >> 52) & 0x7FF) as i32;
+			let m =
+				f64::from_bits((sbits & !Self::EXP_MASK) | Self::HALF_EXP_BITS);
+			Self {
+				m,
+				e: sexp - 1022 - 54,
+			}
+		} else {
+			let m =
+				f64::from_bits((bits & !Self::EXP_MASK) | Self::HALF_EXP_BITS);
+			Self {
+				m,
+				e: exp_bits - 1022,
+			}
+		}
+	}
+
+	#[inline(always)]
+	fn norm(m: f64, e: i32) -> Self {
+		let bf = Self::from_f64(m);
+		if bf.m == 0.0 {
+			Self::ZERO
+		} else {
+			Self {
+				m: bf.m,
+				e: bf.e.saturating_add(e),
+			}
+		}
+	}
+
+	#[inline(always)]
+	fn to_f64(self) -> f64 {
+		if self.m == 0.0 {
+			return 0.0;
+		}
+		if self.e > 1024 {
+			return if self.m > 0.0 {
+				f64::INFINITY
+			} else {
+				f64::NEG_INFINITY
+			};
+		}
+		if self.e < -1074 {
+			return 0.0;
+		}
+		if self.e == 1024 {
+			(self.m * 2.0) * f64::from_bits(2046_u64 << 52)
+		} else if self.e >= -1021 {
+			self.m * f64::from_bits(((self.e + 1023) as u64) << 52)
+		} else {
+			let pre =
+				self.m * f64::from_bits(((self.e + 1022 + 1023) as u64) << 52);
+			pre * f64::MIN_POSITIVE
+		}
+	}
+
+	#[inline(always)]
+	fn neg(self) -> Self {
+		if self.m == 0.0 {
+			Self::ZERO
+		} else {
+			Self {
+				m: -self.m,
+				e: self.e,
+			}
+		}
+	}
+
+	#[inline(always)]
+	fn abs(self) -> Self {
+		Self {
+			m: self.m.abs(),
+			e: self.e,
+		}
+	}
+
+	#[inline(always)]
+	fn mul_pow2(self, k: i32) -> Self {
+		if self.m == 0.0 {
+			Self::ZERO
+		} else {
+			Self {
+				m: self.m,
+				e: self.e.saturating_add(k),
+			}
+		}
+	}
+
+	#[inline(always)]
+	fn add(self, rhs: Self) -> Self {
+		if self.m == 0.0 {
+			return rhs;
+		}
+		if rhs.m == 0.0 {
+			return self;
+		}
+		let (hi, lo) = if self.e >= rhs.e {
+			(self, rhs)
+		} else {
+			(rhs, self)
+		};
+		let diff = hi.e.saturating_sub(lo.e);
+		if diff > 56 {
+			return hi;
+		}
+		let scale = f64::from_bits(((1023 - diff) as u64) << 52);
+		Self::norm(hi.m + lo.m * scale, hi.e)
+	}
+
+	#[inline(always)]
+	fn sub(self, rhs: Self) -> Self {
+		self.add(rhs.neg())
+	}
+
+	#[inline(always)]
+	fn mul(self, rhs: Self) -> Self {
+		if self.m == 0.0 || rhs.m == 0.0 {
+			Self::ZERO
+		} else {
+			Self::norm(self.m * rhs.m, self.e.saturating_add(rhs.e))
+		}
+	}
+
+	#[inline(always)]
+	fn div(self, rhs: Self) -> Self {
+		if self.m == 0.0 {
+			Self::ZERO
+		} else {
+			Self::norm(self.m / rhs.m, self.e.saturating_sub(rhs.e))
+		}
+	}
+
+	#[inline(always)]
+	fn sqrt(self) -> Self {
+		if self.m == 0.0 {
+			Self::ZERO
+		} else if (self.e & 1) != 0 {
+			Self::norm(sqrt_f64(self.m * 2.0), (self.e - 1) >> 1)
+		} else {
+			Self::norm(sqrt_f64(self.m), self.e >> 1)
+		}
+	}
+
+	#[inline(always)]
+	fn cmp_val(self, rhs: Self) -> core::cmp::Ordering {
+		let sa = if self.m > 0.0 {
+			1i8
+		} else if self.m < 0.0 {
+			-1
+		} else {
+			0
+		};
+		let sb = if rhs.m > 0.0 {
+			1i8
+		} else if rhs.m < 0.0 {
+			-1
+		} else {
+			0
+		};
+		if sa != sb {
+			return sa.cmp(&sb);
+		}
+		if sa == 0 {
+			return core::cmp::Ordering::Equal;
+		}
+		let ord = self.e.cmp(&rhs.e).then_with(|| {
+			let ma = self.m.abs();
+			let mb = rhs.m.abs();
+			if ma < mb {
+				core::cmp::Ordering::Less
+			} else if ma > mb {
+				core::cmp::Ordering::Greater
+			} else {
+				core::cmp::Ordering::Equal
+			}
+		});
+		if sa > 0 { ord } else { ord.reverse() }
+	}
+
+	#[inline(always)]
+	fn lt(self, rhs: Self) -> bool {
+		self.cmp_val(rhs) == core::cmp::Ordering::Less
+	}
+
+	#[inline(always)]
+	fn gt(self, rhs: Self) -> bool {
+		self.cmp_val(rhs) == core::cmp::Ordering::Greater
+	}
+
+	#[inline(always)]
+	fn le(self, rhs: Self) -> bool {
+		self.cmp_val(rhs) != core::cmp::Ordering::Greater
+	}
+
+	#[inline(always)]
+	fn ge(self, rhs: Self) -> bool {
+		self.cmp_val(rhs) != core::cmp::Ordering::Less
+	}
+
+	#[inline(always)]
+	fn max(self, rhs: Self) -> Self {
+		if self.ge(rhs) { self } else { rhs }
+	}
+}
+
+#[inline(always)]
+fn diff_shifted_bf(ds: f64, shift: f64, mu: BigFloat) -> BigFloat {
+	let diff = ds - shift;
+	let d_bf = if diff.is_finite() {
+		BigFloat::from_f64(diff)
+	} else {
+		BigFloat::norm(0.5 * ds - 0.5 * shift, 1)
+	};
+	d_bf.sub(mu)
+}
+
+fn eval_range_bf<T: Copy + Into<f64>>(
+	d: &[T],
+	z: &[T],
+	shift: f64,
+	mu: BigFloat,
+) -> (BigFloat, BigFloat) {
+	let mut f = BigFloat::ZERO;
+	let mut df = BigFloat::ZERO;
+	for (&ds, &zs) in d.iter().zip(z) {
+		let denom = diff_shifted_bf(ds.into(), shift, mu);
+		let zbf = BigFloat::from_f64(zs.into());
+		let q = zbf.div(denom);
+		f = f.add(zbf.mul(q));
+		df = df.add(q.mul(q));
+	}
+	(f, df)
+}
+
+/// Unique root `tau` in `(0, delta)` of `a - a1 / tau + a2 / (delta - tau) = 0`,
+/// computed in extended-exponent arithmetic without overflow or underflow.
+fn solve_interior_two_pole_bf(
+	a: BigFloat,
+	delta: BigFloat,
+	a1: BigFloat,
+	a2: BigFloat,
+) -> Option<BigFloat> {
+	if a1.m <= 0.0 || delta.m <= 0.0 {
+		return None;
+	}
+	let p = a.mul(delta);
+	let b = p.add(a1).add(a2);
+	let s = p.sub(a1).add(a2);
+	let disc = s.mul(s).add(a1.mul(a2).mul_pow2(2)).sqrt();
+	if b.m >= 0.0 {
+		let denom = b.add(disc);
+		if denom.m <= 0.0 {
+			return None;
+		}
+		Some(a1.mul(delta).mul_pow2(1).div(denom))
+	} else {
+		if a.m >= 0.0 {
+			return None;
+		}
+		Some(b.sub(disc).div(a.mul_pow2(1)))
+	}
+}
+
+/// Unique positive root `tau > 0` of `a - a1 / (delta + tau) - a2 / tau = 0`,
+/// computed in extended-exponent arithmetic without overflow or underflow.
+fn solve_last_two_pole_bf(
+	a: BigFloat,
+	delta: BigFloat,
+	a1: BigFloat,
+	a2: BigFloat,
+) -> Option<BigFloat> {
+	if a.m <= 0.0 || a2.m <= 0.0 {
+		return None;
+	}
+	if delta.m <= 0.0 {
+		return Some(a1.add(a2).div(a));
+	}
+	let p = a.mul(delta);
+	let b = p.sub(a1).sub(a2);
+	let s = p.sub(a1).add(a2);
+	let disc = s.mul(s).add(a1.mul(a2).mul_pow2(2)).sqrt();
+	if b.m <= 0.0 {
+		Some(disc.sub(b).div(a.mul_pow2(1)))
+	} else {
+		Some(a2.mul(delta).mul_pow2(1).div(b.add(disc)))
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn secular_root_interior_bf<T: Copy + Into<f64>>(
+	i: usize,
+	d: &[T],
+	z: &[T],
+	rho: f64,
+) -> (f64, BigFloat) {
+	let left = d[i].into();
+	let right = d[i + 1].into();
+	let delta = diff_shifted_bf(right, left, BigFloat::ZERO);
+	let half = delta.mul_pow2(-1);
+	let zi = BigFloat::from_f64(z[i].into());
+	let zi1 = BigFloat::from_f64(z[i + 1].into());
+	let zi2 = zi.mul(zi);
+	let zi1_2 = zi1.mul(zi1);
+	let rho_recip = BigFloat::ONE.div(BigFloat::from_f64(rho));
+	let d_left = &d[..i];
+	let z_left = &z[..i];
+	let d_right = &d[i + 2..];
+	let z_right = &z[i + 2..];
+
+	let (mut psi_rest, mut dpsi_rest) =
+		eval_range_bf(d_left, z_left, left, half);
+	let (mut phi_rest, mut dphi_rest) =
+		eval_range_bf(d_right, z_right, left, half);
+	let mut delta1 = half.neg();
+	let mut delta2 = delta.sub(half);
+	let mut psi = psi_rest.add(zi2.div(delta1));
+	let mut phi = phi_rest.add(zi1_2.div(delta2));
+	let mut pos = rho_recip.add(phi);
+	let mut f = pos.add(psi);
+	if f.m == 0.0 {
+		return (left, half);
+	}
+
+	let near_left = f.m > 0.0;
+	let shift = if near_left { left } else { right };
+	let mut lo = BigFloat::ZERO;
+	let mut hi = half;
+	let mut tau = half;
+	let mut prev_abs_f: Option<BigFloat> = None;
+	let mut stagnant = 0u32;
+	let mut zero_lo_fallbacks = 0u32;
+	let tol_4eps = BigFloat::from_f64(4.0 * f64::EPSILON);
+	let tol_2eps = BigFloat::from_f64(2.0 * f64::EPSILON);
+	let n_bound = BigFloat::from_f64((d.len() as f64 + 8.0) * f64::EPSILON);
+
+	for iter in 0..MAX_ITERS_BF {
+		let mag = pos.sub(psi);
+		let abs_f = f.abs();
+		if abs_f.le(mag.mul(tol_4eps)) {
+			return (shift, if near_left { tau } else { tau.neg() });
+		}
+		let move_up = if near_left { f.m < 0.0 } else { f.m > 0.0 };
+		if move_up {
+			lo = tau;
+		} else {
+			hi = tau;
+		}
+		if lo.m > 0.0 && hi.sub(lo).le(hi.mul(tol_2eps)) {
+			let mid = lo.add(hi.sub(lo).mul_pow2(-1));
+			return (shift, if near_left { mid } else { mid.neg() });
+		}
+
+		if let Some(prev) = prev_abs_f {
+			if abs_f.gt(prev.mul_pow2(-1)) {
+				stagnant += 1;
+			} else {
+				stagnant = 0;
+			}
+		}
+		prev_abs_f = Some(abs_f);
+
+		let next = if stagnant < 2 && (iter < 64 || iter % 2 == 0) {
+			let a1 = zi2.add(delta1.mul(delta1.mul(dpsi_rest)));
+			let a2 = zi1_2.add(delta2.mul(delta2.mul(dphi_rest)));
+			let c1 = psi_rest.sub(delta1.mul(dpsi_rest));
+			let c2 = phi_rest.sub(delta2.mul(dphi_rest));
+			let a = rho_recip.add(c1).add(c2);
+			if near_left {
+				solve_interior_two_pole_bf(a, delta, a1, a2)
+			} else {
+				solve_interior_two_pole_bf(a.neg(), delta, a2, a1)
+			}
+		} else {
+			stagnant = 0;
+			None
+		};
+
+		if let Some(cand) = next {
+			if cand.sub(tau).abs().le(tau.max(cand).mul(tol_2eps))
+				&& abs_f.le(mag.mul(n_bound))
+			{
+				let best = if cand.gt(lo) && cand.lt(hi) {
+					cand
+				} else {
+					tau
+				};
+				return (shift, if near_left { best } else { best.neg() });
+			}
+		}
+
+		let step = match next {
+			Some(cand) if cand.gt(lo) && cand.lt(hi) => cand,
+			_ => {
+				let g = if lo.m == 0.0 {
+					let shift_exp = 3_i32 << zero_lo_fallbacks.min(10);
+					zero_lo_fallbacks += 1;
+					hi.mul_pow2(-shift_exp)
+				} else if hi.e.saturating_sub(lo.e) > 4 {
+					lo.mul(hi).sqrt()
+				} else {
+					lo.add(hi.sub(lo).mul_pow2(-1))
+				};
+				if !g.gt(lo) || !g.lt(hi) {
+					return (shift, if near_left { tau } else { tau.neg() });
+				}
+				g
+			},
+		};
+		tau = step;
+		let mu = if near_left { tau } else { tau.neg() };
+		(psi_rest, dpsi_rest) = eval_range_bf(d_left, z_left, shift, mu);
+		(phi_rest, dphi_rest) = eval_range_bf(d_right, z_right, shift, mu);
+		if near_left {
+			delta1 = tau.neg();
+			delta2 = delta.sub(tau);
+		} else {
+			delta1 = tau.sub(delta);
+			delta2 = tau;
+		}
+		psi = psi_rest.add(zi2.div(delta1));
+		phi = phi_rest.add(zi1_2.div(delta2));
+		pos = rho_recip.add(phi);
+		f = pos.add(psi);
+	}
+
+	panic!("secular root did not converge");
+}
+
+#[cold]
+#[inline(never)]
+fn secular_root_last_bf<T: Copy + Into<f64>>(
+	d: &[T],
+	z: &[T],
+	rho: f64,
+) -> (f64, BigFloat) {
+	let n = d.len();
+	let shift = d[n - 1].into();
+	let rho_bf = BigFloat::from_f64(rho);
+	let zn1 = BigFloat::from_f64(z[n - 1].into());
+	let zn1_2 = zn1.mul(zn1);
+	if n == 1 {
+		return (shift, rho_bf.mul(zn1_2));
+	}
+	let zn2 = BigFloat::from_f64(z[n - 2].into());
+	let zn2_2 = zn2.mul(zn2);
+	let delta = diff_shifted_bf(shift, d[n - 2].into(), BigFloat::ZERO);
+	let rho_recip = BigFloat::ONE.div(rho_bf);
+	let d_far = &d[..n - 2];
+	let z_far = &z[..n - 2];
+
+	let mut w_rest = BigFloat::ZERO;
+	for &zk in &z[..n - 1] {
+		let zk = BigFloat::from_f64(zk.into());
+		w_rest = w_rest.add(zk.mul(zk));
+	}
+	let z_norm2 = w_rest.add(zn1_2);
+	let mut lo = BigFloat::ZERO;
+	let mut hi = rho_bf
+		.mul(z_norm2)
+		.mul(BigFloat::from_f64(1.0 + (n as f64 + 4.0) * f64::EPSILON));
+
+	let mut tau = match solve_last_two_pole_bf(rho_recip, delta, w_rest, zn1_2)
+	{
+		Some(cand) if cand.m > 0.0 && cand.le(hi) => cand,
+		_ => hi.mul_pow2(-1),
+	};
+
+	let mut prev_abs_f: Option<BigFloat> = None;
+	let mut stagnant = 0u32;
+	let mut zero_lo_fallbacks = 0u32;
+	let tol_4eps = BigFloat::from_f64(4.0 * f64::EPSILON);
+	let tol_2eps = BigFloat::from_f64(2.0 * f64::EPSILON);
+	let n_bound = BigFloat::from_f64((n as f64 + 8.0) * f64::EPSILON);
+
+	for iter in 0..MAX_ITERS_BF {
+		let (psi_far, dpsi_far) = eval_range_bf(d_far, z_far, shift, tau);
+		let delta1 = delta.add(tau).neg();
+		let delta2 = tau.neg();
+		let psi = psi_far.add(zn2_2.div(delta1)).add(zn1_2.div(delta2));
+		let f = rho_recip.add(psi);
+		let mag = rho_recip.sub(psi);
+		let abs_f = f.abs();
+		if abs_f.le(mag.mul(tol_4eps)) {
+			return (shift, tau);
+		}
+		if f.m < 0.0 {
+			lo = tau;
+			if lo.ge(hi) {
+				hi = lo.mul_pow2(1);
+			}
+		} else {
+			hi = tau;
+		}
+		if lo.m > 0.0 && hi.sub(lo).le(hi.mul(tol_2eps)) {
+			return (shift, lo.add(hi.sub(lo).mul_pow2(-1)));
+		}
+
+		if let Some(prev) = prev_abs_f {
+			if abs_f.gt(prev.mul_pow2(-1)) {
+				stagnant += 1;
+			} else {
+				stagnant = 0;
+			}
+		}
+		prev_abs_f = Some(abs_f);
+
+		let next = if stagnant < 2 && (iter < 64 || iter % 2 == 0) {
+			let a1 = zn2_2.add(delta1.mul(delta1.mul(dpsi_far)));
+			let c1 = psi_far.sub(delta1.mul(dpsi_far));
+			let a = rho_recip.add(c1);
+			solve_last_two_pole_bf(a, delta, a1, zn1_2)
+		} else {
+			stagnant = 0;
+			None
+		};
+
+		if let Some(cand) = next {
+			if cand.sub(tau).abs().le(tau.max(cand).mul(tol_2eps))
+				&& abs_f.le(mag.mul(n_bound))
+			{
+				let best = if cand.gt(lo) && cand.lt(hi) {
+					cand
+				} else {
+					tau
+				};
+				return (shift, best);
+			}
+		}
+
+		let step = match next {
+			Some(cand) if cand.gt(lo) && cand.lt(hi) => cand,
+			_ => {
+				let g = if lo.m == 0.0 {
+					let shift_exp = 3_i32 << zero_lo_fallbacks.min(10);
+					zero_lo_fallbacks += 1;
+					hi.mul_pow2(-shift_exp)
+				} else if hi.e.saturating_sub(lo.e) > 4 {
+					lo.mul(hi).sqrt()
+				} else {
+					lo.add(hi.sub(lo).mul_pow2(-1))
+				};
+				if !g.gt(lo) || !g.lt(hi) {
+					return (shift, tau);
+				}
+				g
+			},
+		};
+		tau = step;
+	}
+
+	panic!("secular root did not converge");
+}
+
+#[cold]
+#[inline(never)]
+fn secular_root_interior_scaled_f64(
+	i: usize,
+	d: &[f64],
+	z: &[f64],
+	rho: f64,
+) -> (f64, f64) {
+	let (shift, mu) = secular_root_interior_bf(i, d, z, rho);
+	(shift, mu.to_f64())
+}
+
+#[cold]
+#[inline(never)]
+fn secular_root_last_scaled_f64(d: &[f64], z: &[f64], rho: f64) -> (f64, f64) {
+	let (shift, mu) = secular_root_last_bf(d, z, rho);
+	(shift, mu.to_f64())
+}
+
+#[cold]
+#[inline(never)]
+fn secular_root_interior_scaled_f32(
+	i: usize,
+	d: &[f32],
+	z: &[f32],
+	rho: f64,
+) -> (f32, f32) {
+	let (shift, mu) = secular_root_interior_bf(i, d, z, rho);
+	(shift as f32, mu.to_f64() as f32)
+}
+
+#[cold]
+#[inline(never)]
+fn secular_root_last_scaled_f32(d: &[f32], z: &[f32], rho: f64) -> (f32, f32) {
+	let (shift, mu) = secular_root_last_bf(d, z, rho);
+	(shift as f32, mu.to_f64() as f32)
+}
 
 #[inline(always)]
 fn sqrt_f64(x: f64) -> f64 {
@@ -175,6 +801,7 @@ fn secular_root_interior_f64<S: pulp::Simd, const CHECKED: bool>(
 	i: usize,
 	d: &[f64],
 	z: &[f64],
+	rho: f64,
 	rho_recip: f64,
 ) -> (f64, f64) {
 	let left = d[i];
@@ -184,16 +811,33 @@ fn secular_root_interior_f64<S: pulp::Simd, const CHECKED: bool>(
 	}
 	let delta = right - left;
 	if !delta.is_finite() || delta <= 0.0 {
+		if CHECKED {
+			return secular_root_interior_scaled_f64(i, d, z, rho);
+		}
 		return (left, 0.0);
 	}
 	let half = 0.5 * delta;
 	if half == 0.0 {
+		if CHECKED {
+			return secular_root_interior_scaled_f64(i, d, z, rho);
+		}
 		return (left, 0.0);
 	}
 	let zi = z[i];
 	let zi1 = z[i + 1];
 	let zi2 = zi * zi;
 	let zi1_2 = zi1 * zi1;
+	if CHECKED
+		&& (!(d[d.len() - 1] - d[0]).is_finite()
+			|| !rho_recip.is_finite()
+			|| rho_recip < MAG_SAFE_F64
+			|| !zi2.is_finite()
+			|| zi2 < f64::MIN_POSITIVE
+			|| !zi1_2.is_finite()
+			|| zi1_2 < f64::MIN_POSITIVE)
+	{
+		return secular_root_interior_scaled_f64(i, d, z, rho);
+	}
 	let d_left = &d[..i];
 	let z_left = &z[..i];
 	let d_right = &d[i + 2..];
@@ -208,6 +852,17 @@ fn secular_root_interior_f64<S: pulp::Simd, const CHECKED: bool>(
 	let mut psi = psi_rest + zi * (zi / delta1);
 	let mut phi = phi_rest + zi1 * (zi1 / delta2);
 	let mut f = (rho_recip + psi) + phi;
+	if CHECKED {
+		let mag = rho_recip - psi + phi;
+		if !f.is_finite()
+			|| !mag.is_finite()
+			|| mag < MAG_SAFE_F64
+			|| !dpsi_rest.is_finite()
+			|| !dphi_rest.is_finite()
+		{
+			return secular_root_interior_scaled_f64(i, d, z, rho);
+		}
+	}
 	if f == 0.0 {
 		return (left, half);
 	}
@@ -223,9 +878,21 @@ fn secular_root_interior_f64<S: pulp::Simd, const CHECKED: bool>(
 
 	for _ in 0..MAX_ITERS {
 		if f.is_nan() {
+			if CHECKED {
+				return secular_root_interior_scaled_f64(i, d, z, rho);
+			}
 			return (shift, f64::NAN);
 		}
 		let mag = rho_recip - psi + phi;
+		if CHECKED
+			&& (!f.is_finite()
+				|| !mag.is_finite()
+				|| mag < MAG_SAFE_F64
+				|| !dpsi_rest.is_finite()
+				|| !dphi_rest.is_finite())
+		{
+			return secular_root_interior_scaled_f64(i, d, z, rho);
+		}
 		if f.abs() <= 4.0 * f64::EPSILON * mag {
 			return (shift, if near_left { tau } else { -tau });
 		}
@@ -283,6 +950,9 @@ fn secular_root_interior_f64<S: pulp::Simd, const CHECKED: bool>(
 				lo + 0.5 * (hi - lo)
 			};
 			if next <= lo || next >= hi {
+				if CHECKED {
+					return secular_root_interior_scaled_f64(i, d, z, rho);
+				}
 				return (shift, if near_left { tau } else { -tau });
 			}
 		}
@@ -304,8 +974,10 @@ fn secular_root_interior_f64<S: pulp::Simd, const CHECKED: bool>(
 		f = (rho_recip + psi) + phi;
 	}
 
+	if CHECKED {
+		return secular_root_interior_scaled_f64(i, d, z, rho);
+	}
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
-	assert!(!CHECKED, "secular root did not converge");
 	(shift, if near_left { mid } else { -mid })
 }
 
@@ -336,6 +1008,9 @@ fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 	}
 	let z_norm2 = w_rest + zn1_2;
 	if z_norm2 == 0.0 {
+		if CHECKED {
+			return secular_root_last_scaled_f64(d, z, rho);
+		}
 		return (shift, 0.0);
 	}
 	let mut lo = 0.0_f64;
@@ -344,7 +1019,24 @@ fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 		hi = rho * z_norm2;
 	}
 	if !hi.is_finite() || hi <= 0.0 {
+		if CHECKED {
+			return secular_root_last_scaled_f64(d, z, rho);
+		}
 		return (shift, hi);
+	}
+	if CHECKED
+		&& (!(shift - d[0]).is_finite()
+			|| !((d[0] - shift) - hi).is_finite()
+			|| !rho_recip.is_finite()
+			|| rho_recip < MAG_SAFE_F64
+			|| !zn1_2.is_finite()
+			|| zn1_2 < f64::MIN_POSITIVE
+			|| !zn2_2.is_finite()
+			|| zn2_2 < f64::MIN_POSITIVE
+			|| !z_norm2.is_finite()
+			|| z_norm2 < f64::MIN_POSITIVE)
+	{
+		return secular_root_last_scaled_f64(d, z, rho);
 	}
 
 	let mut tau = solve_last_two_pole(rho_recip, delta, w_rest, zn1_2);
@@ -364,10 +1056,22 @@ fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 		let psi = (psi_far + zn2 * (zn2 / delta1)) + zn1 * (zn1 / delta2);
 		let f = rho_recip + psi;
 		if f.is_nan() {
+			if CHECKED {
+				return secular_root_last_scaled_f64(d, z, rho);
+			}
 			return (shift, f64::NAN);
 		}
 
 		let mag = rho_recip - psi;
+		if CHECKED
+			&& (!f.is_finite()
+				|| !mag.is_finite()
+				|| mag < MAG_SAFE_F64
+				|| !dpsi_far.is_finite()
+				|| !((d[0] - shift) - tau).is_finite())
+		{
+			return secular_root_last_scaled_f64(d, z, rho);
+		}
 		if f.abs() <= 4.0 * f64::EPSILON * mag {
 			return (shift, tau);
 		}
@@ -376,6 +1080,9 @@ fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 			if lo >= hi {
 				hi = 2.0 * lo;
 				if !hi.is_finite() {
+					if CHECKED {
+						return secular_root_last_scaled_f64(d, z, rho);
+					}
 					return (shift, lo);
 				}
 			}
@@ -422,6 +1129,9 @@ fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 				lo + 0.5 * (hi - lo)
 			};
 			if next <= lo || next >= hi {
+				if CHECKED {
+					return secular_root_last_scaled_f64(d, z, rho);
+				}
 				return (shift, tau);
 			}
 		}
@@ -429,8 +1139,10 @@ fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 		tau = next;
 	}
 
+	if CHECKED {
+		return secular_root_last_scaled_f64(d, z, rho);
+	}
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
-	assert!(!CHECKED, "secular root did not converge");
 	(shift, mid)
 }
 
@@ -440,6 +1152,7 @@ fn secular_root_interior_f32<S: pulp::Simd, const CHECKED: bool>(
 	i: usize,
 	d: &[f32],
 	z: &[f32],
+	rho: f64,
 	rho_recip: f64,
 ) -> (f32, f32) {
 	let left = d[i];
@@ -449,11 +1162,24 @@ fn secular_root_interior_f32<S: pulp::Simd, const CHECKED: bool>(
 	}
 	let delta = (right as f64) - (left as f64);
 	if !delta.is_finite() || delta <= 0.0 {
+		if CHECKED {
+			return secular_root_interior_scaled_f32(i, d, z, rho);
+		}
 		return (left, 0.0);
 	}
 	let half = (0.5 * delta) as f32;
 	if half == 0.0 {
+		if CHECKED {
+			return secular_root_interior_scaled_f32(i, d, z, rho);
+		}
 		return (left, 0.0);
+	}
+	if CHECKED
+		&& (!(d[d.len() - 1] - d[0]).is_finite()
+			|| !rho_recip.is_finite()
+			|| rho_recip < MAG_SAFE_F32)
+	{
+		return secular_root_interior_scaled_f32(i, d, z, rho);
 	}
 	let half_f64 = half as f64;
 	let zi = z[i] as f64;
@@ -474,6 +1200,17 @@ fn secular_root_interior_f32<S: pulp::Simd, const CHECKED: bool>(
 	let mut psi = psi_rest + zi * (zi / delta1);
 	let mut phi = phi_rest + zi1 * (zi1 / delta2);
 	let mut f = (rho_recip + psi) + phi;
+	if CHECKED {
+		let mag = rho_recip - psi + phi;
+		if !f.is_finite()
+			|| !mag.is_finite()
+			|| mag < MAG_SAFE_F32
+			|| !dpsi_rest.is_finite()
+			|| !dphi_rest.is_finite()
+		{
+			return secular_root_interior_scaled_f32(i, d, z, rho);
+		}
+	}
 	if f == 0.0 {
 		return (left, half);
 	}
@@ -490,9 +1227,21 @@ fn secular_root_interior_f32<S: pulp::Simd, const CHECKED: bool>(
 
 	for _ in 0..MAX_ITERS {
 		if f.is_nan() {
+			if CHECKED {
+				return secular_root_interior_scaled_f32(i, d, z, rho);
+			}
 			return (shift, f32::NAN);
 		}
 		let mag = rho_recip - psi + phi;
+		if CHECKED
+			&& (!f.is_finite()
+				|| !mag.is_finite()
+				|| mag < MAG_SAFE_F32
+				|| !dpsi_rest.is_finite()
+				|| !dphi_rest.is_finite())
+		{
+			return secular_root_interior_scaled_f32(i, d, z, rho);
+		}
 		if f.abs() <= 4.0 * eps_f64 * mag {
 			return (shift, if near_left { tau } else { -tau });
 		}
@@ -550,6 +1299,9 @@ fn secular_root_interior_f32<S: pulp::Simd, const CHECKED: bool>(
 				lo + 0.5 * (hi - lo)
 			};
 			if next <= lo || next >= hi {
+				if CHECKED {
+					return secular_root_interior_scaled_f32(i, d, z, rho);
+				}
 				return (shift, if near_left { tau } else { -tau });
 			}
 		}
@@ -572,8 +1324,10 @@ fn secular_root_interior_f32<S: pulp::Simd, const CHECKED: bool>(
 		f = (rho_recip + psi) + phi;
 	}
 
+	if CHECKED {
+		return secular_root_interior_scaled_f32(i, d, z, rho);
+	}
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
-	assert!(!CHECKED, "secular root did not converge");
 	(shift, if near_left { mid } else { -mid })
 }
 
@@ -605,6 +1359,9 @@ fn secular_root_last_f32<S: pulp::Simd, const CHECKED: bool>(
 	}
 	let z_norm2 = w_rest + zn1_2;
 	if z_norm2 == 0.0 {
+		if CHECKED {
+			return secular_root_last_scaled_f32(d, z, rho);
+		}
 		return (shift, 0.0);
 	}
 	let eps_f64 = f32::EPSILON as f64;
@@ -616,7 +1373,18 @@ fn secular_root_last_f32<S: pulp::Simd, const CHECKED: bool>(
 		(rho * z_norm2) as f32
 	};
 	if !hi.is_finite() || hi <= 0.0 {
+		if CHECKED {
+			return secular_root_last_scaled_f32(d, z, rho);
+		}
 		return (shift, hi);
+	}
+	if CHECKED
+		&& (!(shift - d[0]).is_finite()
+			|| !((d[0] - shift) - hi).is_finite()
+			|| !rho_recip.is_finite()
+			|| rho_recip < MAG_SAFE_F32)
+	{
+		return secular_root_last_scaled_f32(d, z, rho);
 	}
 
 	let tau_init = solve_last_two_pole(rho_recip, delta, w_rest, zn1_2) as f32;
@@ -639,10 +1407,22 @@ fn secular_root_last_f32<S: pulp::Simd, const CHECKED: bool>(
 		let psi = (psi_far + zn2 * (zn2 / delta1)) + zn1 * (zn1 / delta2);
 		let f = rho_recip + psi;
 		if f.is_nan() {
+			if CHECKED {
+				return secular_root_last_scaled_f32(d, z, rho);
+			}
 			return (shift, f32::NAN);
 		}
 
 		let mag = rho_recip - psi;
+		if CHECKED
+			&& (!f.is_finite()
+				|| !mag.is_finite()
+				|| mag < MAG_SAFE_F32
+				|| !dpsi_far.is_finite()
+				|| !((d[0] - shift) - tau).is_finite())
+		{
+			return secular_root_last_scaled_f32(d, z, rho);
+		}
 		if f.abs() <= 4.0 * eps_f64 * mag {
 			return (shift, tau);
 		}
@@ -651,6 +1431,9 @@ fn secular_root_last_f32<S: pulp::Simd, const CHECKED: bool>(
 			if lo >= hi {
 				hi = 2.0 * lo;
 				if !hi.is_finite() {
+					if CHECKED {
+						return secular_root_last_scaled_f32(d, z, rho);
+					}
 					return (shift, lo);
 				}
 			}
@@ -697,6 +1480,9 @@ fn secular_root_last_f32<S: pulp::Simd, const CHECKED: bool>(
 				lo + 0.5 * (hi - lo)
 			};
 			if next <= lo || next >= hi {
+				if CHECKED {
+					return secular_root_last_scaled_f32(d, z, rho);
+				}
 				return (shift, tau);
 			}
 		}
@@ -704,8 +1490,10 @@ fn secular_root_last_f32<S: pulp::Simd, const CHECKED: bool>(
 		tau = next;
 	}
 
+	if CHECKED {
+		return secular_root_last_scaled_f32(d, z, rho);
+	}
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
-	assert!(!CHECKED, "secular root did not converge");
 	(shift, mid)
 }
 
@@ -752,7 +1540,7 @@ fn solve_range_f64<const CHECKED: bool>(
 					)
 				} else {
 					secular_root_interior_f64::<S, CHECKED>(
-						simd, i, d, z, rho_recip,
+						simd, i, d, z, rho, rho_recip,
 					)
 				};
 				*shift = s;
@@ -814,7 +1602,7 @@ fn solve_range_f32<const CHECKED: bool>(
 					)
 				} else {
 					secular_root_interior_f32::<S, CHECKED>(
-						simd, i, d, z, rho_recip,
+						simd, i, d, z, rho, rho_recip,
 					)
 				};
 				*shift = s;
@@ -954,9 +1742,8 @@ pub(super) fn compute_eigenvalues_f32(
 ///
 /// Panics if the lengths differ, `i` is out of range, the views do not have
 /// unit forward stride, or the input violates the conditions above. Panics if
-/// a native solve exhausts its iterations or the result has no finite, nonzero
-/// correction. Inputs must be scaled so the solver's intermediate arithmetic
-/// does not overflow or underflow.
+/// the solver cannot converge or the root has no finite, nonzero correction
+/// representable in `T`.
 ///
 /// # Example
 ///
