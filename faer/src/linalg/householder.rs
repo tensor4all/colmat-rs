@@ -2308,7 +2308,12 @@ mod gate_tests {
 		let mut scale = 1.0f64;
 		for j in 0..a.ncols() {
 			for i in 0..a.nrows() {
-				err = err.max((a[(i, j)].clone() - b[(i, j)].clone()).abs());
+				let diff = (a[(i, j)].clone() - b[(i, j)].clone()).abs();
+				core::assert!(
+					diff.is_finite(),
+					"non-finite difference at ({i}, {j}): {diff}"
+				);
+				err = err.max(diff);
 				scale = scale.max(a[(i, j)].abs());
 			}
 		}

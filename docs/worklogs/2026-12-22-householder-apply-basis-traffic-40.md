@@ -17,8 +17,9 @@
   (64T) back to the column split. Any row slice `[lo, hi)` intersecting `0..N` now splits
   `essentials_top` into its strictly lower rectangular subblock (`lo..top_end`, `0..lo`), its
   unit-lower-triangular diagonal subblock (`lo..top_end`, `lo..top_end`), zeroed rows `top_end..N`
-  in the reduction partial, and any trailing `essentials_bot` rows `N..hi`. When `M / n_tasks >= N`,
-  the operations executed are identical to #454. The partial-sum rounding contract (row-split
+  in the reduction partial, and any trailing `essentials_bot` rows `N..hi`. The partials buffer
+  is now zero-initialized with `temp_mat_zeroed`, including when `M / n_tasks >= N`.
+  The partial-sum rounding contract (row-split
   results differ from the column split by rounding) is unchanged. Out of scope: wide/square
   `M < 4K` targets and any packed-panel GEMM API across `t4a-private-gemm-x86`/`t4a-gemm`.
 - **Unlike the row split dropped on 2026-10-28**
@@ -36,13 +37,17 @@
 - `linalg::householder::gate_tests::block_apply_row_split_agrees_with_serial`,
   `block_apply_row_split_splits_top_triangle_agrees_with_serial` (`M / n_tasks < N`, including
   interior top-triangle slices, straddling slices, and `M == N`), and
-  `block_apply_row_split_high_task_count_grid` (issue #40's 32T/64T shapes) check that the route
-  is taken and matches the sequential result (both directions, both conjugations, both operand and
-  temporary layouts, extents that do not divide evenly).
-- Timings are a microbenchmark on one desktop host (i9-13900HX, P-cores only, turbo off, `powersave`
-  governor), reported in the pull request. They are not a campaign measurement: the evo regression
-  gate, the 64-core scaling curve, the OpenBLAS comparison and the `householder_apply` / tall
-  `qr` / `svd` guard cells of the issue were not run.
+  `block_apply_row_split_high_task_count_grid` check row-split results against the sequential
+  result (both directions, both conjugations, both operand and temporary layouts, extents that do
+  not divide evenly). The high-task-count test checks the predicate on issue #40's grid and calls
+  `apply_row_split` directly at 32 and 64 tasks on smaller stand-in shapes with a four-thread team.
+  This is route coverage, not 32T/64T runtime dispatch evidence.
+- The earlier desktop microbenchmark (i9-13900HX, P-cores only, boost on) is separate from the
+  [#468 Evo microbenchmark](https://github.com/tensor4all/colmat-rs/pull/468) (`evo-w2`, eight
+  Zen 5c cores, boost on, `performance` governor, `ebac4406` vs `0117c1ea`, before the partials
+  zero-init fix). Neither is a campaign measurement: the boost-off Evo regression gate, the
+  64-core scaling curve, the OpenBLAS comparison and the `householder_apply` / tall `qr` / `svd`
+  guard cells remain unverified.
 - The basis traffic is computed from the schedule, not read from hardware counters.
 - **What remains.** Targets with fewer than four rows per column, and bases under 1 MiB, still use
   the column split, so their `V` traffic still grows with the task count. A 2-D split would be the
