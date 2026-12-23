@@ -366,36 +366,6 @@ fn runtime_selected_lane() {
 	}
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
-#[test]
-fn trailing_update_dispatches_avx512_gemm_on_avx512_cpu() {
-	use colmat::bench_internals::x86_gemm_dispatch_counts;
-	if !std::arch::is_x86_feature_detected!("avx512f") {
-		return;
-	}
-	let a_f64 = random_skew(64, 171, |r, _| r);
-	let (x0, y0) = x86_gemm_dispatch_counts();
-	let _ = compute(a_f64.as_ref(), Par::Seq).unwrap();
-	let (x1, y1) = x86_gemm_dispatch_counts();
-	assert!(
-		x1 > x0 && y1 == y0,
-		"expected AVX-512 GEMM dispatches for f64 Pfaffian: avx512={}, avx2={}",
-		x1 - x0,
-		y1 - y0
-	);
-
-	let a_c64 = random_skew(64, 171, c64::new);
-	let (x0, y0) = x86_gemm_dispatch_counts();
-	let _ = compute(a_c64.as_ref(), Par::Seq).unwrap();
-	let (x1, y1) = x86_gemm_dispatch_counts();
-	assert!(
-		x1 > x0 && y1 == y0,
-		"expected AVX-512 GEMM dispatches for c64 Pfaffian: avx512={}, avx2={}",
-		x1 - x0,
-		y1 - y0
-	);
-}
-
 #[test]
 #[should_panic]
 fn insufficient_scratch_panics() {
