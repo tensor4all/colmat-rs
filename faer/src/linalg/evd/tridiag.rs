@@ -1139,8 +1139,21 @@ mod tests {
 			let (got1, got2) = crate::team::with_team(8, |mut par| {
 				(run_f64(par.reborrow()), run_f64(par))
 			});
-			assert_eq!(got1.0, got2.0, "f64 n={n} V not bitwise repeatable");
-			assert_eq!(got1.1, got2.1, "f64 n={n} H not bitwise repeatable");
+			let bits_f64 = |a: &Mat<f64>| {
+				(0..a.ncols())
+					.flat_map(|j| (0..a.nrows()).map(move |i| a[(i, j)].to_bits()))
+					.collect::<alloc::vec::Vec<_>>()
+			};
+			assert_eq!(
+				bits_f64(&got1.0),
+				bits_f64(&got2.0),
+				"f64 n={n} V not bitwise repeatable"
+			);
+			assert_eq!(
+				bits_f64(&got1.1),
+				bits_f64(&got2.1),
+				"f64 n={n} H not bitwise repeatable"
+			);
 			for j in 0..n {
 				for i in 0..n {
 					assert!(
@@ -1188,8 +1201,25 @@ mod tests {
 			let (got1c, got2c) = crate::team::with_team(8, |mut par| {
 				(run_c64(par.reborrow()), run_c64(par))
 			});
-			assert_eq!(got1c.0, got2c.0, "c64 n={n} V not bitwise repeatable");
-			assert_eq!(got1c.1, got2c.1, "c64 n={n} H not bitwise repeatable");
+			let bits_c64 = |a: &Mat<c64>| {
+				(0..a.ncols())
+					.flat_map(|j| {
+						(0..a.nrows()).map(move |i| {
+							(a[(i, j)].re.to_bits(), a[(i, j)].im.to_bits())
+						})
+					})
+					.collect::<alloc::vec::Vec<_>>()
+			};
+			assert_eq!(
+				bits_c64(&got1c.0),
+				bits_c64(&got2c.0),
+				"c64 n={n} V not bitwise repeatable"
+			);
+			assert_eq!(
+				bits_c64(&got1c.1),
+				bits_c64(&got2c.1),
+				"c64 n={n} H not bitwise repeatable"
+			);
 			for j in 0..n {
 				for i in 0..n {
 					assert!(

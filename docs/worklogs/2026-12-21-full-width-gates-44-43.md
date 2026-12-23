@@ -37,16 +37,21 @@
 
 ## Verification conclusions and constraints
 
+- The new parallel reductions add no heap allocations (pre-existing `matvec_colmajor` thread-local
+  partials growth/re-entry/`no_std` paths and scratchless Householder paths retain their existing
+  allocation behavior).
 - Focused tests cover: a small lower-triangular product on a team opening no section; a large
   `K == 1` column-major matvec matching `Par::Seq` and allocating nothing on a fresh thread;
-  column-split binary-tree and row-chunk reductions and unaligned `row_split` in `matvec_colmajor`
-  (`f64`/`c64`, `Accum::Replace`/`Add`); the balanced zero-skipping tridiagonal reduction
-  (`f64`/`c64`, including `n2 < nthreads`) and bitwise repeatability at a pinned width; the section
-  count with and without rhs packing and a deep, small lower-triangular product dispatching
-  (x86_64); the compact-WY upgrade balanced reduction and `reduce_strict_upper_tree` fallback; and
-  the sparse workspace and trailing-empty-column `Accum::Replace`/`Add` tests.
-- Full `cargo test --profile ci -p colmat`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  and `--no-default-features` check pass locally.
+  column-split binary-tree and row-chunk reductions (with per-scalar qualifying shapes and explicit
+  dispatch counts) and unaligned `row_split` in `matvec_colmajor` (`f64`/`c64`,
+  `Accum::Replace`/`Add`); the balanced zero-skipping tridiagonal reduction (`f64`/`c64`, including
+  `n2 < nthreads`) and bitwise repeatability at a pinned width; the section count with and without
+  rhs packing and a deep, small lower-triangular product dispatching (x86_64); the compact-WY
+  upgrade balanced reduction, `reduce_strict_upper_tree` fallback, and 36/37-worker dispatch
+  boundary; and the sparse workspace and skewed zero-flop sentinel `Accum::Replace`/`Add` tests.
+- On the revised test head, the focused `#43` unit tests (`cargo test --profile ci -p colmat
+  --features=unstable --lib`) pass locally on `x86_64-avx2` (`minisforum-w1`); full CI suite
+  verification runs on GitHub Actions.
 - The section count does not include the extra forks of the kernel's spatial leaf blocks at very
   large shapes. L3 is read from the kernel's own `bench_internals::cache_elems` (feature
   `bench-internals` of the kernel crate). `gemm-common` was tried first and detects another size on
@@ -54,7 +59,8 @@
 - A paired before/after (`main` `6f64b00c` vs branch) release scan on the worker host
   (Intel i9-13900HX, 24 cores = 8P+16E, `powersave` governor, load avg ~2.7; 32T oversubscribes 24
   hardware threads) is recorded in the `#43` PR body: `matvec_colmajor` `16x100000` f64 drops 6–7.6x
-  at 8/24/32T, `sparse_sparse_matmul` drops 1.6–2.3x at 8/24/32T, `tridiag_in_place` improves 2–6%
+  at 8/24/32T, `sparse_sparse_matmul` drops 1.6–2.3x at 8/24/32T, `tridiag_in_place` improves 0–6%
   at 8/24T, and `upgrade_householder_factor` improves up to 15% at 32T (`32768x64`). Quiet-host
   64-core acceptance cells (`#44` and `#43` on EPYC with boost off and performance governor) remain
-  for the bench lead. Upstream `faer` was not measured.
+  open for the bench lead; `#43` stays open pending those measurements. Upstream `faer` was not
+  measured.

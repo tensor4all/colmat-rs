@@ -3606,17 +3606,30 @@ mod tests {
 				.expect("an idle pool")
 		};
 
-		// 1. Small `m = 4, k = 16384`: column split + binary-tree reduction.
-		// 2. Medium `m = 64, k = 1024`: column split (`m < 32 * 7 = 224`); `64 * 7` elements are
-		//    below the section floor, so the tree again.
-		// 3. `m = 500, k = 1024` at width 32: column split with `m * 32` elements above the floor,
-		//    so the parallel row-chunk reduction.
-		// 4. Wide `m = 300, k = 128`: cache-line-aligned row split (on an unaligned subslice).
-		for (m, k, width) in [
-			(4usize, 16384usize, team_width),
-			(64, 1024, team_width),
-			(500, 1024, 32),
-			(300, 128, team_width),
+		#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+		enum Path {
+			Tree,
+			RowChunk,
+			RowSplit,
+		}
+
+		// Each scalar type uses shapes that deterministically hit all four regimes on every
+		// host class (including Generic / AVX2 where `matvec` is 0.1 ns/elem for f64 and
+		// 0.34 ns/elem for c64, and `PAYS * min_team_section_ns()` is 1800 ns):
+		// 1. Small `m = 4, k = 16384` at width 7: column split + binary-tree reduction.
+		// 2. Medium `m = 64, k = 1024` at width 7: column split (`m < min_row_slice * 7`);
+		//    `64 * 7` elements are below the section floor on every host, so the tree again.
+		// 3. Column split + parallel row-chunk reduction at width 32:
+		//    - f64 (`min_row_slice = 32`, `32 * 32 = 1024`): `m = 700` (`700 < 1024`,
+		//      `700 * 32 * 0.1 = 2240 ns >= 1800 ns`).
+		//    - c64 (`min_row_slice = 16`, `16 * 32 = 512`): `m = 450` (`450 < 512`,
+		//      `450 * 32 * 0.34 = 4896 ns >= 1800 ns`).
+		// 4. Wide `m = 300, k = 128` at width 7: cache-line-aligned row split.
+		for (m, k, width, path) in [
+			(4usize, 16384usize, team_width, Path::Tree),
+			(64, 1024, team_width, Path::Tree),
+			(700, 1024, 32, Path::RowChunk),
+			(300, 128, team_width, Path::RowSplit),
 		] {
 			let team = make_team(width);
 			let mut exec = team.exec(width);
@@ -3672,7 +3685,7 @@ mod tests {
 				);
 				// the pinned summation order: `Par::Seq` for the row split, otherwise the
 				// column partials added left to right (row chunks) or pairwise (tree)
-				let expected = if m == 300 {
+				let expected = if path == Path::RowSplit {
 					want.clone()
 				} else {
 					let partials = (0..width)
@@ -3698,14 +3711,18 @@ mod tests {
 						let column = partials.iter().map(|p| p[i]);
 						let old =
 							(beta == Accum::Add).then(|| init[(i + 1, 0)]);
-						expected[(i + 1, 0)] = if m != 500 {
-							let root = pairwise(column.collect(), |a, b| a + b);
-							old.map_or(root, |old| old + root)
-						} else {
-							old.into_iter()
+						expected[(i + 1, 0)] = match path {
+							Path::Tree => {
+								let root =
+									pairwise(column.collect(), |a, b| a + b);
+								old.map_or(root, |old| old + root)
+							},
+							Path::RowChunk => old
+								.into_iter()
 								.chain(column)
 								.reduce(|a, b| a + b)
-								.unwrap()
+								.unwrap(),
+							Path::RowSplit => unreachable!(),
 						};
 					}
 					expected
@@ -3713,16 +3730,36 @@ mod tests {
 				assert_eq!(
 					bits(&got1),
 					bits(&expected),
-					"f64 m={m} k={k} order"
+					"f64 m={m} k={k} ({path:?}) order"
 				);
-				// the last bin of the counters collects every width from 16 up
-				assert!(
-					st.split[width.min(16)] >= 1,
-					"expected team dispatch at width {width} for m={m} k={k}: {st:?}"
+				// the last bin of the counters collects every width from 16 up;
+				// row-chunk reduction opens a second parallel section at `width`.
+				let expected_sections = match path {
+					Path::RowChunk => 2,
+					Path::Tree | Path::RowSplit => 1,
+				};
+				assert_eq!(
+					st.split[width.min(16)],
+					expected_sections,
+					"expected {expected_sections} team dispatches at width {width} for f64 m={m} k={k} ({path:?}): {st:?}"
+				);
+				assert_eq!(
+					st.split.iter().skip(2).sum::<usize>(),
+					expected_sections,
+					"unexpected extra parallel sections for f64 m={m} k={k} ({path:?}): {st:?}"
 				);
 			}
+		}
 
-			// Complex64 check for the same shapes.
+		// Complex64 checks for each regime with its own qualifying row-chunk shape.
+		for (m, k, width, path) in [
+			(4usize, 16384usize, team_width, Path::Tree),
+			(64, 1024, team_width, Path::Tree),
+			(450, 1024, 32, Path::RowChunk),
+			(300, 128, team_width, Path::RowSplit),
+		] {
+			let team = make_team(width);
+			let mut exec = team.exec(width);
 			let lhs_c64 = Mat::<c64>::from_fn(m, k, |i, j| {
 				c64::new(
 					(((i * 3 + j * 11) % 23) as f64 - 11.0) / 7.0,
@@ -3752,10 +3789,16 @@ mod tests {
 					dst
 				};
 				let want = run_c64(Par::Seq);
-				let (got1, got2) = exec
+				let (got1, got2, st) = exec
 					.team(|team| {
 						let mut par = Par::Team(team);
-						(run_c64(par.reborrow()), run_c64(par))
+						stats::enable(true);
+						let _ = stats::take();
+						let g1 = run_c64(par.reborrow());
+						stats::enable(false);
+						let st = stats::take();
+						let g2 = run_c64(par);
+						(g1, g2, st)
 					})
 					.expect("a team token");
 				let bits = |a: &Mat<c64>| {
@@ -3770,7 +3813,7 @@ mod tests {
 					bits(&got2),
 					"c64 m={m} k={k} not bitwise repeatable"
 				);
-				let expected = if m == 300 {
+				let expected = if path == Path::RowSplit {
 					want
 				} else {
 					let partials = (0..width)
@@ -3794,21 +3837,39 @@ mod tests {
 					Mat::<c64>::from_fn(m, 1, |i, _| {
 						let column = partials.iter().map(|p| p[i]);
 						let old = (beta == Accum::Add).then(|| init_c[(i, 0)]);
-						if m != 500 {
-							let root = pairwise(column.collect(), |a, b| a + b);
-							old.map_or(root, |old| old + root)
-						} else {
-							old.into_iter()
+						match path {
+							Path::Tree => {
+								let root =
+									pairwise(column.collect(), |a, b| a + b);
+								old.map_or(root, |old| old + root)
+							},
+							Path::RowChunk => old
+								.into_iter()
 								.chain(column)
 								.reduce(|a, b| a + b)
-								.unwrap()
+								.unwrap(),
+							Path::RowSplit => unreachable!(),
 						}
 					})
 				};
 				assert_eq!(
 					bits(&got1),
 					bits(&expected),
-					"c64 m={m} k={k} order"
+					"c64 m={m} k={k} ({path:?}) order"
+				);
+				let expected_sections = match path {
+					Path::RowChunk => 2,
+					Path::Tree | Path::RowSplit => 1,
+				};
+				assert_eq!(
+					st.split[width.min(16)],
+					expected_sections,
+					"expected {expected_sections} team dispatches at width {width} for c64 m={m} k={k} ({path:?}): {st:?}"
+				);
+				assert_eq!(
+					st.split.iter().skip(2).sum::<usize>(),
+					expected_sections,
+					"unexpected extra parallel sections for c64 m={m} k={k} ({path:?}): {st:?}"
 				);
 			}
 		}

@@ -2595,12 +2595,36 @@ mod gate_tests {
 		crate::team::with_team(8, |mut par| {
 			let g1 = upgrade::<f64>(m, n, par.reborrow());
 			let g2 = upgrade::<f64>(m, n, par.reborrow());
-			assert_eq!(g1, g2, "f64 upgrade not bitwise repeatable");
+			let bits_f64 = |a: &Mat<f64>| {
+				(0..a.ncols())
+					.flat_map(|j| {
+						(0..a.nrows()).map(move |i| a[(i, j)].to_bits())
+					})
+					.collect::<alloc::vec::Vec<_>>()
+			};
+			assert_eq!(
+				bits_f64(&g1),
+				bits_f64(&g2),
+				"f64 upgrade not bitwise repeatable"
+			);
 			close(want_f64.as_ref(), g1.as_ref());
 
 			let c1 = upgrade::<c64>(m, n, par.reborrow());
 			let c2 = upgrade::<c64>(m, n, par.reborrow());
-			assert_eq!(c1, c2, "c64 upgrade not bitwise repeatable");
+			let bits_c64 = |a: &Mat<c64>| {
+				(0..a.ncols())
+					.flat_map(|j| {
+						(0..a.nrows()).map(move |i| {
+							(a[(i, j)].re.to_bits(), a[(i, j)].im.to_bits())
+						})
+					})
+					.collect::<alloc::vec::Vec<_>>()
+			};
+			assert_eq!(
+				bits_c64(&c1),
+				bits_c64(&c2),
+				"c64 upgrade not bitwise repeatable"
+			);
 			close(want_c64.as_ref(), c1.as_ref());
 
 			// Exercise `reduce_strict_upper_tree` directly on odd (7) and even (8) chunks.
