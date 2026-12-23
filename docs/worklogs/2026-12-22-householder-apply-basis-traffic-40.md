@@ -33,7 +33,10 @@
 
 ## Verification conclusions and constraints
 
-- `linalg::householder::gate_tests::block_apply_row_split_agrees_with_serial` checks that the route
+- `linalg::householder::gate_tests::block_apply_row_split_agrees_with_serial`,
+  `block_apply_row_split_splits_top_triangle_agrees_with_serial` (`M / n_tasks < N`, including
+  interior top-triangle slices, straddling slices, and `M == N`), and
+  `block_apply_row_split_high_task_count_grid` (issue #40's 32T/64T shapes) check that the route
   is taken and matches the sequential result (both directions, both conjugations, both operand and
   temporary layouts, extents that do not divide evenly).
 - Timings are a microbenchmark on one desktop host (i9-13900HX, P-cores only, turbo off, `powersave`

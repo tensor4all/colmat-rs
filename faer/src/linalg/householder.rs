@@ -2580,7 +2580,8 @@ mod gate_tests {
 							par_out.as_mut()
 						};
 						let (v_top, v_bot) = v.split_at_row(n);
-						let (tr, tc) = if row_major_tmp { (k, n) } else { (n, k) };
+						let (tr, tc) =
+							if row_major_tmp { (k, n) } else { (n, k) };
 						let (mut tmp, _) = unsafe {
 							temp_mat_uninit::<T, _, _>(
 								tr,
@@ -2594,7 +2595,8 @@ mod gate_tests {
 						} else {
 							tmp
 						};
-						let conj_lhs = if forward { Conj::Yes } else { Conj::No };
+						let conj_lhs =
+							if forward { Conj::Yes } else { Conj::No };
 						apply_row_split(
 							v_top,
 							v_bot,
