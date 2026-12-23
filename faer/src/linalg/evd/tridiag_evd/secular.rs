@@ -246,11 +246,6 @@ impl BigFloat {
 	fn ge(self, rhs: Self) -> bool {
 		self.cmp_val(rhs) != core::cmp::Ordering::Less
 	}
-
-	#[inline(always)]
-	fn max(self, rhs: Self) -> Self {
-		if self.ge(rhs) { self } else { rhs }
-	}
 }
 
 #[inline(always)]
@@ -397,10 +392,9 @@ fn secular_root_interior_bf<T: Copy + Into<f64>>(
 		eval_range_bf(d_right, z_right, left, half);
 	let mut delta1 = half.neg();
 	let mut delta2 = delta.sub(half);
-	let mut psi = psi_rest.add(zi2.div(delta1));
-	let mut phi = phi_rest.add(zi1_2.div(delta2));
-	let mut pos = rho_recip.add(phi);
-	let mut f = pos.add(psi);
+	let psi = psi_rest.add(zi2.div(delta1));
+	let phi = phi_rest.add(zi1_2.div(delta2));
+	let mut f = rho_recip.add(phi).add(psi);
 	if f.m == 0.0 {
 		return (left, half);
 	}
@@ -414,10 +408,11 @@ fn secular_root_interior_bf<T: Copy + Into<f64>>(
 	let mut stagnant = 0u32;
 	let mut zero_lo_fallbacks = 0u32;
 	let tol_2eps = BigFloat::from_f64(2.0 * f64::EPSILON);
-	let n_bound = BigFloat::from_f64((d.len() as f64 + 8.0) * f64::EPSILON);
 
 	for iter in 0..MAX_ITERS_BF {
-		let mag = pos.sub(psi);
+		if f.m == 0.0 {
+			return (shift, if near_left { tau } else { tau.neg() });
+		}
 		let abs_f = f.abs();
 		let move_up = if near_left { f.m < 0.0 } else { f.m > 0.0 };
 		if move_up {
@@ -455,19 +450,6 @@ fn secular_root_interior_bf<T: Copy + Into<f64>>(
 			None
 		};
 
-		if let Some(cand) = next {
-			if cand.sub(tau).abs().le(tau.max(cand).mul(tol_2eps))
-				&& abs_f.le(mag.mul(n_bound))
-			{
-				let best = if cand.gt(lo) && cand.lt(hi) {
-					cand
-				} else {
-					tau
-				};
-				return (shift, if near_left { best } else { best.neg() });
-			}
-		}
-
 		let step = match next {
 			Some(cand) if cand.gt(lo) && cand.lt(hi) => cand,
 			_ => {
@@ -497,9 +479,6 @@ fn secular_root_interior_bf<T: Copy + Into<f64>>(
 			delta1 = tau.sub(delta);
 			delta2 = tau;
 		}
-		psi = psi_rest.add(zi2.div(delta1));
-		phi = phi_rest.add(zi1_2.div(delta2));
-		pos = rho_recip.add(phi);
 		f = eval_near_pole_bf(
 			d,
 			z,
@@ -556,19 +535,21 @@ fn secular_root_last_bf<T: Copy + Into<f64>>(
 	let mut stagnant = 0u32;
 	let mut zero_lo_fallbacks = 0u32;
 	let tol_2eps = BigFloat::from_f64(2.0 * f64::EPSILON);
-	let n_bound = BigFloat::from_f64((n as f64 + 8.0) * f64::EPSILON);
 
 	for iter in 0..MAX_ITERS_BF {
 		let (psi_far, dpsi_far) = eval_range_bf(d_far, z_far, shift, tau);
 		let delta1 = delta.add(tau).neg();
 		let delta2 = tau.neg();
 		let psi = psi_far.add(zn2_2.div(delta1)).add(zn1_2.div(delta2));
-		let f = if tau.le(delta.mul_pow2(-1)) {
+		let near_pole = tau.le(delta.mul_pow2(-1));
+		let f = if near_pole {
 			eval_near_pole_bf(d, z, n - 1, shift, tau, rho_recip)
 		} else {
 			rho_recip.add(psi)
 		};
-		let mag = rho_recip.sub(psi);
+		if near_pole && f.m == 0.0 {
+			return (shift, tau);
+		}
 		let abs_f = f.abs();
 		if f.m < 0.0 {
 			lo = tau;
@@ -600,19 +581,6 @@ fn secular_root_last_bf<T: Copy + Into<f64>>(
 			stagnant = 0;
 			None
 		};
-
-		if let Some(cand) = next {
-			if cand.sub(tau).abs().le(tau.max(cand).mul(tol_2eps))
-				&& abs_f.le(mag.mul(n_bound))
-			{
-				let best = if cand.gt(lo) && cand.lt(hi) {
-					cand
-				} else {
-					tau
-				};
-				return (shift, best);
-			}
-		}
 
 		let step = match next {
 			Some(cand) if cand.gt(lo) && cand.lt(hi) => cand,

@@ -318,6 +318,59 @@ fn f64_regular_terms_cancel_at_pole() {
 }
 
 #[test]
+fn f64_regular_terms_cancel_at_pole_exact_powers_of_two() {
+	// At 25, 1/2 - 2.5^2/25 - 1.5^2/9 = 1/2 - 1/4 - 1/4 = 0, derivative = 17/450.
+	let d1 = [0.0_f64, 16.0, 25.0];
+	for exp in [-540_i32, -570] {
+		let z1 = [2.5, 1.5, 2.0_f64.powi(exp)];
+		let expected = 2.0_f64.powi(exp) / (17.0_f64 / 450.0).sqrt();
+		for (i, sign) in [(1, -1.0), (2, 1.0)] {
+			let (shift, mu) = secular_root(
+				i,
+				ColRef::from_slice(&d1),
+				ColRef::from_slice(&z1),
+				2.0,
+			);
+			assert_eq!(shift, 25.0);
+			assert!(mu != 0.0);
+			assert!((d1[i] - shift) - mu < 0.0);
+			if i + 1 < d1.len() {
+				assert!((d1[i + 1] - shift) - mu > 0.0);
+			}
+			assert!(
+				(mu / (sign * expected) - 1.0).abs() <= 4.0 * f64::EPSILON,
+				"exp={exp} i={i} shift={shift} mu={mu:.17e} expected={:.17e}",
+				sign * expected,
+			);
+		}
+	}
+
+	// At 24, 1/16 - 1/24 - (1/16)/3 = 0, derivative = 5/576.
+	let d2 = [0.0_f64, 21.0, 24.0];
+	let z2 = [1.0, 0.25, 2.0_f64.powi(-540)];
+	let expected2 = 2.0_f64.powi(-540) / (5.0_f64 / 576.0).sqrt();
+	for (i, sign) in [(1, -1.0), (2, 1.0)] {
+		let (shift, mu) = secular_root(
+			i,
+			ColRef::from_slice(&d2),
+			ColRef::from_slice(&z2),
+			16.0,
+		);
+		assert_eq!(shift, 24.0);
+		assert!(mu != 0.0);
+		assert!((d2[i] - shift) - mu < 0.0);
+		if i + 1 < d2.len() {
+			assert!((d2[i + 1] - shift) - mu > 0.0);
+		}
+		assert!(
+			(mu / (sign * expected2) - 1.0).abs() <= 4.0 * f64::EPSILON,
+			"i={i} shift={shift} mu={mu:.17e} expected={:.17e}",
+			sign * expected2,
+		);
+	}
+}
+
+#[test]
 fn f64_singleton_rounds_subnormal_correction() {
 	let (shift, mu) = secular_root(
 		0,
