@@ -7,7 +7,10 @@ upstream `faer`.
 
 - **API**: `linalg::evd::secular` exposes individual roots and ranges as
   compensated `(shift, mu)` pairs, reusing the native SIMD and generic
-  solvers. The internal eigensolver keeps its existing dispatch and fallback
+  solvers. Checked `f32`/`f64` calls can fall back to allocation-free
+  extended-exponent arithmetic for intermediates outside the native range;
+  other `RealField` types require inputs scaled for their own arithmetic.
+  The internal eigensolver keeps its existing dispatch and fallback
   behavior. [Issue #461](https://github.com/tensor4all/colmat-rs/issues/461).
 
 ## Pending: in-place reduction of a self-adjoint definite pair (#462)
