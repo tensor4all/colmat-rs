@@ -337,6 +337,33 @@ fn runtime_selected_lane() {
 		"Pfaffian runtime lane: {lane}; f64 lanes={real}; c64 lanes={complex}"
 	);
 	assert_eq!(real, if scalar { complex } else { 2 * complex });
+	#[cfg(target_arch = "x86_64")]
+	{
+		#[cfg(feature = "x86-v4")]
+		let has_v4 = pulp::x86::V4::is_available();
+		#[cfg(not(feature = "x86-v4"))]
+		let has_v4 = false;
+
+		if has_v4 {
+			assert_eq!(
+				(real, complex),
+				(8, 4),
+				"x86-v4 build with pulp V4 available should dispatch to V4, got {lane}"
+			);
+		} else if pulp::x86::V3::is_available() {
+			assert_eq!(
+				(real, complex),
+				(4, 2),
+				"CPU with pulp V3 available (without V4) should dispatch to V3, got {lane}"
+			);
+		} else {
+			assert_eq!(
+				(real, complex),
+				(1, 1),
+				"CPU without pulp V3/V4 should dispatch to scalar, got {lane}"
+			);
+		}
+	}
 }
 
 #[test]

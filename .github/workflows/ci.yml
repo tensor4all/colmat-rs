@@ -137,6 +137,12 @@ jobs:
       - run: cargo test --profile ci -p colmat --example gemm_microkernel -j8
       # t4a-private-gemm-x86#60: host-state and L3-domain preflight guards in llt_route_bench.
       - run: cargo test --profile ci -p colmat --features bench-internals --example llt_route_bench -j8
+      - name: Pfaffian AVX-512 dispatch
+        shell: bash
+        run: |
+          cargo test --profile ci -p colmat --features bench-internals --test pfaffian_dispatch_avx512 -- --nocapture | tee pfaffian-dispatch.log
+          # Reject an empty test binary (e.g. if built for a non-x86_64 target).
+          grep -q '^test result: ok\. 1 passed;' pfaffian-dispatch.log
       - run: bash scripts/test-gemm-microkernel-bench.sh target/ci/examples/gemm_microkernel
       - run: |
           for example in migration_overview migration_cpp migration_fortran migration_julia; do
