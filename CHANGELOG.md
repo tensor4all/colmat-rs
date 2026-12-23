@@ -13,6 +13,10 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Added
 
+- `linalg::gevd::self_adjoint_to_standard_in_place` (with
+  `self_adjoint_to_standard_in_place_scratch`) overwrites the lower triangle of a self-adjoint `A`
+  with that of `L^-1 A L^-H` without allocating (LAPACK `?sygst` / `?hegst`, `itype = 1`) (#462).
+  The generalized self-adjoint solvers do not use it yet.
 - `faer/examples/llt_route_bench.rs`: `route` and `check` now verify host state before running or
   emitting rows — refusing enabled CPU boost (`cpufreq/boost = 1` or `intel_pstate/no_turbo = 0`,
   failing closed when boost state is unreadable), non-`performance` scaling governors where

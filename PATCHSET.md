@@ -3,6 +3,15 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Pending: in-place reduction of a self-adjoint definite pair (#462)
+
+- **EXPERIMENT (not measured)**: `linalg::gevd::self_adjoint_to_standard_in_place` and its scratch
+  query port LAPACK `?sygst` / `?hegst` (`itype = 1`, lower): `L^-1 A L^-H` in place on one triangle,
+  for distributed generalized eigensolvers
+  ([#462](https://github.com/tensor4all/colmat-rs/issues/462)). `self_adjoint_generalized_eigen` and
+  `..._eigenvalues` keep the two-solve reduction; replacing it waits for a measurement. No speed
+  claim. [Record](docs/worklogs/2026-12-23-sygst-462.md).
+
 ## Pending: full-width cost gates and parallel partial reductions (#44, #43)
 
 - **EXPERIMENT (not measured)**: the x86 GEMM kernel gate charges the sections each route opens

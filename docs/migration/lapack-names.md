@@ -36,6 +36,7 @@ type, so one Rust function serves all four where the algorithm applies to comple
 | `?syev`, `?heev`, `?syevd`, `?heevd` | Symmetric eigenproblem | `MatRef::self_adjoint_eigen(side, par)`, `self_adjoint_eigenvalues` | `faer/src/linalg/solvers.rs:479`, `:545` |
 | `?syevr`, `?heevr` | Symmetric eigenproblem with a selected range | **No equivalent**: no range or Sturm-count interface | `docs/lapack-validation.md:46` |
 | `?sygv`, `?hegv` | Generalized symmetric eigenproblem | `MatRef::self_adjoint_generalized_eigen(b, par)` | `faer/src/linalg/solvers.rs:498` |
+| `?sygst`, `?hegst` (`itype = 1`) | Reduce a self-adjoint definite pair to standard form, `L^-1 A L^-H`, in place (lower triangle; `uplo = 'U'` through transposed views) | `linalg::gevd::self_adjoint_to_standard_in_place` | `faer/src/linalg/gevd/to_standard.rs:95` |
 | `?stebz`, `?stein` | Bisection / inverse iteration on a tridiagonal | **No equivalent** | — |
 | `?gesvd`, `?gesdd` | SVD | `MatRef::svd(par)`, `thin_svd`, or `svd` | `faer/src/linalg/solvers.rs:434`, `:442`, `faer/src/linalg/svd/mod.rs:741` |
 | `?bdsqr` | SVD of a bidiagonal matrix | `bidiagonal_svd` | `faer/src/linalg/svd/mod.rs:460` |
