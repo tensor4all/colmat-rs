@@ -2320,6 +2320,14 @@ mod gate_tests {
 		core::assert!(err <= 1e-9 * scale, "error {err}, scale {scale}");
 	}
 
+	#[test]
+	#[should_panic(expected = "non-finite difference")]
+	fn close_rejects_nan() {
+		let expected = Mat::<f64>::zeros(1, 1);
+		let actual = Mat::from_fn(1, 1, |_, _| f64::NAN);
+		close(expected.as_ref(), actual.as_ref());
+	}
+
 	fn apply<T: ComplexField<Real = f64>>(
 		m: usize,
 		n: usize,
