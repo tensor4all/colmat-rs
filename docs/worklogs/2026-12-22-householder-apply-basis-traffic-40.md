@@ -8,10 +8,19 @@
   instead pays one `N x K` partial of `V^H C` per task, summed before the triangular solve, and a
   `N x K` temporary that every task reads in the update.
 - **Chosen by shape, with one size floor.** Rows are split when the basis is at least 1 MiB, the
-  target has at least four rows per column, every row task holds the `N` rows of the unit triangle,
-  and the cost model says three sections pay. Otherwise the column split stays. The width is still
-  `cost::par_width_time_upto`'s choice for the column split. The floor's table is beside
-  `ROW_SPLIT_MIN_BASIS_BYTES`.
+  target has at least four rows per column, and the cost model says three sections pay. Otherwise
+  the column split stays. The width is still `cost::par_width_time_upto`'s choice for the column
+  split. The floor's table is beside `ROW_SPLIT_MIN_BASIS_BYTES`.
+- **Top-triangle slicing removes the `M / n_tasks >= N` fallback cliff (2026-12-23).** Initially
+  (#454) `split_rows` required `M / n_tasks >= N` so task 0 held the entire `N x N` unit-triangular
+  `essentials_top` block; at 32T/64T that sent `4096x256/256`, `4096x96/160` (64T), and `4032x64`
+  (64T) back to the column split. Any row slice `[lo, hi)` intersecting `0..N` now splits
+  `essentials_top` into its strictly lower rectangular subblock (`lo..top_end`, `0..lo`), its
+  unit-lower-triangular diagonal subblock (`lo..top_end`, `lo..top_end`), zeroed rows `top_end..N`
+  in the reduction partial, and any trailing `essentials_bot` rows `N..hi`. When `M / n_tasks >= N`,
+  the operations executed are identical to #454. The partial-sum rounding contract (row-split
+  results differ from the column split by rounding) is unchanged. Out of scope: wide/square
+  `M < 4K` targets and any packed-panel GEMM API across `t4a-private-gemm-x86`/`t4a-gemm`.
 - **Unlike the row split dropped on 2026-10-28**
   ([record](2026-10-28-householder-apply-dispatch-and-row-split.md)), both products are split by
   rows (that one split the reduction only, and capped the column split at four tasks), and the
