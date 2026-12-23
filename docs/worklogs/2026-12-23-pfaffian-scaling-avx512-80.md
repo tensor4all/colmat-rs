@@ -22,8 +22,9 @@
 - **The measurement harness is not part of this repository.** The timings below came from a
   scaling probe (CPU model, `nproc`, governor, boost, load average, observed frequency,
   `contended` / `contended+oversubscribed` labels per row, and same-process AVX-512 vs forced-AVX2
-  separation). It is reusable benchmark code and was removed from this change; its last version in
-  this PR's history is `faer/examples/pfaffian_scaling_probe.rs` at commit `0c13d126`.
+  separation). The reusable harness was dropped from this PR, not migrated; any follow-up belongs
+  in `faer-benchmark`. Its last version in this PR's history is
+  `faer/examples/pfaffian_scaling_probe.rs` at commit `0c13d126`.
 - **Contended host numbers are labeled `contended`, never presented as quiet-host acceptance.**
   This worker slot ran with `boost = 1` and concurrent host load (`load1m = 1.13..5.58`) on
   8 allowed CPUs (`4-11`) of a 12-core (SMT off) machine.
