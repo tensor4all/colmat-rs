@@ -70,8 +70,8 @@ pub fn self_adjoint_to_standard_in_place_scratch<T: ComplexField>(
 /// ```
 /// use colmat::dyn_stack::{MemBuffer, MemStack};
 /// use colmat::linalg::gevd::{
-/// 	self_adjoint_to_standard_in_place,
-/// 	self_adjoint_to_standard_in_place_scratch,
+///     self_adjoint_to_standard_in_place,
+///     self_adjoint_to_standard_in_place_scratch,
 /// };
 /// use colmat::{Par, mat};
 ///
@@ -80,13 +80,13 @@ pub fn self_adjoint_to_standard_in_place_scratch<T: ComplexField>(
 /// let l = mat![[2.0, 99.0], [1.0, 1.0]];
 ///
 /// let mut mem = MemBuffer::new(self_adjoint_to_standard_in_place_scratch::<
-/// 	f64,
+///     f64,
 /// >(2, Par::Seq.shape()));
 /// self_adjoint_to_standard_in_place(
-/// 	a.as_mut(),
-/// 	l.as_ref(),
-/// 	Par::Seq,
-/// 	MemStack::new(&mut mem),
+///     a.as_mut(),
+///     l.as_ref(),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
 /// );
 ///
 /// assert_eq!(a, mat![[1.0, 99.0], [2.0, 12.0]]);
