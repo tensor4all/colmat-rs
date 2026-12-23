@@ -1162,10 +1162,8 @@ fn apply_row_split<T: ComplexField>(
 	let req = temp_mat_scratch::<T>(rows, cols * n_tasks);
 	crate::linalg::matmul::with_thread_panel(req, |mem| {
 		let stack = MemStack::new(mem);
-		// SAFETY: each partial is written whole (`Accum::Replace` on active rows and `zero()` on
-		// rows strictly above the diagonal) by its row task before the reduction reads it
 		let (mut partials, _) =
-			unsafe { temp_mat_uninit::<T, _, _>(rows, cols * n_tasks, stack) };
+			temp_mat_zeroed::<T, _, _>(rows, cols * n_tasks, stack);
 		let mut partials = partials.as_mat_mut();
 		with_width(par, split_width, |mut par| {
 			// `partial_i = V_i^H matrix_i`
@@ -1229,11 +1227,7 @@ fn apply_row_split<T: ComplexField>(
 							one(),
 							inner.reborrow(),
 						);
-						if top_end < n {
-							part.rb_mut()
-								.subrows_mut(top_end, n - top_end)
-								.fill(zero());
-						}
+						// Rows `top_end..n` remain zero from `temp_mat_zeroed`.
 						if bot_len > 0 {
 							matmul_with_conj(
 								part,
