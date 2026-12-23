@@ -9,10 +9,9 @@ use common::*;
 
 fn reduce<T: ComplexField>(a: MatMut<'_, T>, l: MatRef<'_, T>, par: Par<'_>) {
 	// exactly the queried size
-	let mut mem = MemBuffer::new(self_adjoint_to_standard_in_place_scratch::<T>(
-		a.nrows(),
-		par.shape(),
-	));
+	let mut mem = MemBuffer::new(
+		self_adjoint_to_standard_in_place_scratch::<T>(a.nrows(), par.shape()),
+	);
 	self_adjoint_to_standard_in_place(a, l, par, MemStack::new(&mut mem));
 }
 
@@ -24,7 +23,8 @@ fn hand_computed_real() {
 	assert_eq!(a, mat![[1.0, 99.0], [2.0, 12.0]]);
 }
 
-/// `A = L C L^H` with `L = [[2, 0], [1 + i, 1]]`, `C = [[1, 2 - i], [2 + i, 3]]`
+/// `A = L C L^H` with `L = [[2, 0], [1 + i, 1]]`, `C = [[1, 2 - i], [2 + i,
+/// 3]]`
 #[test]
 fn hand_computed_complex() {
 	let c = c64::new;
@@ -99,12 +99,10 @@ macro_rules! suite {
 			fn two_solves(a: &Mat<T>, l: &Mat<T>) -> Mat<T> {
 				let mut c = a.clone();
 				l.as_ref().solve_lower_triangular_in_place(&mut c, Par::Seq);
-				l.as_ref()
-					.conjugate()
-					.solve_lower_triangular_in_place(
-						c.as_mut().transpose_mut(),
-						Par::Seq,
-					);
+				l.as_ref().conjugate().solve_lower_triangular_in_place(
+					c.as_mut().transpose_mut(),
+					Par::Seq,
+				);
 				c
 			}
 
@@ -217,8 +215,7 @@ macro_rules! suite {
 						)
 					};
 					reduce(view, l_nan.as_ref(), Par::Seq);
-					let out =
-						Mat::from_fn(n, n, |i, j| data[i * rs + j * cs]);
+					let out = Mat::from_fn(n, n, |i, j| data[i * rs + j * cs]);
 					check(&a, &l, out.as_ref());
 					for (idx, &x) in data.iter().enumerate() {
 						let (i, j) = (idx % cs, idx / cs);
@@ -273,17 +270,10 @@ macro_rules! suite {
 	};
 }
 
-suite!(
-	real32,
-	f32,
-	|r, _| r as f32,
-	|x| (x.to_bits() as u64, 0)
-);
+suite!(real32, f32, |r, _| r as f32, |x| (x.to_bits() as u64, 0));
 suite!(real64, f64, |r, _| r, |x| (x.to_bits(), 0));
-suite!(
-	cplx32,
-	c32,
-	|r, i| c32::new(r as f32, i as f32),
-	|x| (x.re.to_bits() as u64, x.im.to_bits() as u64)
-);
+suite!(cplx32, c32, |r, i| c32::new(r as f32, i as f32), |x| (
+	x.re.to_bits() as u64,
+	x.im.to_bits() as u64
+));
 suite!(cplx64, c64, c64::new, |x| (x.re.to_bits(), x.im.to_bits()));

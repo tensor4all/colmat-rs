@@ -55,10 +55,9 @@ static GLOBAL: Counting = Counting;
 fn allocations<T: ComplexField>(n: usize) -> usize {
 	let mut a = Mat::<T>::identity(n, n);
 	let l = Mat::<T>::identity(n, n);
-	let mut mem = MemBuffer::new(self_adjoint_to_standard_in_place_scratch::<T>(
-		n,
-		Par::Seq.shape(),
-	));
+	let mut mem = MemBuffer::new(
+		self_adjoint_to_standard_in_place_scratch::<T>(n, Par::Seq.shape()),
+	);
 	let mut run = || {
 		self_adjoint_to_standard_in_place(
 			a.as_mut(),

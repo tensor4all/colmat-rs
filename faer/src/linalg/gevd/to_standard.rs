@@ -1,17 +1,19 @@
+// Adapted from LAPACK 3.12.1,
+// https://github.com/Reference-LAPACK/lapack/tree/v3.12.1,
+// SRC/{dsygst,zhegst,dsygs2,zhegs2}.f, ITYPE = 1, UPLO = 'L'. One generic
+// routine for real and complex scalars; the diagonal is divided by the pivot
+// twice instead of by its square; ?SYMM / ?HEMM is a general product with the
+// diagonal block mirrored into scratch; ?SYR2K / ?HER2K is two
+// triangular-destination products; the unblocked vector operations use `zip!`
+// and the library triangular solve; ILAENV's block size 64 is a constant.
+// Copyright (c) 1992-2025 The University of Tennessee and The University
+// of Tennessee Research Foundation. All rights reserved.
+// Copyright (c) 2000-2025 The University of California Berkeley.
+// Copyright (c) 2006-2025 The University of Colorado Denver.
+// SPDX-License-Identifier: BSD-3-Clause
+// See COPYING.LAPACK.BSD.
+
 //! Reduction of a self-adjoint definite pair to standard form, in place.
-//!
-//! Provenance: the algorithm follows Reference LAPACK v3.12.1,
-//! `SRC/dsygst.f` and `SRC/zhegst.f` (blocked) and `SRC/dsygs2.f` and
-//! `SRC/zhegs2.f` (unblocked), `ITYPE = 1`, `UPLO = 'L'`:
-//! <https://github.com/Reference-LAPACK/lapack/tree/v3.12.1/SRC>.
-//! Modified BSD license, see `faer/COPYING.LAPACK.BSD`.
-//!
-//! Material changes: one generic routine for real and complex scalars; the
-//! diagonal is divided by the pivot twice instead of by its square; `?symm` /
-//! `?hemm` is a general product with the self-adjoint diagonal block mirrored
-//! into scratch; `?syr2k` / `?her2k` is two triangular-destination products;
-//! the vector operations of the unblocked step are written with `zip!` and the
-//! library triangular solve; the block size is the constant [`BLOCK_SIZE`].
 
 use crate::assert;
 use crate::internal_prelude::*;
@@ -77,9 +79,9 @@ pub fn self_adjoint_to_standard_in_place_scratch<T: ComplexField>(
 /// let mut a = mat![[4.0, 99.0], [6.0, 17.0]];
 /// let l = mat![[2.0, 99.0], [1.0, 1.0]];
 ///
-/// let mut mem = MemBuffer::new(
-/// 	self_adjoint_to_standard_in_place_scratch::<f64>(2, Par::Seq.shape()),
-/// );
+/// let mut mem = MemBuffer::new(self_adjoint_to_standard_in_place_scratch::<
+/// 	f64,
+/// >(2, Par::Seq.shape()));
 /// self_adjoint_to_standard_in_place(
 /// 	a.as_mut(),
 /// 	l.as_ref(),
@@ -123,10 +125,7 @@ fn blocked<T: ComplexField>(
 	while k0 < n {
 		let bs = Ord::min(block_size, n - k0);
 		let k = k0 + bs;
-		unblocked(
-			a.rb_mut().get_mut(k0..k, k0..k),
-			l.get(k0..k, k0..k),
-		);
+		unblocked(a.rb_mut().get_mut(k0..k, k0..k), l.get(k0..k, k0..k));
 		if k == n {
 			break;
 		}
