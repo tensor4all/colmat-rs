@@ -34,6 +34,7 @@ type, so one Rust function serves all four where the algorithm applies to comple
 | `?gehrd` | Hessenberg reduction | `hessenberg_in_place` | `faer/src/linalg/evd/hessenberg.rs:567` |
 | `?gebal` | Balancing | `balance_in_place`, `balance_eigenvectors_in_place` | `faer/src/linalg/evd/balance.rs:86`, `:245` |
 | `?syev`, `?heev`, `?syevd`, `?heevd` | Symmetric eigenproblem | `MatRef::self_adjoint_eigen(side, par)`, `self_adjoint_eigenvalues` | `faer/src/linalg/solvers.rs:479`, `:545` |
+| `?laed4` | Secular equation root for a positive rank-one update | `colmat::linalg::evd::secular::{secular_root, secular_roots}`; returns `(shift, mu)` instead of LAPACK's `DELTA` | `faer/src/linalg/evd/tridiag_evd/secular.rs` |
 | `?syevr`, `?heevr` | Symmetric eigenproblem with a selected range | **No equivalent**: no range or Sturm-count interface | `docs/lapack-validation.md:46` |
 | `?sygv`, `?hegv` | Generalized symmetric eigenproblem | `MatRef::self_adjoint_generalized_eigen(b, par)` | `faer/src/linalg/solvers.rs:498` |
 | `?stebz`, `?stein` | Bisection / inverse iteration on a tridiagonal | **No equivalent** | — |

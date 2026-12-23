@@ -18,6 +18,10 @@ pub mod hessenberg;
 #[doc(hidden)]
 pub mod schur;
 pub(crate) mod sylvester;
+/// Secular equation roots for a positive rank-one update of a diagonal matrix.
+pub mod secular {
+	pub use super::tridiag_evd::secular::{secular_root, secular_roots};
+}
 /// self-adjoint tridiagonalization
 pub mod tridiag;
 pub(crate) mod tridiag_evd;

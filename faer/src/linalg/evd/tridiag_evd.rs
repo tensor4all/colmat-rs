@@ -1,6 +1,6 @@
 use super::EvdError;
 mod repair;
-mod secular;
+pub(super) mod secular;
 use crate::internal_prelude::*;
 use crate::perm::swap_cols_idx;
 use crate::utils::thread::join_raw;
@@ -723,7 +723,7 @@ fn secular_width<T: RealField>(par: &Par, k: usize) -> usize {
 /// `d[n - 1]` for the last one, as `(shift, mu)` with the root equal to `shift + mu`. Reads only
 /// `d`, `z` and `rho`, so every root is independent of every other.
 #[inline(always)]
-fn secular_root<T: RealField>(
+fn secular_root<T: RealField, const SHIFT_LAST: bool>(
 	i: usize,
 	d: ColRef<'_, T, usize, ContiguousFwd>,
 	z: ColRef<'_, T, usize, ContiguousFwd>,
@@ -731,22 +731,42 @@ fn secular_root<T: RealField>(
 	rho_recip: &T,
 	n: usize,
 ) -> (T, T) {
-	let left = d[i].copy();
 	let last = i == n - 1;
+	let shifted = SHIFT_LAST && last;
+	if shifted && n == 1 {
+		return (d[0].copy(), (rho * &z[0]) * &z[0]);
+	}
+	let left = if shifted { zero() } else { d[i].copy() };
 	let right = if last {
-		&d[i] + rho * z.squared_norm_l2()
+		&left + rho * z.squared_norm_l2()
 	} else {
 		d[i + 1].copy()
 	};
 	let d = d.subrows(0, n);
 	let z = z.subrows(0, n);
-	secular_eq_root_finder(
-		&|shift, mu| secular_eq(shift, mu, d, z, rho_recip.copy()),
-		&|shift, mu| batch_secular_eq(shift, mu, d, z, rho_recip.copy()),
+	// For the public last root, keep the bound separate from the last pole.
+	let (shift, mu) = secular_eq_root_finder(
+		&|shift, mu| {
+			if shifted {
+				secular_eq(d[i].copy(), shift + mu, d, z, rho_recip.copy())
+			} else {
+				secular_eq(shift, mu, d, z, rho_recip.copy())
+			}
+		},
+		&|shift, mu| {
+			if shifted {
+				let shifts = [(); 4].map(|_| d[i].copy());
+				let offsets = core::array::from_fn(|j| &shift[j] + &mu[j]);
+				batch_secular_eq(&shifts, &offsets, d, z, rho_recip.copy())
+			} else {
+				batch_secular_eq(shift, mu, d, z, rho_recip.copy())
+			}
+		},
 		left,
 		right,
 		last,
-	)
+	);
+	(if shifted { d[i].copy() } else { shift }, mu)
 }
 
 /// Solves the `non_deflated` roots of the secular equation into `(shifts, mus)` and writes the
@@ -823,7 +843,8 @@ fn compute_eigenvalues<T: RealField>(
 		let rho_recip = &rho.recip();
 		if width < 2 {
 			for i in 0..n {
-				let (shift, mu) = secular_root(i, d, z, rho, rho_recip, n);
+				let (shift, mu) =
+					secular_root::<T, false>(i, d, z, rho, rho_recip, n);
 				shifts[i] = shift;
 				mus[i] = mu;
 			}
@@ -841,8 +862,9 @@ fn compute_eigenvalues<T: RealField>(
 							.zip(shifts.par_iter_mut())
 							.enumerate(),
 						|(i, (mu, shift))| {
-							let (s, m) =
-								secular_root(i, d, z, rho, rho_recip, n);
+							let (s, m) = secular_root::<T, false>(
+								i, d, z, rho, rho_recip, n,
+							);
 							*shift = s;
 							*mu = m;
 						},

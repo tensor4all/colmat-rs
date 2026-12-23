@@ -10,6 +10,7 @@
 //! counts (`split_roots_are_bitwise_identical_at_every_width`).
 
 use crate::internal_prelude::*;
+use core::assert;
 
 const MAX_ITERS: usize = 128;
 
@@ -169,7 +170,7 @@ fn eval_range_f32<S: pulp::Simd>(
 }
 
 #[inline(always)]
-fn secular_root_interior_f64<S: pulp::Simd>(
+fn secular_root_interior_f64<S: pulp::Simd, const CHECKED: bool>(
 	simd: S,
 	i: usize,
 	d: &[f64],
@@ -304,11 +305,12 @@ fn secular_root_interior_f64<S: pulp::Simd>(
 	}
 
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
+	assert!(!CHECKED, "secular root did not converge");
 	(shift, if near_left { mid } else { -mid })
 }
 
 #[inline(always)]
-fn secular_root_last_f64<S: pulp::Simd>(
+fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 	simd: S,
 	d: &[f64],
 	z: &[f64],
@@ -428,11 +430,12 @@ fn secular_root_last_f64<S: pulp::Simd>(
 	}
 
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
+	assert!(!CHECKED, "secular root did not converge");
 	(shift, mid)
 }
 
 #[inline(always)]
-fn secular_root_interior_f32<S: pulp::Simd>(
+fn secular_root_interior_f32<S: pulp::Simd, const CHECKED: bool>(
 	simd: S,
 	i: usize,
 	d: &[f32],
@@ -570,11 +573,12 @@ fn secular_root_interior_f32<S: pulp::Simd>(
 	}
 
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
+	assert!(!CHECKED, "secular root did not converge");
 	(shift, if near_left { mid } else { -mid })
 }
 
 #[inline(always)]
-fn secular_root_last_f32<S: pulp::Simd>(
+fn secular_root_last_f32<S: pulp::Simd, const CHECKED: bool>(
 	simd: S,
 	d: &[f32],
 	z: &[f32],
@@ -701,10 +705,11 @@ fn secular_root_last_f32<S: pulp::Simd>(
 	}
 
 	let mid = if lo > 0.0 { lo + 0.5 * (hi - lo) } else { tau };
+	assert!(!CHECKED, "secular root did not converge");
 	(shift, mid)
 }
 
-fn solve_range_f64(
+fn solve_range_f64<const CHECKED: bool>(
 	start: usize,
 	mus: &mut [f64],
 	shifts: &mut [f64],
@@ -713,7 +718,7 @@ fn solve_range_f64(
 	rho: f64,
 	rho_recip: f64,
 ) {
-	struct Impl<'a> {
+	struct Impl<'a, const CHECKED: bool> {
 		start: usize,
 		mus: &'a mut [f64],
 		shifts: &'a mut [f64],
@@ -722,7 +727,7 @@ fn solve_range_f64(
 		rho: f64,
 		rho_recip: f64,
 	}
-	impl pulp::WithSimd for Impl<'_> {
+	impl<const CHECKED: bool> pulp::WithSimd for Impl<'_, CHECKED> {
 		type Output = ();
 
 		#[inline(always)]
@@ -742,16 +747,20 @@ fn solve_range_f64(
 			{
 				let i = start + offset;
 				let (s, m) = if i + 1 == n {
-					secular_root_last_f64(simd, d, z, rho, rho_recip)
+					secular_root_last_f64::<S, CHECKED>(
+						simd, d, z, rho, rho_recip,
+					)
 				} else {
-					secular_root_interior_f64(simd, i, d, z, rho_recip)
+					secular_root_interior_f64::<S, CHECKED>(
+						simd, i, d, z, rho_recip,
+					)
 				};
 				*shift = s;
 				*mu = m;
 			}
 		}
 	}
-	<f64 as ComplexField>::Arch::default().dispatch(Impl {
+	<f64 as ComplexField>::Arch::default().dispatch(Impl::<CHECKED> {
 		start,
 		mus,
 		shifts,
@@ -762,7 +771,7 @@ fn solve_range_f64(
 	});
 }
 
-fn solve_range_f32(
+fn solve_range_f32<const CHECKED: bool>(
 	start: usize,
 	mus: &mut [f32],
 	shifts: &mut [f32],
@@ -771,7 +780,7 @@ fn solve_range_f32(
 	rho: f64,
 	rho_recip: f64,
 ) {
-	struct Impl<'a> {
+	struct Impl<'a, const CHECKED: bool> {
 		start: usize,
 		mus: &'a mut [f32],
 		shifts: &'a mut [f32],
@@ -780,7 +789,7 @@ fn solve_range_f32(
 		rho: f64,
 		rho_recip: f64,
 	}
-	impl pulp::WithSimd for Impl<'_> {
+	impl<const CHECKED: bool> pulp::WithSimd for Impl<'_, CHECKED> {
 		type Output = ();
 
 		#[inline(always)]
@@ -800,16 +809,20 @@ fn solve_range_f32(
 			{
 				let i = start + offset;
 				let (s, m) = if i + 1 == n {
-					secular_root_last_f32(simd, d, z, rho, rho_recip)
+					secular_root_last_f32::<S, CHECKED>(
+						simd, d, z, rho, rho_recip,
+					)
 				} else {
-					secular_root_interior_f32(simd, i, d, z, rho_recip)
+					secular_root_interior_f32::<S, CHECKED>(
+						simd, i, d, z, rho_recip,
+					)
 				};
 				*shift = s;
 				*mu = m;
 			}
 		}
 	}
-	<f32 as ComplexField>::Arch::default().dispatch(Impl {
+	<f32 as ComplexField>::Arch::default().dispatch(Impl::<CHECKED> {
 		start,
 		mus,
 		shifts,
@@ -835,7 +848,7 @@ pub(super) fn compute_eigenvalues_f64(
 	}
 	let rho_recip = rho.recip();
 	if width < 2 {
-		solve_range_f64(0, mus, shifts, d, z, rho, rho_recip);
+		solve_range_f64::<false>(0, mus, shifts, d, z, rho, rho_recip);
 		return;
 	}
 	#[cfg(feature = "rayon")]
@@ -850,7 +863,7 @@ pub(super) fn compute_eigenvalues_f64(
 					.zip(shifts.par_chunks_mut(chunk_size))
 					.enumerate(),
 				|(chunk_idx, (mus_chunk, shifts_chunk))| {
-					solve_range_f64(
+					solve_range_f64::<false>(
 						chunk_idx * chunk_size,
 						mus_chunk,
 						shifts_chunk,
@@ -886,7 +899,7 @@ pub(super) fn compute_eigenvalues_f32(
 	let rho_f64 = rho as f64;
 	let rho_recip = rho_f64.recip();
 	if width < 2 {
-		solve_range_f32(0, mus, shifts, d, z, rho_f64, rho_recip);
+		solve_range_f32::<false>(0, mus, shifts, d, z, rho_f64, rho_recip);
 		return;
 	}
 	#[cfg(feature = "rayon")]
@@ -901,7 +914,7 @@ pub(super) fn compute_eigenvalues_f32(
 					.zip(shifts.par_chunks_mut(chunk_size))
 					.enumerate(),
 				|(chunk_idx, (mus_chunk, shifts_chunk))| {
-					solve_range_f32(
+					solve_range_f32::<false>(
 						chunk_idx * chunk_size,
 						mus_chunk,
 						shifts_chunk,
@@ -919,6 +932,195 @@ pub(super) fn compute_eigenvalues_f32(
 		let _ = par;
 		unreachable!("a width of two or more needs a team");
 	}
+}
+
+/// Computes root `i` of `1/rho + sum_k z[k]^2 / (d[k] - lambda) = 0`.
+///
+/// Returns `(shift, mu)` with `lambda = shift + mu`. Use
+/// `(d[k] - shift) - mu` to compute the distance to a pole without rounding
+/// `lambda` first. Roots are indexed from zero in increasing order: root `i`
+/// is between `d[i]` and `d[i + 1]`, or above `d[i]` for the last root.
+/// Unlike LAPACK `?laed4`, these are the outputs even for sizes one and two.
+///
+/// The poles must be strictly increasing, the weights must be nonzero, and
+/// `rho` must be positive. All inputs must be finite. The weights need not be
+/// normalized. The caller must deflate repeated poles and zero weights.
+///
+/// This function can be called from worker threads without scratch or allocation
+/// by the solver. Its result is bitwise identical to the corresponding entry
+/// from [`secular_roots`], independent of range and team size.
+///
+/// # Panics
+///
+/// Panics if the lengths differ, `i` is out of range, the views do not have
+/// unit forward stride, or the input violates the conditions above. Panics if
+/// a native solve exhausts its iterations or the result has no finite, nonzero
+/// correction. Inputs must be scaled so the solver's intermediate arithmetic
+/// does not overflow or underflow.
+///
+/// # Example
+///
+/// ```
+/// use colmat::{ColRef, linalg::evd::secular::secular_root};
+/// let d = ColRef::from_slice(&[3.0_f64]);
+/// let z = ColRef::from_slice(&[2.0_f64]);
+/// let (shift, mu) = secular_root(0, d, z, 0.5);
+/// assert_eq!((shift, mu), (3.0, 2.0));
+/// ```
+#[track_caller]
+pub fn secular_root<T: RealField>(
+	i: usize,
+	d: ColRef<'_, T>,
+	z: ColRef<'_, T>,
+	rho: T,
+) -> (T, T) {
+	let mut shift = zero();
+	let mut mu = zero();
+	secular_roots(
+		i,
+		ColMut::from_slice_mut(core::slice::from_mut(&mut shift)),
+		ColMut::from_slice_mut(core::slice::from_mut(&mut mu)),
+		d,
+		z,
+		rho,
+		Par::Seq,
+	);
+	(shift, mu)
+}
+
+/// Computes roots `first .. first + mus.nrows()` into `shifts` and `mus`.
+///
+/// See [`secular_root`] for the equation, input conditions and the meaning of
+/// each `(shift, mu)` pair. All views must have unit forward stride. An empty
+/// range is allowed, including one starting at `d.nrows()`.
+///
+/// # Panics
+///
+/// Panics on mismatched input or output lengths, an out-of-range interval,
+/// or the invalid inputs and numerical failures listed in [`secular_root`].
+/// On numerical failure the outputs may be partially written.
+#[track_caller]
+pub fn secular_roots<T: RealField>(
+	first: usize,
+	shifts: ColMut<'_, T>,
+	mus: ColMut<'_, T>,
+	d: ColRef<'_, T>,
+	z: ColRef<'_, T>,
+	rho: T,
+	par: Par<'_>,
+) {
+	let n = d.nrows();
+	let count = mus.nrows();
+	assert_eq!(z.nrows(), n);
+	assert_eq!(shifts.nrows(), count);
+	assert!(first <= n && count <= n - first);
+	let d = d
+		.try_as_col_major()
+		.expect("d must have unit forward stride");
+	let z = z
+		.try_as_col_major()
+		.expect("z must have unit forward stride");
+	let shifts = shifts
+		.try_as_col_major_mut()
+		.expect("shifts must have unit forward stride")
+		.as_slice_mut();
+	let mus = mus
+		.try_as_col_major_mut()
+		.expect("mus must have unit forward stride")
+		.as_slice_mut();
+	assert!(
+		is_finite(&rho) && rho > zero(),
+		"rho must be finite and positive"
+	);
+	assert!(
+		d.as_slice().iter().all(is_finite)
+			&& d.as_slice().windows(2).all(|p| p[0] < p[1]),
+		"poles must be finite and strictly increasing"
+	);
+	assert!(
+		z.as_slice().iter().all(|w| is_finite(w) && *w != zero()),
+		"weights must be finite and nonzero"
+	);
+	if count == 0 {
+		return;
+	}
+
+	let solve = |start, shifts: &mut [T], mus: &mut [T]| {
+		if const { T::IS_NATIVE_F64 } {
+			// SAFETY: the native type flag guarantees each T is f64.
+			unsafe {
+				let rho: f64 = crate::hacks::coerce(rho.copy());
+				solve_range_f64::<true>(
+					start,
+					crate::hacks::coerce(&mut *mus),
+					crate::hacks::coerce(&mut *shifts),
+					crate::hacks::coerce(d.as_slice()),
+					crate::hacks::coerce(z.as_slice()),
+					rho,
+					rho.recip(),
+				);
+			}
+		} else if const { T::IS_NATIVE_F32 } {
+			// SAFETY: the native type flag guarantees each T is f32.
+			unsafe {
+				let rho: f32 = crate::hacks::coerce(rho.copy());
+				let rho = rho as f64;
+				solve_range_f32::<true>(
+					start,
+					crate::hacks::coerce(&mut *mus),
+					crate::hacks::coerce(&mut *shifts),
+					crate::hacks::coerce(d.as_slice()),
+					crate::hacks::coerce(z.as_slice()),
+					rho,
+					rho.recip(),
+				);
+			}
+		} else {
+			let rho_recip = rho.recip();
+			for (offset, (shift, mu)) in
+				shifts.iter_mut().zip(mus.iter_mut()).enumerate()
+			{
+				(*shift, *mu) = super::secular_root::<T, true>(
+					start + offset,
+					d,
+					z,
+					&rho,
+					&rho_recip,
+					n,
+				);
+			}
+		}
+		assert!(
+			shifts.iter().all(is_finite)
+				&& mus.iter().all(|m| is_finite(m) && *m != zero()),
+			"secular root correction is not representable"
+		);
+	};
+	#[cfg(feature = "rayon")]
+	{
+		use rayon::prelude::*;
+		let width = par.degree().min(count);
+		if width > 1 {
+			let chunk_size = count.div_ceil(width);
+			crate::utils::thread::with_width(par, width, |par| {
+				crate::utils::thread::for_each(
+					par,
+					width,
+					shifts
+						.par_chunks_mut(chunk_size)
+						.zip(mus.par_chunks_mut(chunk_size))
+						.enumerate(),
+					|(chunk, (shifts, mus))| {
+						solve(first + chunk * chunk_size, shifts, mus)
+					},
+				);
+			});
+			return;
+		}
+	}
+	#[cfg(not(feature = "rayon"))]
+	let _ = par;
+	solve(first, shifts, mus);
 }
 
 #[cfg(test)]

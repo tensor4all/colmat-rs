@@ -3,6 +3,13 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Public secular equation roots (#461)
+
+- **API**: `linalg::evd::secular` exposes individual roots and ranges as
+  compensated `(shift, mu)` pairs, reusing the native SIMD and generic
+  solvers. The internal eigensolver keeps its existing dispatch and fallback
+  behavior. [Issue #461](https://github.com/tensor4all/colmat-rs/issues/461).
+
 ## Pending: full-width cost gates and parallel partial reductions (#44, #43)
 
 - **EXPERIMENT (not measured)**: the x86 GEMM kernel gate charges the sections each route opens
