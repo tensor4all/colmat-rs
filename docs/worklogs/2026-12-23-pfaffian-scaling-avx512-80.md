@@ -110,15 +110,15 @@ Fixed seeded matrices, `Par::Seq` and held `Par::Team` at `1, 2, 4, 8, 16, 32` t
 
 Two runs of the default build are summarized to show the effect of concurrent host load:
 - **Run A** (steady host load `load1m = 2.33–3.29`, active core max frequency `3286–3326 MHz`):
-  monotonic scaling through `Team8` for `n >= 128` (`f64`) and all tested `c64` sizes (`f64`:
+  median time decreased from `Team1` through `Team8` for `n >= 128` (`f64`) and all tested `c64` sizes (`f64`:
   1.17x at `Team4` / 1.15x at `Team8` for `n=64`, 1.59x at `n=128`, 2.57x at `n=256`, 3.69x at
   `n=512`, **6.41x** at `n=1024`; `c64`: 1.23x at `n=64`, 1.70x at `n=128`, 2.74x at `n=256`,
   **4.03x** at `n=512`, **6.30x** at `n=1024`), then degradation under oversubscription at `16`
   and `32` threads.
 - **Run B** (rising host load `load1m = 1.13 -> 4.55` during the run, active core max frequency
-  `3292–3327 MHz`): spinning barriers at `Team8` suffered preemption jitter whenever external load
-  occupied CPUs `4-11` (`f64 n=1024 Team8`: 15.24 ms vs 5.33 ms in Run A; `c64 n=1024 Team8`:
-  23.97 ms vs 13.68 ms in Run A).
+  `3292–3327 MHz`): `Team8` slowed under external load on CPUs `4-11`, consistent with
+  preemption at spinning barriers (`f64 n=1024 Team8`: 15.24 ms vs 5.3348 ms in Run A;
+  `c64 n=1024 Team8`: 23.97 ms vs 13.6771 ms in Run A).
 
 **Run A median times (ms, `speedup vs Seq`, all rows `contended`; `16`/`32` `contended+oversubscribed`):**
 
