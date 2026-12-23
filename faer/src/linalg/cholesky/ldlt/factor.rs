@@ -1633,56 +1633,115 @@ mod llt_layout_tests {
 		}
 	}
 
+	/// Asserts that every entry of a packed lower-triangular `n x n` factor (raw `(re, im)` `f64`
+	/// bit pairs in column order) is finite.
+	fn assert_finite_lower(n: usize, factor: &[(u64, u64)], label: &str) {
+		let expected = n * (n + 1) / 2;
+		assert!(
+			factor.len() == expected,
+			"lower_diff_ratio: {label} factor length mismatch (n={n}, len={}, expected={expected})",
+			factor.len()
+		);
+		let mut idx = 0usize;
+		for j in 0..n {
+			for i in j..n {
+				let (re, im) = (
+					f64::from_bits(factor[idx].0),
+					f64::from_bits(factor[idx].1),
+				);
+				assert!(
+					re.is_finite() && im.is_finite(),
+					"lower_diff_ratio: {label} factor must be finite at ({i}, {j}): ({re}, {im})"
+				);
+				idx += 1;
+			}
+		}
+	}
+
+	/// 1-norm relative difference `||got - want||_1 / (||want||_1 * n * eps)` over the lower
+	/// triangle of two `n x n` factors encoded as raw `(re, im)` `f64` bit pairs in column order.
+	///
+	/// Asserts that every entry of both factors is finite, that each column norm is finite, and
+	/// that the denominator `||want||_1 * n * eps` is finite and strictly positive before dividing,
+	/// so `f64::max` cannot silently discard a `NaN` column sum.
+	fn lower_diff_ratio(
+		n: usize,
+		got: &[(u64, u64)],
+		want: &[(u64, u64)],
+	) -> f64 {
+		assert_finite_lower(n, got, "got");
+		assert_finite_lower(n, want, "want");
+		let mut idx = 0usize;
+		let mut diff_norm1 = 0.0f64;
+		let mut want_norm1 = 0.0f64;
+		for j in 0..n {
+			let mut col_diff = 0.0f64;
+			let mut col_want = 0.0f64;
+			for _ in j..n {
+				let (gr, gi) =
+					(f64::from_bits(got[idx].0), f64::from_bits(got[idx].1));
+				let (wr, wi) =
+					(f64::from_bits(want[idx].0), f64::from_bits(want[idx].1));
+				col_diff += libm::hypot(gr - wr, gi - wi);
+				col_want += libm::hypot(wr, wi);
+				idx += 1;
+			}
+			assert!(
+				col_diff.is_finite(),
+				"lower_diff_ratio: difference column norm must be finite at col {j}: {col_diff}"
+			);
+			assert!(
+				col_want.is_finite(),
+				"lower_diff_ratio: reference column norm must be finite at col {j}: {col_want}"
+			);
+			diff_norm1 = diff_norm1.max(col_diff);
+			want_norm1 = want_norm1.max(col_want);
+		}
+		let denom = want_norm1 * (n as f64) * f64::EPSILON;
+		assert!(
+			denom.is_finite() && denom > 0.0,
+			"lower_diff_ratio: denominator must be finite and positive (n={n}, want_norm1={want_norm1}, denom={denom})"
+		);
+		let ratio = diff_norm1 / denom;
+		assert!(
+			ratio.is_finite(),
+			"lower_diff_ratio: ratio must be finite (diff_norm1={diff_norm1}, denom={denom}, ratio={ratio})"
+		);
+		ratio
+	}
+
 	/// The default LLT on a team against `Par::Seq`, column-major and row-major, at sizes around
 	/// the 32-wide leaf and the 64-wide block.
 	///
-	/// At every fixed team width, repeating the call reproduces the exact same bits
-	/// (`docs/reproducibility.md`, #150). Against `Par::Seq`, `f64` matches bit for bit on every
-	/// target, and `c64` matches bit for bit everywhere except `aarch64` Apple Silicon. On Apple
-	/// Silicon with SME (`gemm/apple-sme`), `t4a-gemm-c64` routes each sequential GEMM call
-	/// through `sme_thresholds::C64` (`m * n >= 2048`, `k >= 64`, `m * n * k >= 131_072`):
+	/// On Apple Silicon with SME (`gemm/apple-sme`), `t4a-gemm-c64` routes each sequential GEMM
+	/// call through `sme_thresholds::C64` (`m * n >= 2048`, `k >= 64`, `m * n * k >= 131_072`):
 	/// at `n = 257` the `193 x 193 x 64` Hermitian trailing update `A11 -= A10 * A10^H`
 	/// (`conj_rhs = true`) is partitioned differently by `Par::Seq` (`mat_x_mat_into_lower_rec`)
-	/// and `Par::Team` (`mat_x_mat_into_lower_by_area`), so the same entries cross the SME gate
-	/// in opposite directions. For `conj_rhs = true`, `neonfcma::c64` (`fcmla` 0 then 270)
-	/// accumulates `Im += Li * Rr` before `Im += Lr * (-Ri)` while `sme::c64` (`fmopa`) accumulates
-	/// `Im += Lr * (-Ri)` before `Im += Li * Rr`, differing by rounding in the imaginary part
-	/// (observed on Apple M5 Max: `||L_team - L_seq||_1 / (||L_seq||_1 * n * eps) <= 1.2e-4`).
-	/// Bit identity across thread counts is not promised (#150); on `aarch64` Apple, `c64` checks
-	/// fixed-width bitwise repeatability and the 1-norm difference-ratio bound `< 1.0` against
-	/// `Par::Seq`.
+	/// and `Par::Team` (`mat_x_mat_into_lower_by_area`), so some tiles select different kernels
+	/// (SME vs NEON FCMA). For `conj_rhs = true`, `neonfcma::c64` (`fcmla` 0 then 270)
+	/// accumulates `Im += Li * Rr` before `Im += Lr * (-Ri)` while `sme::c64` (`fmopa`)
+	/// accumulates `Im += Lr * (-Ri)` before `Im += Li * Rr`, differing by rounding in the
+	/// imaginary part (observed on Apple M5 Max: `||L_team - L_seq||_1 / (||L_seq||_1 * n * eps)
+	/// <= 1.2e-4`).
+	///
+	/// What this test checks:
+	/// - On every target and dtype (`f64` and `c64`): all lower-triangular factor entries are
+	///   finite, and repeating a call at a fixed team width reproduces the exact same bits
+	///   (`docs/reproducibility.md`, #150).
+	/// - For `f64` on every target, and for `c64` off `aarch64` Apple Silicon: bit-for-bit
+	///   equality against `Par::Seq`.
+	/// - For `c64` on `aarch64` Apple Silicon: finite factors, finite positive denominator, and
+	///   `||L_team - L_seq||_1 / (||L_seq||_1 * n * eps) < 1.0` against `Par::Seq` (relative
+	///   1-norm difference below `n * eps`, about `5.7e-14` at `n = 257`).
+	///
+	/// What this test does not check:
+	/// - Bit-for-bit equality across different team widths or against `Par::Seq` for `c64` on
+	///   `aarch64` Apple Silicon (cross-width bit identity is not promised, #150).
+	/// - Runtime SME hardware detection: the `c64` relaxation is compile-time gated on
+	///   `cfg(all(target_arch = "aarch64", target_vendor = "apple"))`, so non-SME Apple Silicon
+	///   also uses the 1-norm bound rather than cross-width bit identity for `c64`.
 	#[test]
 	fn llt_team_matches_sequential_bits() {
-		fn lower_diff_ratio(
-			n: usize,
-			got: &[(u64, u64)],
-			want: &[(u64, u64)],
-		) -> f64 {
-			let mut idx = 0usize;
-			let mut diff_norm1 = 0.0f64;
-			let mut want_norm1 = 0.0f64;
-			for j in 0..n {
-				let mut col_diff = 0.0f64;
-				let mut col_want = 0.0f64;
-				for _ in j..n {
-					let (gr, gi) = (
-						f64::from_bits(got[idx].0),
-						f64::from_bits(got[idx].1),
-					);
-					let (wr, wi) = (
-						f64::from_bits(want[idx].0),
-						f64::from_bits(want[idx].1),
-					);
-					col_diff += libm::hypot(gr - wr, gi - wi);
-					col_want += libm::hypot(wr, wi);
-					idx += 1;
-				}
-				diff_norm1 = diff_norm1.max(col_diff);
-				want_norm1 = want_norm1.max(col_want);
-			}
-			diff_norm1 / (want_norm1 * (n as f64) * f64::EPSILON)
-		}
-
 		fn run<T: ComplexField>(
 			from: impl Fn(f64, f64) -> T + Copy,
 			bits: impl Fn(&T) -> (u64, u64) + Copy,
@@ -1692,6 +1751,7 @@ mod llt_layout_tests {
 				let A = hpd::<T>(n, from);
 				for row_major in [false, true] {
 					let want = llt_bits(&A, row_major, Par::Seq, &bits);
+					assert_finite_lower(n, &want, "want");
 					for width in [2usize, 3, 8] {
 						crate::team::with_team(width, |mut par| {
 							let got =
@@ -1725,6 +1785,80 @@ mod llt_layout_tests {
 			|x| (x.re.to_bits(), x.im.to_bits()),
 			!cfg!(all(target_arch = "aarch64", target_vendor = "apple")),
 		);
+	}
+
+	/// A finite `c64` matrix whose LLT scaling overflows an imaginary entry to `+inf` (producing
+	/// `inf - inf = NaN` in `gr - wr` / `gi - wi` when comparing two runs) must trigger the
+	/// explicit finiteness assertion in `lower_diff_ratio`, rather than having `f64::max` silently
+	/// discard the `NaN` column sum.
+	#[test]
+	#[should_panic(expected = "lower_diff_ratio: got factor must be finite")]
+	fn llt_lower_diff_ratio_rejects_matrix_with_inf_nan_intermediate() {
+		let mut A = Mat::<c64>::zeros(2, 2);
+		A[(0, 0)] = c64::new(1e-200, 1e250);
+		A[(1, 1)] = c64::new(4.0, 0.0);
+		let bits = |x: &c64| (x.re.to_bits(), x.im.to_bits());
+		let want = llt_bits(&A, false, Par::Seq, &bits);
+		let got =
+			crate::team::with_team(2, |par| llt_bits(&A, false, par, &bits));
+		assert!(
+			got == want
+				&& f64::from_bits(got[0].1).is_infinite()
+				&& (f64::from_bits(got[0].1) - f64::from_bits(want[0].1))
+					.is_nan()
+		);
+		let _ = lower_diff_ratio(2, &got, &want);
+	}
+
+	/// A `NaN` entry in `got` (even when `want` is finite and another column has a valid norm)
+	/// must trigger the explicit finiteness assertion instead of being dropped by `f64::max`.
+	#[test]
+	#[should_panic(expected = "lower_diff_ratio: got factor must be finite")]
+	fn llt_lower_diff_ratio_rejects_nan_in_got_factor() {
+		let A = hpd::<c64>(2, c64::new);
+		let bits = |x: &c64| (x.re.to_bits(), x.im.to_bits());
+		let want = llt_bits(&A, false, Par::Seq, &bits);
+		let mut got = want.clone();
+		got[0] = (f64::NAN.to_bits(), 0.0f64.to_bits());
+		let _ = lower_diff_ratio(2, &got, &want);
+	}
+
+	/// A `NaN` entry in `want` must trigger the explicit finiteness assertion.
+	#[test]
+	#[should_panic(expected = "lower_diff_ratio: want factor must be finite")]
+	fn llt_lower_diff_ratio_rejects_nan_in_want_factor() {
+		let A = hpd::<c64>(2, c64::new);
+		let bits = |x: &c64| (x.re.to_bits(), x.im.to_bits());
+		let got = llt_bits(&A, false, Par::Seq, &bits);
+		let mut want = got.clone();
+		want[0] = (0.0f64.to_bits(), f64::NAN.to_bits());
+		let _ = lower_diff_ratio(2, &got, &want);
+	}
+
+	/// A zero reference factor produces a zero denominator and must panic explicitly.
+	#[test]
+	#[should_panic(
+		expected = "lower_diff_ratio: denominator must be finite and positive"
+	)]
+	fn llt_lower_diff_ratio_rejects_nonpositive_denominator() {
+		let zero_bits = (0.0f64.to_bits(), 0.0f64.to_bits());
+		let got = alloc::vec![zero_bits; 3];
+		let want = alloc::vec![zero_bits; 3];
+		let _ = lower_diff_ratio(2, &got, &want);
+	}
+
+	/// Finite entries whose column sum overflows to `+inf` must fail the explicit column-norm
+	/// finiteness assertion before division.
+	#[test]
+	#[should_panic(
+		expected = "lower_diff_ratio: reference column norm must be finite"
+	)]
+	fn llt_lower_diff_ratio_rejects_overflowing_column_norm() {
+		let big = (f64::MAX.to_bits(), 0.0f64.to_bits());
+		let one_bits = (1.0f64.to_bits(), 0.0f64.to_bits());
+		let got = alloc::vec![big, big, one_bits];
+		let want = alloc::vec![big, big, one_bits];
+		let _ = lower_diff_ratio(2, &got, &want);
 	}
 
 	/// The row blocks of the packed trailing update (#257) start on the 8-row tile, are

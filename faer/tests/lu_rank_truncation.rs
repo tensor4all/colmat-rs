@@ -316,18 +316,28 @@ fn digest(
 }
 
 /// Every option `None` (the default) reproduces the untruncated factorization bit for bit,
-/// sequential and on a team of 4. On aarch64 (NEON+FCMA; the SIMD kernels and their rounding
-/// differ between architectures, so the goldens are only compared there):
+/// sequential and on a team of 4.
 ///
-/// - Full pivoting still matches the `1d36fbb` goldens (the commit before rank truncation).
-/// - Partial pivoting with `c64` `recursion_threshold = 16` (the `1d36fbb` blocking) still
-///   matches the `1d36fbb` goldens (`GOLDEN_PLU_1D36FBB_*`).
-/// - Partial pivoting with the current default (`c64` `recursion_threshold = 8`, lowered from 16
-///   in `e917ac16` / #191, which changes `c64` rounding) matches `GOLDEN_PLU_*`.
+/// The code's default `c64` partial-pivoting leaf width (`<PartialPivLuParams as Auto<c64>>::auto`)
+/// is **8** (`C64_RECURSION_THRESHOLD = 8`, lowered from 16 in `e917ac16` / #191, which changes
+/// `c64` rounding). On all architectures this test asserts that default leaf width (`8`) and the
+/// `rank == min(m, n)` contract.
 ///
-/// The `rank` is `min(m, n)`.
+/// On `aarch64` (NEON+FCMA; SIMD kernels and rounding differ across architectures, so these
+/// goldens are compared only on `aarch64`, not `x86_64`):
+/// - Full pivoting matches the `1d36fbb` goldens (`GOLDEN_FLU_*`, the commit before rank
+///   truncation).
+/// - Partial pivoting with the current default (`Auto<c64>`, `c64` leaf width = **8**) matches
+///   `GOLDEN_PLU_*`.
+/// - Partial pivoting with an explicit `c64` `recursion_threshold = 16` override (the historical
+///   `1d36fbb` blocking before #191) still matches `GOLDEN_PLU_1D36FBB_*`.
 #[test]
 fn no_option_is_the_previous_factorization() {
+	assert_eq!(
+		pparams::<c64>(None, None, None).recursion_threshold,
+		8,
+		"default c64 partial-pivoting leaf width must match C64_RECURSION_THRESHOLD (8)"
+	);
 	let mut seq = Par::Seq;
 	let (p_seq, p_seq_1d36fbb, f_seq) = (
 		digest(&mut seq, false, None),
@@ -344,8 +354,14 @@ fn no_option_is_the_previous_factorization() {
 		});
 	#[cfg(target_arch = "aarch64")]
 	{
-		assert_eq!(p_seq, GOLDEN_PLU_SEQ, "partial pivoting, Par::Seq");
-		assert_eq!(p_team, GOLDEN_PLU_TEAM4, "partial pivoting, team of 4");
+		assert_eq!(
+			p_seq, GOLDEN_PLU_SEQ,
+			"partial pivoting (default c64 leaf=8), Par::Seq"
+		);
+		assert_eq!(
+			p_team, GOLDEN_PLU_TEAM4,
+			"partial pivoting (default c64 leaf=8), team of 4"
+		);
 		assert_eq!(
 			p_seq_1d36fbb, GOLDEN_PLU_1D36FBB_SEQ,
 			"partial pivoting (1d36fbb c64 leaf=16), Par::Seq"
