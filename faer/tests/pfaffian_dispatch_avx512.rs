@@ -11,16 +11,21 @@ use colmat::{Mat, Par, c64};
 use colmat_traits::{ComplexField, ext::*};
 
 #[test]
-fn trailing_update_dispatches_avx512_gemm_on_avx512_cpu() {
-	if !std::arch::is_x86_feature_detected!("avx512f")
-		|| !std::arch::is_x86_feature_detected!("avx2")
-		|| !std::arch::is_x86_feature_detected!("fma")
-	{
-		eprintln!("skipped: requires AVX-512F and AVX2/FMA");
-		return;
-	}
+fn trailing_update_dispatches_to_detected_and_forced_gemm() {
+	assert!(
+		is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
+		"requires AVX2/FMA"
+	);
+	let expected = if is_x86_feature_detected!("avx512f") {
+		(4, 0)
+	} else {
+		(0, 4)
+	};
 
-	fn check<T: ComplexField<Real = f64>>(entry: impl Fn(f64, f64) -> T) {
+	fn check<T: ComplexField<Real = f64>>(
+		entry: impl Fn(f64, f64) -> T,
+		expected: (usize, usize),
+	) {
 		let a = Mat::from_fn(64, 64, |i, j| {
 			let (p, q) = (i.min(j), i.max(j));
 			let re = if p % 2 == 0 && q == p + 1 { 1.0 } else { 0.0 };
@@ -42,10 +47,11 @@ fn trailing_update_dispatches_avx512_gemm_on_avx512_cpu() {
 		let (x0, y0) = x86_gemm_dispatch_counts();
 		let detected = compute().unwrap();
 		let (x1, y1) = x86_gemm_dispatch_counts();
-		// Two full 24x24 tiles and two 16x24 edge tiles exceed 4096.
-		assert_eq!((x1 - x0, y1 - y0), (4, 0));
+		// One 24x24 tile and one 16x24 edge tile at n = 64: two matmul
+		// calls per tile, four dispatches total.
+		assert_eq!((x1 - x0, y1 - y0), expected);
 
-		assert!(!set_x86_gemm_force_avx2(true));
+		assert!(set_x86_gemm_force_avx2(true));
 		let forced = compute();
 		assert!(set_x86_gemm_force_avx2(false));
 		let forced = forced.unwrap();
@@ -59,6 +65,6 @@ fn trailing_update_dispatches_avx512_gemm_on_avx512_cpu() {
 		);
 	}
 
-	check(|re, _| re);
-	check(c64::new);
+	check(|re, _| re, expected);
+	check(c64::new, expected);
 }
