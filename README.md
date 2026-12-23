@@ -74,9 +74,10 @@ fn main() {
 
 [`colmat::team::with_team(N, |par| ...)`](https://docs.rs/colmat/latest/colmat/team/fn.with_team.html)
 is for a one-off call. Every call builds a new pool and acquires its members again (threadteam may
-reuse cached threads, so this need not spawn new ones). The pool currently has N worker threads, of
-which the team uses N-1; the remaining one stays parked
-([#73](https://github.com/tensor4all/colmat-rs/issues/73)).
+reuse cached threads, so this need not spawn new ones). `with_team` may use one spare worker beyond
+the requested width (a pool of N worker threads for N-1 reserved workers plus the calling thread);
+this is intended behavior (see
+[tensor4all/threadteam-rs#12](https://github.com/tensor4all/threadteam-rs/issues/12)).
 
 ## Links
 
