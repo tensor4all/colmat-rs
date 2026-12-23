@@ -1633,32 +1633,98 @@ mod llt_layout_tests {
 		}
 	}
 
-	/// The default LLT gives the same bits on every team width, column-major and row-major, at
-	/// sizes around the 32-wide leaf and the 64-wide block.
+	/// The default LLT on a team against `Par::Seq`, column-major and row-major, at sizes around
+	/// the 32-wide leaf and the 64-wide block.
+	///
+	/// At every fixed team width, repeating the call reproduces the exact same bits
+	/// (`docs/reproducibility.md`, #150). Against `Par::Seq`, `f64` matches bit for bit on every
+	/// target, and `c64` matches bit for bit everywhere except `aarch64` Apple Silicon. On Apple
+	/// Silicon with SME (`gemm/apple-sme`), `t4a-gemm-c64` routes each sequential GEMM call
+	/// through `sme_thresholds::C64` (`m * n >= 2048`, `k >= 64`, `m * n * k >= 131_072`):
+	/// at `n = 257` the `193 x 193 x 64` Hermitian trailing update `A11 -= A10 * A10^H`
+	/// (`conj_rhs = true`) is partitioned differently by `Par::Seq` (`mat_x_mat_into_lower_rec`)
+	/// and `Par::Team` (`mat_x_mat_into_lower_by_area`), so the same entries cross the SME gate
+	/// in opposite directions. For `conj_rhs = true`, `neonfcma::c64` (`fcmla` 0 then 270)
+	/// accumulates `Im += Li * Rr` before `Im += Lr * (-Ri)` while `sme::c64` (`fmopa`) accumulates
+	/// `Im += Lr * (-Ri)` before `Im += Li * Rr`, differing by rounding in the imaginary part
+	/// (observed on Apple M5 Max: `||L_team - L_seq||_1 / (||L_seq||_1 * n * eps) <= 1.2e-4`).
+	/// Bit identity across thread counts is not promised (#150); on `aarch64` Apple, `c64` checks
+	/// fixed-width bitwise repeatability and the 1-norm difference-ratio bound `< 1.0` against
+	/// `Par::Seq`.
 	#[test]
 	fn llt_team_matches_sequential_bits() {
+		fn lower_diff_ratio(
+			n: usize,
+			got: &[(u64, u64)],
+			want: &[(u64, u64)],
+		) -> f64 {
+			let mut idx = 0usize;
+			let mut diff_norm1 = 0.0f64;
+			let mut want_norm1 = 0.0f64;
+			for j in 0..n {
+				let mut col_diff = 0.0f64;
+				let mut col_want = 0.0f64;
+				for _ in j..n {
+					let (gr, gi) = (
+						f64::from_bits(got[idx].0),
+						f64::from_bits(got[idx].1),
+					);
+					let (wr, wi) = (
+						f64::from_bits(want[idx].0),
+						f64::from_bits(want[idx].1),
+					);
+					col_diff += libm::hypot(gr - wr, gi - wi);
+					col_want += libm::hypot(wr, wi);
+					idx += 1;
+				}
+				diff_norm1 = diff_norm1.max(col_diff);
+				want_norm1 = want_norm1.max(col_want);
+			}
+			diff_norm1 / (want_norm1 * (n as f64) * f64::EPSILON)
+		}
+
 		fn run<T: ComplexField>(
 			from: impl Fn(f64, f64) -> T + Copy,
 			bits: impl Fn(&T) -> (u64, u64) + Copy,
+			bit_exact_with_seq: bool,
 		) {
 			for n in [31usize, 32, 33, 63, 64, 65, 100, 257] {
 				let A = hpd::<T>(n, from);
 				for row_major in [false, true] {
 					let want = llt_bits(&A, row_major, Par::Seq, &bits);
 					for width in [2usize, 3, 8] {
-						crate::team::with_team(width, |par| {
-							let got = llt_bits(&A, row_major, par, &bits);
+						crate::team::with_team(width, |mut par| {
+							let got =
+								llt_bits(&A, row_major, par.reborrow(), &bits);
+							let again = llt_bits(&A, row_major, par, &bits);
 							assert!(
-								got == want,
-								"n={n} row_major={row_major} width={width}"
+								again == got,
+								"repeat: n={n} row_major={row_major} width={width}"
 							);
+							if bit_exact_with_seq {
+								assert!(
+									got == want,
+									"n={n} row_major={row_major} width={width}"
+								);
+							} else {
+								const RATIO_BOUND: f64 = 1.0;
+								let ratio = lower_diff_ratio(n, &got, &want);
+								assert!(
+									ratio < RATIO_BOUND,
+									"n={n} row_major={row_major} width={width} ratio={ratio}"
+								);
+							}
 						});
 					}
 				}
 			}
 		}
-		run::<f64>(|re, _| re, |x| (x.to_bits(), 0));
-		run::<c64>(c64::new, |x| (x.re.to_bits(), x.im.to_bits()));
+		run::<f64>(|re, _| re, |x| (x.to_bits(), 0), true);
+		run::<c64>(
+			c64::new,
+			|x| (x.re.to_bits(), x.im.to_bits()),
+			!cfg!(all(target_arch = "aarch64", target_vendor = "apple")),
+		);
 	}
 
 	/// The row blocks of the packed trailing update (#257) start on the 8-row tile, are
