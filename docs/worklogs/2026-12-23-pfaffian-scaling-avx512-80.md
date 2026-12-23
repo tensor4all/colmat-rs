@@ -17,12 +17,13 @@
      #297 / #298; #80 explicitly forbids changing feature defaults or adding `target-cpu=native`).
      With `--features x86-v4`, `pulp` selects `pulp::x86::v4::V4` (8 `f64` / 4 `c64` lanes) and
      `nano-gemm` enables AVX-512.
-- **Validation probe and dispatch tests landed instead of a speculative fix.** Added
-  `faer/examples/pfaffian_scaling_probe.rs` (recording CPU model, `nproc`, governor, boost,
-  load average, observed frequency, and explicit `contended` / `contended+oversubscribed` labels
-  per row, plus same-process AVX-512 vs forced-AVX2 separation under `--features bench-internals`)
-  and pinned both `pulp` lane selection and `t4a-private-gemm-x86` AVX-512 dispatch in
-  `faer/tests/pfaffian.rs`.
+- **Dispatch tests landed instead of a speculative fix.** `faer/tests/pfaffian.rs` pins both
+  `pulp` lane selection and `t4a-private-gemm-x86` AVX-512 dispatch.
+- **The measurement harness is not part of this repository.** The timings below came from a
+  scaling probe (CPU model, `nproc`, governor, boost, load average, observed frequency,
+  `contended` / `contended+oversubscribed` labels per row, and same-process AVX-512 vs forced-AVX2
+  separation). It is reusable benchmark code and was removed from this change; its last version in
+  this PR's history is `faer/examples/pfaffian_scaling_probe.rs` at commit `0c13d126`.
 - **Contended host numbers are labeled `contended`, never presented as quiet-host acceptance.**
   This worker slot ran with `boost = 1` and concurrent host load (`load1m = 1.13..5.58`) on
   8 allowed CPUs (`4-11`) of a 12-core (SMT off) machine.
@@ -77,23 +78,25 @@ Every row below is **`contended`** (`boost = 1`, `governor = performance`, `npro
 | `c64` | 128 | 0.1432 [0.1431, 0.1432] | 40 / 0 | 0.1443 [0.1441, 0.1443] | 0 / 40 | 1.0077x | 3318 / 2185 / 622 | contended |
 | `c64` | 256 | 0.9633 [0.9627, 0.9643] | 420 / 0 | 0.9818 [0.9785, 0.9829] | 0 / 420 | 1.0192x | 3327 / 1787 / 622 | contended |
 | `c64` | 512 | 7.3468 [7.3008, 7.3748] | 3080 / 0 | 7.4381 [7.4343, 7.4463] | 0 / 3080 | 1.0124x | 3326 / 1787 / 622 | contended |
-| `c64` | 1024 | 86.7910 [86.5542, 87.4061] | 26404 / 0 | 88.5598 [88.2248, 89.4504] | 0 / 26404 | 1.0204x | unverified\* | contended |
+| `c64` | 1024 | 86.7910 [86.5542, 87.4061] | 26404 / 0 | 88.5598 [88.2248, 89.4504] | 0 / 26404 | 1.0204x | UNVERIFIED\* | contended |
 
 \*The originally transcribed frequency triplet for `x86-v4` `c64` `n = 1024` (`3323 / 1544 / 1874`
-MHz) was internally inconsistent (`mean < min`, which `summarize_env` in
-`pfaffian_scaling_probe.rs` cannot emit). Because the raw `evo-w1` stdout was not preserved in the
-repository and cannot be recovered from a non-x86_64 follow-up slot, this row's frequency cell is
-marked unverified rather than reconstructed; re-running on `evo` is required to restore it.
+MHz) is internally inconsistent (the mean is below the minimum, which the probe's summary cannot
+emit). The raw `evo-w1` stdout was not preserved, so this row's frequency cell is UNVERIFIED rather
+than reconstructed; re-running on `evo` is required to restore it.
 
 Across all 20 cells, `t4a-private-gemm-x86` dispatches exclusively to AVX-512 by default (`0` AVX2
 dispatches) and shows lower medians than forced AVX2 by 1.2–3.2% (`f64`) and 0.3–2.0% (`c64`).
-IQRs are non-overlapping in 19 of 20 cells; the exception is the default-build `c64` cell at
-`n = 512`, where the `detected` IQR `[8.1393, 8.4987]` ms overlaps the `forced_avx2` IQR
-`[8.4475, 8.8377]` ms over `[8.4475, 8.4987]` ms under host contention. Enabling `x86-v4`
-additionally widens `pulp` from `V3` to `V4` and yielded 5.0–9.0% faster `c64` `Par::Seq` medians
-at `n = 64–256` in these contended runs (directionally consistent with the 2026-11-11 quiet-host
-validation, though measured under different concurrent host load: `load1m = 1.13–1.16` vs
-`3.87–4.21`).
+19 of 20 rows have separated IQRs. The one overlapping row is the default-build `c64` cell at
+`n = 512`, where the `detected` IQR `[8.1393, 8.4987]` ms and the `forced_avx2` IQR
+`[8.4475, 8.8377]` ms overlap over `8.4475–8.4987` ms. In the default-build `c64` `n = 128`
+comparison, 0.1557 ms is a touching value: it is both the `forced_avx2` median and its lower
+quartile (the `detected` IQR ends at 0.1552 ms, so the two arms do not overlap).
+
+Across builds, the `c64` `Par::Seq` medians at `n = 64–256` were observed to be 5.0–9.0% lower in
+the `x86-v4` run than in the default run. The two runs were under different load
+(`load1m = 1.13–1.16` for default, `3.87–4.21` for `x86-v4`), so these differences are
+observations, not gains attributable to `x86-v4`.
 
 ### Team/thread scaling (default build, contended)
 
