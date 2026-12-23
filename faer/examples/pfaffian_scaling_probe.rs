@@ -469,6 +469,14 @@ mod imp {
 			set_x86_gemm_force_avx2, x86_gemm_dispatch_counts,
 		};
 
+		if !(is_x86_feature_detected!("avx2")
+			&& is_x86_feature_detected!("fma"))
+		{
+			println!(
+				"isa dtype={dtype} skipped: requires x86_64 AVX2 and FMA support"
+			);
+			return;
+		}
 		let avx512 = is_x86_feature_detected!("avx512f");
 		let min_dur = Duration::from_millis(opts.min_sample_ms);
 		let arms = [("detected", false), ("forced_avx2", true)];
@@ -658,8 +666,14 @@ mod imp {
 		if matches!(opts.mode, Mode::Isa | Mode::Both) {
 			#[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
 			{
-				run_isa_for_type("f64", &host, &opts, make_skew_f64);
-				run_isa_for_type("c64", &host, &opts, make_skew_c64);
+				if has_avx2 && has_fma {
+					run_isa_for_type("f64", &host, &opts, make_skew_f64);
+					run_isa_for_type("c64", &host, &opts, make_skew_c64);
+				} else {
+					println!(
+						"isa skipped: requires x86_64 AVX2 and FMA support (avx2={has_avx2}, fma={has_fma})"
+					);
+				}
 			}
 			#[cfg(not(all(
 				target_arch = "x86_64",

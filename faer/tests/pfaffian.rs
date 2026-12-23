@@ -337,24 +337,30 @@ fn runtime_selected_lane() {
 		"Pfaffian runtime lane: {lane}; f64 lanes={real}; c64 lanes={complex}"
 	);
 	assert_eq!(real, if scalar { complex } else { 2 * complex });
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[cfg(target_arch = "x86_64")]
 	{
-		if cfg!(feature = "x86-v4")
-			&& std::arch::is_x86_feature_detected!("avx512f")
-		{
+		#[cfg(feature = "x86-v4")]
+		let has_v4 = pulp::x86::V4::is_available();
+		#[cfg(not(feature = "x86-v4"))]
+		let has_v4 = false;
+
+		if has_v4 {
 			assert_eq!(
 				(real, complex),
 				(8, 4),
-				"x86-v4 build on avx512f CPU should dispatch to V4, got {lane}"
+				"x86-v4 build with pulp V4 available should dispatch to V4, got {lane}"
 			);
-		} else if !cfg!(feature = "x86-v4")
-			&& std::arch::is_x86_feature_detected!("avx2")
-			&& std::arch::is_x86_feature_detected!("fma")
-		{
+		} else if pulp::x86::V3::is_available() {
 			assert_eq!(
 				(real, complex),
 				(4, 2),
-				"default build on AVX2+FMA CPU should dispatch to V3, got {lane}"
+				"CPU with pulp V3 available (without V4) should dispatch to V3, got {lane}"
+			);
+		} else {
+			assert_eq!(
+				(real, complex),
+				(1, 1),
+				"CPU without pulp V3/V4 should dispatch to scalar, got {lane}"
 			);
 		}
 	}

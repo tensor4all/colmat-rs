@@ -77,12 +77,23 @@ Every row below is **`contended`** (`boost = 1`, `governor = performance`, `npro
 | `c64` | 128 | 0.1432 [0.1431, 0.1432] | 40 / 0 | 0.1443 [0.1441, 0.1443] | 0 / 40 | 1.0077x | 3318 / 2185 / 622 | contended |
 | `c64` | 256 | 0.9633 [0.9627, 0.9643] | 420 / 0 | 0.9818 [0.9785, 0.9829] | 0 / 420 | 1.0192x | 3327 / 1787 / 622 | contended |
 | `c64` | 512 | 7.3468 [7.3008, 7.3748] | 3080 / 0 | 7.4381 [7.4343, 7.4463] | 0 / 3080 | 1.0124x | 3326 / 1787 / 622 | contended |
-| `c64` | 1024 | 86.7910 [86.5542, 87.4061] | 26404 / 0 | 88.5598 [88.2248, 89.4504] | 0 / 26404 | 1.0204x | 3323 / 1544 / 1874 | contended |
+| `c64` | 1024 | 86.7910 [86.5542, 87.4061] | 26404 / 0 | 88.5598 [88.2248, 89.4504] | 0 / 26404 | 1.0204x | unverified\* | contended |
 
-Across all 20 cells, `t4a-private-gemm-x86` dispatches exclusively to AVX-512 by default and
-consistently outperforms forced AVX2 by 1.2–3.2% (`f64`) and 0.3–2.0% (`c64`) with non-overlapping
-IQRs. Enabling `x86-v4` additionally widens `pulp` from `V3` to `V4` and improves `c64` `Par::Seq`
-by 5.0–9.0% at `n = 64–256` (matching the 2026-11-11 quiet-host validation).
+\*The originally transcribed frequency triplet for `x86-v4` `c64` `n = 1024` (`3323 / 1544 / 1874`
+MHz) was internally inconsistent (`mean < min`, which `summarize_env` in
+`pfaffian_scaling_probe.rs` cannot emit). Because the raw `evo-w1` stdout was not preserved in the
+repository and cannot be recovered from a non-x86_64 follow-up slot, this row's frequency cell is
+marked unverified rather than reconstructed; re-running on `evo` is required to restore it.
+
+Across all 20 cells, `t4a-private-gemm-x86` dispatches exclusively to AVX-512 by default (`0` AVX2
+dispatches) and shows lower medians than forced AVX2 by 1.2–3.2% (`f64`) and 0.3–2.0% (`c64`).
+IQRs are non-overlapping in 19 of 20 cells; the exception is the default-build `c64` cell at
+`n = 512`, where the `detected` IQR `[8.1393, 8.4987]` ms overlaps the `forced_avx2` IQR
+`[8.4475, 8.8377]` ms over `[8.4475, 8.4987]` ms under host contention. Enabling `x86-v4`
+additionally widens `pulp` from `V3` to `V4` and yielded 5.0–9.0% faster `c64` `Par::Seq` medians
+at `n = 64–256` in these contended runs (directionally consistent with the 2026-11-11 quiet-host
+validation, though measured under different concurrent host load: `load1m = 1.13–1.16` vs
+`3.87–4.21`).
 
 ### Team/thread scaling (default build, contended)
 
@@ -93,10 +104,11 @@ Fixed seeded matrices, `Par::Seq` and held `Par::Team` at `1, 2, 4, 8, 16, 32` t
 
 Two runs of the default build are summarized to show the effect of concurrent host load:
 - **Run A** (steady host load `load1m = 2.33–3.29`, active core max frequency `3286–3326 MHz`):
-  clean monotonic scaling through `Team8` (`f64`: 1.15x at `n=64`, 1.59x at `n=128`, 2.57x at
-  `n=256`, 3.69x at `n=512`, **6.41x** at `n=1024`; `c64`: 1.23x at `n=64`, 1.70x at `n=128`,
-  2.74x at `n=256`, **4.03x** at `n=512`, **6.30x** at `n=1024`), then degradation under
-  oversubscription at `16` and `32` threads.
+  monotonic scaling through `Team8` for `n >= 128` (`f64`) and all tested `c64` sizes (`f64`:
+  1.17x at `Team4` / 1.15x at `Team8` for `n=64`, 1.59x at `n=128`, 2.57x at `n=256`, 3.69x at
+  `n=512`, **6.41x** at `n=1024`; `c64`: 1.23x at `n=64`, 1.70x at `n=128`, 2.74x at `n=256`,
+  **4.03x** at `n=512`, **6.30x** at `n=1024`), then degradation under oversubscription at `16`
+  and `32` threads.
 - **Run B** (rising host load `load1m = 1.13 -> 4.55` during the run, active core max frequency
   `3292–3327 MHz`): spinning barriers at `Team8` suffered preemption jitter whenever external load
   occupied CPUs `4-11` (`f64 n=1024 Team8`: 15.24 ms vs 5.33 ms in Run A; `c64 n=1024 Team8`:
