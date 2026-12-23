@@ -29,11 +29,16 @@ pub use linalg::evd::{
 };
 mod reorder;
 mod schur_eigenvalues;
+mod to_standard;
 pub use reorder::{
 	SchurReorderError, reorder_schur_cplx, reorder_schur_real,
 	reorder_schur_scratch,
 };
 pub use schur_eigenvalues::{SchurEigenvalueError, schur_eigenvalues_real};
+pub use to_standard::{
+	self_adjoint_to_standard_in_place,
+	self_adjoint_to_standard_in_place_scratch,
+};
 
 /// eigendecomposition error
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

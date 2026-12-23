@@ -258,9 +258,14 @@ fn hash_mat_c64(h: &mut u64, a: MatRef<'_, c64>) {
 		}
 	}
 }
-/// Digest of the default-parameter factorizations of `SHAPES` (f64 then c64 per shape): the
-/// transposition count, the permutation(s) and every bit of the packed factor.
-fn digest(par: &mut Par<'_>, full_pivoting: bool) -> u64 {
+/// Digest of the factorizations of `SHAPES` (f64 then c64 per shape): the transposition count,
+/// the permutation(s) and every bit of the packed factor. When `c64_recursion_threshold` is
+/// `Some(rt)`, partial pivoting uses `rt` for `c64` instead of `<PartialPivLuParams as Auto<c64>>`.
+fn digest(
+	par: &mut Par<'_>,
+	full_pivoting: bool,
+	c64_recursion_threshold: Option<usize>,
+) -> u64 {
 	let mut h = 0xcbf2_9ce4_8422_2325u64;
 	for (idx, &(m, n)) in SHAPES.iter().enumerate() {
 		let a = sample::<f64>(m, n, idx as u64);
@@ -297,11 +302,11 @@ fn digest(par: &mut Par<'_>, full_pivoting: bool) -> u64 {
 			fnv(&mut h, f.info.transposition_count as u64);
 			f.row.iter().for_each(|&x| fnv(&mut h, x as u64));
 			hash_mat_f64(&mut h, f.lu.as_ref());
-			let f = partial(
-				ac.as_ref(),
-				par.reborrow(),
-				pparams::<c64>(None, None, None),
-			);
+			let mut params = pparams::<c64>(None, None, None);
+			if let Some(rt) = c64_recursion_threshold {
+				params.recursion_threshold = rt;
+			}
+			let f = partial(ac.as_ref(), par.reborrow(), params);
 			fnv(&mut h, f.info.transposition_count as u64);
 			f.row.iter().for_each(|&x| fnv(&mut h, x as u64));
 			hash_mat_c64(&mut h, f.lu.as_ref());
@@ -310,25 +315,65 @@ fn digest(par: &mut Par<'_>, full_pivoting: bool) -> u64 {
 	h
 }
 
-/// Every option `None` (the default) reproduces the factorization of `1d36fbb`, the commit before
-/// the options existed, bit for bit, sequential and on a team of 4. The digests were recorded on
-/// that commit by the same `digest` on aarch64 (NEON); the SIMD kernels and their rounding differ
-/// between architectures, so the golden is only compared there. The `rank` is `min(m, n)`.
+/// Every option `None` (the default) reproduces the untruncated factorization bit for bit,
+/// sequential and on a team of 4.
+///
+/// The code's default `c64` partial-pivoting leaf width (`<PartialPivLuParams as Auto<c64>>::auto`)
+/// is **8** (`C64_RECURSION_THRESHOLD = 8`, lowered from 16 in `e917ac16` / #191, which changes
+/// `c64` rounding). On all architectures this test asserts that default leaf width (`8`) and the
+/// `rank == min(m, n)` contract.
+///
+/// On `aarch64` (NEON+FCMA; SIMD kernels and rounding differ across architectures, so these
+/// goldens are compared only on `aarch64`, not `x86_64`):
+/// - Full pivoting matches the `1d36fbb` goldens (`GOLDEN_FLU_*`, the commit before rank
+///   truncation).
+/// - Partial pivoting with the current default (`Auto<c64>`, `c64` leaf width = **8**) matches
+///   `GOLDEN_PLU_*`.
+/// - Partial pivoting with an explicit `c64` `recursion_threshold = 16` override (the historical
+///   `1d36fbb` blocking before #191) still matches `GOLDEN_PLU_1D36FBB_*`.
 #[test]
 fn no_option_is_the_previous_factorization() {
+	assert_eq!(
+		pparams::<c64>(None, None, None).recursion_threshold,
+		8,
+		"default c64 partial-pivoting leaf width must match C64_RECURSION_THRESHOLD (8)"
+	);
 	let mut seq = Par::Seq;
-	let (p_seq, f_seq) = (digest(&mut seq, false), digest(&mut seq, true));
-	let (p_team, f_team) = colmat::team::with_team(4, |mut par| {
-		(digest(&mut par, false), digest(&mut par, true))
-	});
+	let (p_seq, p_seq_1d36fbb, f_seq) = (
+		digest(&mut seq, false, None),
+		digest(&mut seq, false, Some(16)),
+		digest(&mut seq, true, None),
+	);
+	let (p_team, p_team_1d36fbb, f_team) =
+		colmat::team::with_team(4, |mut par| {
+			(
+				digest(&mut par, false, None),
+				digest(&mut par, false, Some(16)),
+				digest(&mut par, true, None),
+			)
+		});
 	#[cfg(target_arch = "aarch64")]
 	{
-		assert_eq!(p_seq, GOLDEN_PLU_SEQ, "partial pivoting, Par::Seq");
-		assert_eq!(p_team, GOLDEN_PLU_TEAM4, "partial pivoting, team of 4");
+		assert_eq!(
+			p_seq, GOLDEN_PLU_SEQ,
+			"partial pivoting (default c64 leaf=8), Par::Seq"
+		);
+		assert_eq!(
+			p_team, GOLDEN_PLU_TEAM4,
+			"partial pivoting (default c64 leaf=8), team of 4"
+		);
+		assert_eq!(
+			p_seq_1d36fbb, GOLDEN_PLU_1D36FBB_SEQ,
+			"partial pivoting (1d36fbb c64 leaf=16), Par::Seq"
+		);
+		assert_eq!(
+			p_team_1d36fbb, GOLDEN_PLU_1D36FBB_TEAM4,
+			"partial pivoting (1d36fbb c64 leaf=16), team of 4"
+		);
 		assert_eq!(f_seq, GOLDEN_FLU_SEQ, "full pivoting, Par::Seq");
 		assert_eq!(f_team, GOLDEN_FLU_TEAM4, "full pivoting, team of 4");
 	}
-	let _ = (p_seq, p_team, f_seq, f_team);
+	let _ = (p_seq, p_seq_1d36fbb, p_team, p_team_1d36fbb, f_seq, f_team);
 	for &(m, n) in &SHAPES {
 		let a = sample::<f64>(m, n, 3);
 		assert_eq!(
@@ -361,9 +406,13 @@ fn no_option_is_the_previous_factorization() {
 	);
 }
 #[cfg(target_arch = "aarch64")]
-const GOLDEN_PLU_SEQ: u64 = 0x8bc4432078e1dd43;
+const GOLDEN_PLU_SEQ: u64 = 0x8f499cca0d229732;
 #[cfg(target_arch = "aarch64")]
-const GOLDEN_PLU_TEAM4: u64 = 0x28ef0fbc45f618c8;
+const GOLDEN_PLU_TEAM4: u64 = 0x982c15b6358f7905;
+#[cfg(target_arch = "aarch64")]
+const GOLDEN_PLU_1D36FBB_SEQ: u64 = 0x8bc4432078e1dd43;
+#[cfg(target_arch = "aarch64")]
+const GOLDEN_PLU_1D36FBB_TEAM4: u64 = 0x28ef0fbc45f618c8;
 #[cfg(target_arch = "aarch64")]
 const GOLDEN_FLU_SEQ: u64 = 0xb8c2a6445097522c;
 #[cfg(target_arch = "aarch64")]
