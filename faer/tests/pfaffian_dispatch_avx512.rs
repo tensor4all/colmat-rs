@@ -24,14 +24,21 @@ fn trailing_update_dispatches_avx512_gemm_on_avx512_cpu() {
 		let a = Mat::from_fn(64, 64, |i, j| {
 			let (p, q) = (i.min(j), i.max(j));
 			let re = if p % 2 == 0 && q == p + 1 { 1.0 } else { 0.0 };
-			let x = entry(re + ((p + 3 * q) % 19) as f64 * 0.001,
-				((5 * p + q) % 23) as f64 * 0.001);
-			if i == j { entry(0.0, 0.0) } else if i < j { x } else { -x }
+			let x = entry(
+				re + ((p + 3 * q) % 19) as f64 * 0.001,
+				((5 * p + q) % 23) as f64 * 0.001,
+			);
+			if i == j {
+				entry(0.0, 0.0)
+			} else if i < j {
+				x
+			} else {
+				-x
+			}
 		});
 		let mut memory = MemBuffer::new(pfaffian_scratch::<T>(64));
-		let mut compute = || {
-			pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut memory))
-		};
+		let mut compute =
+			|| pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut memory));
 		let (x0, y0) = x86_gemm_dispatch_counts();
 		let detected = compute().unwrap();
 		let (x1, y1) = x86_gemm_dispatch_counts();
@@ -46,7 +53,8 @@ fn trailing_update_dispatches_avx512_gemm_on_avx512_cpu() {
 		assert_eq!((x2 - x1, y2 - y1), (0, 4));
 		assert!(detected.is_finite() && forced.is_finite());
 		assert!(
-			(&detected - &forced).abs() <= 2e-11 * (detected.abs() + forced.abs()),
+			(&detected - &forced).abs()
+				<= 2e-11 * (detected.abs() + forced.abs()),
 			"detected={detected:?}, forced={forced:?}"
 		);
 	}

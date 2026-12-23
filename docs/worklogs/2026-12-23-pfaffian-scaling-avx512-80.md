@@ -5,8 +5,10 @@
 - **No library dispatch change is justified.** Auditing `faer/src/linalg/pfaffian/mod.rs`,
   `faer/src/linalg/matmul/mod.rs`, and `faer/src/utils/mod.rs` on `evo` (AMD Ryzen AI 9 HX 470,
   Zen 5, `avx512f`) shows that both SIMD/kernel layers already dispatch as designed:
-  1. **Trailing-update GEMM (`update_trailing` -> `linalg::matmul::matmul`)**: full `24 x 24 x 12`
-     tiles (`6912 > NANO_GEMM_THRESHOLD = 4096`) enter `t4a-private-gemm-x86` via
+  1. **Trailing-update GEMM (`update_trailing` -> `linalg::matmul::matmul`)**: tiles with
+     `rows * cols * 12 > NANO_GEMM_THRESHOLD = 4096` enter `t4a-private-gemm-x86`, including
+     full `24 x 24 x 12` tiles and `16 x 24 x 12 = 4608` edge tiles (two of four dispatches
+     at `n = 64`). Dispatch goes via
      `crate::utils::x86_gemm_instr()`, which detects `avx512f` at runtime and selects
      `InstrSet::Avx512` (`F64_SIMD512x8` 24x8 and `C64_SIMD512x4` 24x4 microkernels) in **both**
      the default build and the `--features x86-v4` build (`0` AVX2 dispatches on this host).
@@ -17,17 +19,38 @@
      #297 / #298; #80 explicitly forbids changing feature defaults or adding `target-cpu=native`).
      With `--features x86-v4`, `pulp` selects `pulp::x86::v4::V4` (8 `f64` / 4 `c64` lanes) and
      `nano-gemm` enables AVX-512.
-- **Dispatch tests landed instead of a speculative fix.** `faer/tests/pfaffian.rs` pins both
-  `pulp` lane selection and `t4a-private-gemm-x86` AVX-512 dispatch.
-- **The measurement harness is not part of this repository.** The timings below came from a
-  scaling probe (CPU model, `nproc`, governor, boost, load average, observed frequency,
-  `contended` / `contended+oversubscribed` labels per row, and same-process AVX-512 vs forced-AVX2
-  separation). The reusable harness was dropped from this PR, not migrated; any follow-up belongs
-  in `faer-benchmark`. Its last version in this PR's history is
-  `faer/examples/pfaffian_scaling_probe.rs` at commit `0c13d126`.
+- **Dispatch tests instead of a speculative fix.** `faer/tests/pfaffian.rs` checks `pulp`
+  lane selection; the single-test `faer/tests/pfaffian_dispatch_avx512.rs` checks exact GEMM
+  dispatch deltas and compares the Pfaffian against forced AVX2.
 - **Contended host numbers are labeled `contended`, never presented as quiet-host acceptance.**
   This worker slot ran with `boost = 1` and concurrent host load (`load1m = 1.13..5.58`) on
   8 allowed CPUs (`4-11`) of a 12-core (SMT off) machine.
+
+## Historical measurement provenance
+
+These tables are historical context, not a reproducible performance baseline. The measured
+library source is traceable to colmat-rs main revision
+`889242e0c92ade0b66e7329f413c2d76038a51a6` plus the temporary probe on the PR branch; the
+exact measurement checkout was not recorded. The probe was removed, not migrated; a reusable
+replacement belongs in `faer-benchmark`.
+
+The probe's source documented these exact example commands (not a preserved shell transcript):
+
+```sh
+cargo run --release -p colmat --features bench-internals --example pfaffian_scaling_probe -- --mode both
+cargo run --release -p colmat --features bench-internals,x86-v4 --example pfaffian_scaling_probe -- --mode both
+```
+
+The recoverable build settings are `--release`, default features plus `bench-internals` for
+counter access, with `x86-v4` added only for the V4 comparison. The original environment and
+any additional compiler flags were not logged. The probe defaults were `--n 64,128,256,512,1024`,
+`--threads 1,2,4,8,16,32`, `--warmup 2`, `--reps 9`, and `--min-sample-ms 40`.
+Scaling did two warmup calls by default, then nine samples per configuration. ISA comparison
+interleaved both arms (two warmup batches and nine recorded batches per arm by default).
+A timed sample repeated calls until its minimum duration was reached; the number of calls per
+sample varied and was not retained. Exact CLI overrides and per-run invocations (including
+scaling Runs A and B) could not be recovered, so defaults are not asserted as measured counts.
+No measurements were repeated for this update.
 
 ## Verification conclusions and constraints
 
@@ -79,12 +102,10 @@ Every row below is **`contended`** (`boost = 1`, `governor = performance`, `npro
 | `c64` | 128 | 0.1432 [0.1431, 0.1432] | 40 / 0 | 0.1443 [0.1441, 0.1443] | 0 / 40 | 1.0077x | 3318 / 2185 / 622 | contended |
 | `c64` | 256 | 0.9633 [0.9627, 0.9643] | 420 / 0 | 0.9818 [0.9785, 0.9829] | 0 / 420 | 1.0192x | 3327 / 1787 / 622 | contended |
 | `c64` | 512 | 7.3468 [7.3008, 7.3748] | 3080 / 0 | 7.4381 [7.4343, 7.4463] | 0 / 3080 | 1.0124x | 3326 / 1787 / 622 | contended |
-| `c64` | 1024 | 86.7910 [86.5542, 87.4061] | 26404 / 0 | 88.5598 [88.2248, 89.4504] | 0 / 26404 | 1.0204x | UNVERIFIED\* | contended |
+| `c64` | 1024 | 86.7910 [86.5542, 87.4061] | 26404 / 0 | 88.5598 [88.2248, 89.4504] | 0 / 26404 | 1.0204x | unrecoverable | contended |
 
-\*The originally transcribed frequency triplet for `x86-v4` `c64` `n = 1024` (`3323 / 1544 / 1874`
-MHz) is internally inconsistent (the mean is below the minimum, which the probe's summary cannot
-emit). The raw `evo-w1` stdout was not preserved, so this row's frequency cell is UNVERIFIED rather
-than reconstructed; re-running on `evo` is required to restore it.
+The `x86-v4` `c64` `n = 1024` frequency summary was internally inconsistent (mean below minimum).
+The raw `evo-w1` output was not preserved, so the triplet is omitted; the timing row is unchanged.
 
 Across all 20 cells, `t4a-private-gemm-x86` dispatches exclusively to AVX-512 by default (`0` AVX2
 dispatches), and every `detected` median is lower than the forced-AVX2 median. The
@@ -139,7 +160,8 @@ Two runs of the default build are summarized to show the effect of concurrent ho
 
 Note also a structural width cap in `update_trailing`: `tiles.ncols() / PANEL = n.div_ceil(24)`
 caps active trailing-update parallelism to 3 (`n=64`), 6 (`n=128`), 11 (`n=256`), 22 (`n=512`),
-and 43 (`n=1024`), so a 32-thread team can use all 32 workers only at `n >= 745` (in the measured
+and 43 (`n=1024`), so a 32-thread team can use all 32 workers only at `n >= 746` for valid even dimensions (745 hits the tile count but returns
+`PfaffianError::OddDimension`; in the measured
 sizes, only `n = 1024`).
 
 ### What remains unverified / open in #80
