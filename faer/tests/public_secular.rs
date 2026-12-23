@@ -254,7 +254,7 @@ fn extreme_scale_native_f64_and_f32() {
 	assert_eq!(s, -big);
 	assert!((m - 1.0).abs() <= 4.0 * f64::EPSILON);
 
-	// f32 underflowing weights and rho_recip.
+	// f32 weights whose squares underflow; rho and its reciprocal are normal.
 	let poles32 = [0.0_f32, 1.0];
 	let weights32 = [2.0_f32.powi(-120), 2.0_f32.powi(-100)];
 	let rho32 = 2.0_f32.powi(120);
@@ -294,6 +294,54 @@ fn extreme_scale_native_f64_and_f32() {
 	assert!(
 		((s as f64 + m as f64) - expected).abs() <= 8.0 * f32::EPSILON as f64
 	);
+}
+
+#[test]
+fn f64_regular_terms_cancel_at_pole() {
+	let d = [0.0, 15.0, 20.0];
+	let z = [1.5, 0.25, 2.0_f64.powi(-540)];
+	// At 20 the regular part is zero and its derivative is 13/1600.
+	let expected = 2.0_f64.powi(-540) / (13.0_f64 / 1600.0).sqrt();
+	for (i, sign) in [(1, -1.0), (2, 1.0)] {
+		let (shift, mu) = secular_root(
+			i,
+			ColRef::from_slice(&d),
+			ColRef::from_slice(&z),
+			8.0,
+		);
+		assert_eq!(shift, 20.0);
+		assert!(
+			(mu / (sign * expected) - 1.0).abs() <= 8.0 * f64::EPSILON,
+			"{mu:e}"
+		);
+	}
+}
+
+#[test]
+fn f64_singleton_rounds_subnormal_correction() {
+	let (shift, mu) = secular_root(
+		0,
+		ColRef::from_slice(&[0.0]),
+		ColRef::from_slice(&[1.5]),
+		f64::from_bits(1),
+	);
+	assert_eq!(shift, 0.0);
+	assert_eq!(mu.to_bits(), 2);
+}
+
+#[test]
+fn f64_finite_distance_across_overflowing_pole_span() {
+	let big = 2.0_f64.powi(1023);
+	let (shift, mu) = secular_root(
+		0,
+		ColRef::from_slice(&[-big, big]),
+		ColRef::from_slice(&[2.0_f64.powi(600); 2]),
+		1.0,
+	);
+	assert_eq!(shift, -big);
+	assert_eq!(mu, big);
+	assert!((big - shift).is_infinite());
+	assert_eq!(2.0 * ((0.5 * big - 0.5 * shift) - 0.5 * mu), big);
 }
 
 #[test]

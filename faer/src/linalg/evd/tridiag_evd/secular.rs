@@ -282,6 +282,39 @@ fn eval_range_bf<T: Copy + Into<f64>>(
 	(f, df)
 }
 
+// Subtract the regular part at the selected pole before adding its change.
+// Otherwise d[k] - shift - mu can round away mu in every regular term, and
+// cancellation at the pole then hides the slope that balances the singular term.
+fn eval_near_pole_bf<T: Copy + Into<f64>>(
+	d: &[T],
+	z: &[T],
+	pole: usize,
+	shift: f64,
+	mu: BigFloat,
+	rho_recip: BigFloat,
+) -> BigFloat {
+	let mut pos = BigFloat::ZERO;
+	let mut neg = BigFloat::ZERO;
+	let mut change = BigFloat::ZERO;
+	for (k, (&dk, &zk)) in d.iter().zip(z).enumerate() {
+		if k == pole {
+			continue;
+		}
+		let gap = diff_shifted_bf(dk.into(), shift, BigFloat::ZERO);
+		let w = BigFloat::from_f64(zk.into());
+		let at_pole = w.mul(w).div(gap);
+		if gap.m > 0.0 {
+			pos = pos.add(at_pole);
+		} else {
+			neg = neg.add(at_pole);
+		}
+		change = change.add(at_pole.mul(mu.div(gap.sub(mu))));
+	}
+	let w = BigFloat::from_f64(z[pole].into());
+	let singular = w.mul(w).div(mu.neg());
+	rho_recip.add(pos).add(neg).add(change.add(singular))
+}
+
 /// Unique root `tau` in `(0, delta)` of `a - a1 / tau + a2 / (delta - tau) = 0`,
 /// computed in extended-exponent arithmetic without overflow or underflow.
 fn solve_interior_two_pole_bf(
@@ -380,16 +413,12 @@ fn secular_root_interior_bf<T: Copy + Into<f64>>(
 	let mut prev_abs_f: Option<BigFloat> = None;
 	let mut stagnant = 0u32;
 	let mut zero_lo_fallbacks = 0u32;
-	let tol_4eps = BigFloat::from_f64(4.0 * f64::EPSILON);
 	let tol_2eps = BigFloat::from_f64(2.0 * f64::EPSILON);
 	let n_bound = BigFloat::from_f64((d.len() as f64 + 8.0) * f64::EPSILON);
 
 	for iter in 0..MAX_ITERS_BF {
 		let mag = pos.sub(psi);
 		let abs_f = f.abs();
-		if abs_f.le(mag.mul(tol_4eps)) {
-			return (shift, if near_left { tau } else { tau.neg() });
-		}
 		let move_up = if near_left { f.m < 0.0 } else { f.m > 0.0 };
 		if move_up {
 			lo = tau;
@@ -471,7 +500,14 @@ fn secular_root_interior_bf<T: Copy + Into<f64>>(
 		psi = psi_rest.add(zi2.div(delta1));
 		phi = phi_rest.add(zi1_2.div(delta2));
 		pos = rho_recip.add(phi);
-		f = pos.add(psi);
+		f = eval_near_pole_bf(
+			d,
+			z,
+			if near_left { i } else { i + 1 },
+			shift,
+			mu,
+			rho_recip,
+		);
 	}
 
 	panic!("secular root did not converge");
@@ -519,7 +555,6 @@ fn secular_root_last_bf<T: Copy + Into<f64>>(
 	let mut prev_abs_f: Option<BigFloat> = None;
 	let mut stagnant = 0u32;
 	let mut zero_lo_fallbacks = 0u32;
-	let tol_4eps = BigFloat::from_f64(4.0 * f64::EPSILON);
 	let tol_2eps = BigFloat::from_f64(2.0 * f64::EPSILON);
 	let n_bound = BigFloat::from_f64((n as f64 + 8.0) * f64::EPSILON);
 
@@ -528,12 +563,13 @@ fn secular_root_last_bf<T: Copy + Into<f64>>(
 		let delta1 = delta.add(tau).neg();
 		let delta2 = tau.neg();
 		let psi = psi_far.add(zn2_2.div(delta1)).add(zn1_2.div(delta2));
-		let f = rho_recip.add(psi);
+		let f = if tau.le(delta.mul_pow2(-1)) {
+			eval_near_pole_bf(d, z, n - 1, shift, tau, rho_recip)
+		} else {
+			rho_recip.add(psi)
+		};
 		let mag = rho_recip.sub(psi);
 		let abs_f = f.abs();
-		if abs_f.le(mag.mul(tol_4eps)) {
-			return (shift, tau);
-		}
 		if f.m < 0.0 {
 			lo = tau;
 			if lo.ge(hi) {
@@ -993,6 +1029,9 @@ fn secular_root_last_f64<S: pulp::Simd, const CHECKED: bool>(
 	let shift = d[n - 1];
 	let zn1 = z[n - 1];
 	if n == 1 {
+		if CHECKED {
+			return secular_root_last_scaled_f64(d, z, rho);
+		}
 		return (shift, (rho * zn1) * zn1);
 	}
 	let zn2 = z[n - 2];
@@ -1725,14 +1764,24 @@ pub(super) fn compute_eigenvalues_f32(
 /// Computes root `i` of `1/rho + sum_k z[k]^2 / (d[k] - lambda) = 0`.
 ///
 /// Returns `(shift, mu)` with `lambda = shift + mu`. Use
-/// `(d[k] - shift) - mu` to compute the distance to a pole without rounding
-/// `lambda` first. Roots are indexed from zero in increasing order: root `i`
+/// `(d[k] - shift) - mu` to compute the signed distance to a pole without
+/// rounding `lambda` first, provided the intermediate pole difference does
+/// not overflow. For extreme spans, use a wider exponent range or scale all
+/// three operands by the same power of two before subtracting (provided the
+/// scaling does not lose relevant bits), then scale the result back.
+/// Roots are indexed from zero in increasing order: root `i`
 /// is between `d[i]` and `d[i + 1]`, or above `d[i]` for the last root.
 /// Unlike LAPACK `?laed4`, these are the outputs even for sizes one and two.
 ///
 /// The poles must be strictly increasing, the weights must be nonzero, and
 /// `rho` must be positive. All inputs must be finite. The weights need not be
 /// normalized. The caller must deflate repeated poles and zero weights.
+///
+/// Checked `f32` and `f64` calls can fall back to allocation-free
+/// extended-exponent arithmetic when native intermediates overflow or
+/// underflow. This extends exponent range, not significand precision. Other
+/// `RealField` types do not use this fallback: scale their inputs to avoid
+/// overflow or loss of significant terms to underflow in the solver.
 ///
 /// This function can be called from worker threads without scratch or allocation
 /// by the solver. Its result is bitwise identical to the corresponding entry
