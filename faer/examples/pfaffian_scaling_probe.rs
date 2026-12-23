@@ -267,7 +267,7 @@ mod imp {
 	fn format_freq(env: &RowEnv) -> String {
 		match (env.freq_mean_mhz, env.freq_min_mhz, env.freq_max_mhz) {
 			(Some(mean), Some(lo), Some(hi)) => {
-				format!("{mean:.0}MHz({lo:.0}-{hi:.0})")
+				format!("max={hi:.0}MHz(mean={mean:.0},min={lo:.0})")
 			},
 			_ => "unavailable".to_string(),
 		}
@@ -349,20 +349,19 @@ mod imp {
 	) -> (f64, T) {
 		let start = Instant::now();
 		let mut iters = 0u64;
-		let mut last = zero::<T>();
-		loop {
-			last = pfaffian(
+		let last = loop {
+			let value = pfaffian(
 				black_box(a.as_ref()),
 				par.reborrow(),
 				MemStack::new(mem),
 			)
 			.expect("pfaffian succeeded");
-			black_box(&last);
+			black_box(&value);
 			iters += 1;
 			if start.elapsed() >= min_dur {
-				break;
+				break value;
 			}
-		}
+		};
 		let ms = start.elapsed().as_secs_f64() * 1e3 / iters as f64;
 		(ms, last)
 	}
@@ -676,6 +675,92 @@ mod imp {
 		if matches!(opts.mode, Mode::Scaling | Mode::Both) {
 			run_scaling_for_type("f64", &host, &opts, make_skew_f64);
 			run_scaling_for_type("c64", &host, &opts, make_skew_c64);
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+
+		#[test]
+		fn parse_cpu_list_handles_ranges_and_singles() {
+			assert_eq!(parse_cpu_list("4-11"), vec![4, 5, 6, 7, 8, 9, 10, 11]);
+			assert_eq!(parse_cpu_list("0-2, 5, 7-8"), vec![0, 1, 2, 5, 7, 8]);
+			assert!(parse_cpu_list("").is_empty());
+		}
+
+		#[test]
+		fn status_label_marks_contended_and_oversubscribed() {
+			let quiet_env = RowEnv {
+				governor: "performance".to_string(),
+				boost: "0".to_string(),
+				loadavg_1m: Some(0.10),
+				freq_mean_mhz: Some(2000.0),
+				freq_min_mhz: Some(2000.0),
+				freq_max_mhz: Some(2000.0),
+			};
+			assert_eq!(status_label(&quiet_env, 8, 8, false), "quiet");
+			assert_eq!(status_label(&quiet_env, 8, 8, true), "contended");
+			assert_eq!(
+				status_label(&quiet_env, 16, 8, false),
+				"contended+oversubscribed"
+			);
+
+			let boost_env = RowEnv {
+				boost: "1".to_string(),
+				..quiet_env
+			};
+			assert_eq!(status_label(&boost_env, 4, 8, false), "contended");
+			assert_eq!(
+				status_label(&boost_env, 32, 8, false),
+				"contended+oversubscribed"
+			);
+		}
+
+		#[cfg(all(target_arch = "x86_64", feature = "bench-internals"))]
+		#[test]
+		fn pfaffian_dispatches_avx512_and_forced_avx2_with_matching_results() {
+			use colmat::bench_internals::{
+				set_x86_gemm_force_avx2, x86_gemm_dispatch_counts,
+			};
+
+			if !(is_x86_feature_detected!("avx2")
+				&& is_x86_feature_detected!("fma"))
+			{
+				return;
+			}
+			let avx512 = is_x86_feature_detected!("avx512f");
+			let a = make_skew_f64(64);
+			let mut mem = MemBuffer::new(pfaffian_scratch::<f64>(64));
+
+			assert!(set_x86_gemm_force_avx2(false));
+			let (x0, y0) = x86_gemm_dispatch_counts();
+			let pf_det =
+				pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut mem))
+					.unwrap();
+			let (x1, y1) = x86_gemm_dispatch_counts();
+			let (det_512, det_256) = (x1 - x0, y1 - y0);
+
+			assert!(set_x86_gemm_force_avx2(true));
+			let (x0, y0) = x86_gemm_dispatch_counts();
+			let pf_avx2 =
+				pfaffian(a.as_ref(), Par::Seq, MemStack::new(&mut mem))
+					.unwrap();
+			let (x1, y1) = x86_gemm_dispatch_counts();
+			let (frc_512, frc_256) = (x1 - x0, y1 - y0);
+			assert!(set_x86_gemm_force_avx2(false));
+
+			if avx512 {
+				assert!(
+					det_512 > 0 && det_256 == 0,
+					"expected AVX-512 dispatches: avx512={det_512}, avx2={det_256}"
+				);
+			}
+			assert!(
+				frc_512 == 0 && frc_256 > 0,
+				"expected forced AVX2 dispatches: avx512={frc_512}, avx2={frc_256}"
+			);
+			check_close(pf_avx2, pf_det, 64, "f64 n=64 avx2 vs detected");
 		}
 	}
 }
