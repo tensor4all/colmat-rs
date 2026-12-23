@@ -37,10 +37,11 @@ use threadteam::TeamExec;
 ///
 /// `width` is clamped to at least one; a width of one is [`crate::Par::Seq`] and reserves nothing.
 /// The team has `width` participants: the calling thread and `width - 1` reserved workers. The pool
-/// is the host's own ([`threadteam::Pool::builder`], `width` threads): `into_team` clamps its width
-/// to the pool's, so a pool of `width - 1` threads would hand out one participant fewer, and the
-/// `width`-th worker parks unused (threadteam-rs#12). A caller that already owns a pool or a team
-/// should borrow from it directly instead, because two pools do not share their members.
+/// is the host's own ([`threadteam::Pool::builder`], `width` threads), so `with_team` may use one
+/// spare worker beyond the requested width; this is intended behavior (see
+/// [tensor4all/threadteam-rs#12](https://github.com/tensor4all/threadteam-rs/issues/12)). A caller
+/// that already owns a pool or a team should borrow from it directly instead, because two pools do
+/// not share their members.
 ///
 /// `with_team` is for a one-off call: every call builds a new pool and acquires its members again.
 /// The threads themselves are not new: a pool with threadteam's default thread settings returns
