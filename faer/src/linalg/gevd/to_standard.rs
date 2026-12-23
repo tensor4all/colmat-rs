@@ -46,7 +46,8 @@ pub fn self_adjoint_to_standard_in_place_scratch<T: ComplexField>(
 /// the strict upper triangle of `a` is not touched. for complex scalars the
 /// imaginary part of the diagonal of `a` is ignored on input and zero on
 /// output. the diagonal of `l` must be real and nonzero, as that of a cholesky
-/// factor is; this is not checked, and the result is unspecified otherwise.
+/// factor is; a zero real part panics, while a nonzero imaginary part is not
+/// checked and is ignored.
 ///
 /// nothing is allocated; the workspace is `stack`, sized by
 /// [`self_adjoint_to_standard_in_place_scratch`].
@@ -63,8 +64,8 @@ pub fn self_adjoint_to_standard_in_place_scratch<T: ComplexField>(
 /// transposed view is the upper triangle of $C$.
 ///
 /// # panics
-/// panics if `a` or `l` is not square, or if their dimensions differ. panics if
-/// `stack` is too small.
+/// panics if `a` or `l` is not square, if their dimensions differ, if any
+/// diagonal entry of `l` has zero real part, or if `stack` is too small.
 ///
 /// # example
 /// ```
@@ -100,6 +101,13 @@ pub fn self_adjoint_to_standard_in_place<T: ComplexField>(
 ) {
 	let n = a.nrows();
 	assert!(all(a.ncols() == n, l.nrows() == n, l.ncols() == n));
+	let zero = zero::<T::Real>();
+	for k in 0..n {
+		core::assert!(
+			l[(k, k)].real() != zero,
+			"diagonal of l must be nonzero (at index {k})",
+		);
+	}
 	blocked(a, l, BLOCK_SIZE, par, stack);
 }
 
@@ -201,17 +209,40 @@ fn blocked<T: ComplexField>(
 	}
 }
 
+/// `x / s` for a nonzero real `s`, componentwise (no reciprocal overflow and no
+/// squared complex denominator).
+#[inline]
+fn div_real<T: ComplexField>(x: &T, s: &T::Real) -> T {
+	let re = &x.real() / s;
+	if T::IS_REAL {
+		T::from_real_impl(&re)
+	} else {
+		let im = &x.imag() / s;
+		if crate::hacks::nonstatic_typeid::<T>()
+			== crate::hacks::nonstatic_typeid::<Complex<T::Real>>()
+		{
+			// SAFETY: `T` and `Complex<T::Real>` have the same `TypeId`, so
+			// `coerce` is an identity conversion.
+			unsafe {
+				crate::hacks::coerce::<Complex<T::Real>, T>(Complex { re, im })
+			}
+		} else {
+			T::from_real_impl(&re) + from_f64::<T>(-1.0).sqrt().mul_real(&im)
+		}
+	}
+}
+
 /// `?sygs2` / `?hegs2` with `itype = 1`, `uplo = 'L'`
 fn unblocked<T: ComplexField>(mut a: MatMut<'_, T>, l: MatRef<'_, T>) {
 	let n = a.nrows();
 	for k in 0..n {
-		let inv = &l[(k, k)].real().recip();
-		let akk = &(&a[(k, k)].real() * inv) * inv;
-		let ct = &from_f64::<T>(-0.5).mul_real(&akk);
+		let lkk = &l[(k, k)].real();
+		let akk = &(&a[(k, k)].real() / lkk) / lkk;
 		a[(k, k)] = T::from_real_impl(&akk);
 		if k + 1 == n {
 			break;
 		}
+		let ct = &from_f64::<T>(-0.5).mul_real(&akk);
 
 		let (_, _, bot_left, mut trailing) =
 			a.rb_mut().split_at_mut(k + 1, k + 1);
@@ -219,7 +250,7 @@ fn unblocked<T: ComplexField>(mut a: MatMut<'_, T>, l: MatRef<'_, T>) {
 		let y = l.col(k).get(k + 1..);
 
 		zip!(x.rb_mut(), y).for_each(|unzip!(x, y)| {
-			*x = &x.mul_real(inv) + ct * y;
+			*x = &div_real(x, lkk) + ct * y;
 		});
 		// trailing -= x y^H + y x^H, lower triangle
 		for j in 0..n - k - 1 {

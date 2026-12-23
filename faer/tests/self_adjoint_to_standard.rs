@@ -37,7 +37,14 @@ fn hand_computed_complex() {
 }
 
 macro_rules! suite {
-	($module:ident, $scalar:ty, $make:expr, $bits:expr) => {
+	(
+		$module:ident,
+		$scalar:ty,
+		$make:expr,
+		$bits:expr,
+		$tiny_l_exp:expr,
+		$tiny_a_exp:expr
+	) => {
 		mod $module {
 			use super::*;
 
@@ -266,14 +273,125 @@ macro_rules! suite {
 					}
 				}
 			}
+
+			/// tiny nonzero pivot whose reciprocal overflows to infinity
+			#[test]
+			fn tiny_pivot_1x1() {
+				let l_val = 2.0_f64.powi($tiny_l_exp);
+				let a_val = 2.0_f64.powi($tiny_a_exp);
+				let c_val = 2.0_f64.powi($tiny_a_exp - 2 * $tiny_l_exp);
+				let l_scalar = make(l_val, 0.0);
+				assert!(l_scalar.real() > zero::<R>());
+				assert!(!l_scalar.real().recip().is_finite());
+
+				let mut a = mat![[make(a_val, 0.0)]];
+				let l = mat![[l_scalar]];
+				reduce(a.as_mut(), l.as_ref(), Par::Seq);
+				assert_eq!(a[(0, 0)], make(c_val, 0.0));
+			}
+
+			/// tiny pivot with zero and nonzero column entries (no `0 * inf`)
+			#[test]
+			fn tiny_pivot_column_scaling() {
+				let l_val = 2.0_f64.powi($tiny_l_exp);
+				let a_val = 2.0_f64.powi($tiny_a_exp);
+				let c_val = 2.0_f64.powi($tiny_a_exp - 2 * $tiny_l_exp);
+				let q_val = 2.0_f64.powi($tiny_a_exp - $tiny_l_exp);
+				let skip = make(99.0, 99.0);
+
+				// zero column entry must stay zero, not become NaN from 0 * inf
+				let mut a = mat![
+					[make(a_val, 0.0), skip],
+					[make(0.0, 0.0), make(3.0, 0.0)],
+				];
+				let l = mat![
+					[make(l_val, 0.0), skip],
+					[make(0.0, 0.0), make(1.0, 0.0)],
+				];
+				reduce(a.as_mut(), l.as_ref(), Par::Seq);
+				assert_eq!(a[(0, 0)], make(c_val, 0.0));
+				assert_eq!(a[(1, 0)], make(0.0, 0.0));
+				assert_eq!(a[(1, 1)], make(3.0, 0.0));
+				assert_eq!(bits(a[(0, 1)]), bits(skip));
+
+				// nonzero column entry (and zero real part with nonzero imag part for complex)
+				let mut a = mat![
+					[make(a_val, 0.0), skip],
+					[make(a_val, 2.0 * a_val), make(3.0, 0.0)],
+				];
+				reduce(a.as_mut(), l.as_ref(), Par::Seq);
+				assert_eq!(a[(0, 0)], make(c_val, 0.0));
+				assert_eq!(a[(1, 0)], make(q_val, 2.0 * q_val));
+				assert_eq!(a[(1, 1)], make(3.0, 0.0));
+
+				let mut a = mat![
+					[make(a_val, 0.0), skip],
+					[make(0.0, a_val), make(3.0, 0.0)],
+				];
+				reduce(a.as_mut(), l.as_ref(), Par::Seq);
+				assert_eq!(a[(0, 0)], make(c_val, 0.0));
+				assert_eq!(a[(1, 0)], make(0.0, q_val));
+				assert_eq!(a[(1, 1)], make(3.0, 0.0));
+
+				// coupled 2x2 with tiny pivots on both diagonals and nonzero L10
+				let a11_coeff = if T::IS_REAL { 8.0 } else { 11.0 };
+				let mut a = mat![
+					[make(a_val, 0.0), skip],
+					[
+						make(3.0 * a_val, 2.0 * a_val),
+						make(a11_coeff * a_val, 0.0),
+					],
+				];
+				let l = mat![
+					[make(l_val, 0.0), skip],
+					[make(l_val, l_val), make(l_val, 0.0)],
+				];
+				reduce(a.as_mut(), l.as_ref(), Par::Seq);
+				assert_eq!(a[(0, 0)], make(c_val, 0.0));
+				assert_eq!(a[(1, 0)], make(2.0 * c_val, c_val));
+				assert_eq!(a[(1, 1)], make(3.0 * c_val, 0.0));
+				assert_eq!(bits(a[(0, 1)]), bits(skip));
+			}
+
+			#[test]
+			#[should_panic(expected = "diagonal of l must be nonzero")]
+			fn zero_pivot_panics() {
+				let mut a = mat![
+					[make(1.0, 0.0), make(0.0, 0.0)],
+					[make(0.0, 0.0), make(1.0, 0.0)],
+				];
+				let l = mat![
+					[make(1.0, 0.0), make(0.0, 0.0)],
+					[make(0.0, 0.0), make(0.0, 0.0)],
+				];
+				reduce(a.as_mut(), l.as_ref(), Par::Seq);
+			}
 		}
 	};
 }
 
-suite!(real32, f32, |r, _| r as f32, |x| (x.to_bits() as u64, 0));
-suite!(real64, f64, |r, _| r, |x| (x.to_bits(), 0));
-suite!(cplx32, c32, |r, i| c32::new(r as f32, i as f32), |x| (
-	x.re.to_bits() as u64,
-	x.im.to_bits() as u64
-));
-suite!(cplx64, c64, c64::new, |x| (x.re.to_bits(), x.im.to_bits()));
+suite!(
+	real32,
+	f32,
+	|r, _| r as f32,
+	|x| (x.to_bits() as u64, 0),
+	-129,
+	-140
+);
+suite!(real64, f64, |r, _| r, |x| (x.to_bits(), 0), -1025, -1050);
+suite!(
+	cplx32,
+	c32,
+	|r, i| c32::new(r as f32, i as f32),
+	|x| (x.re.to_bits() as u64, x.im.to_bits() as u64),
+	-129,
+	-140
+);
+suite!(
+	cplx64,
+	c64,
+	c64::new,
+	|x| (x.re.to_bits(), x.im.to_bits()),
+	-1025,
+	-1050
+);
