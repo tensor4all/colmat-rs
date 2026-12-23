@@ -86,17 +86,19 @@ emit). The raw `evo-w1` stdout was not preserved, so this row's frequency cell i
 than reconstructed; re-running on `evo` is required to restore it.
 
 Across all 20 cells, `t4a-private-gemm-x86` dispatches exclusively to AVX-512 by default (`0` AVX2
-dispatches) and shows lower medians than forced AVX2 by 1.2–3.2% (`f64`) and 0.3–2.0% (`c64`).
+dispatches), and every `detected` median is lower than the forced-AVX2 median. The
+`avx2 / detected` ratio is 1.0121x–1.0319x for `f64` and 1.0034x–1.0204x for `c64`.
 19 of 20 rows have separated IQRs. The one overlapping row is the default-build `c64` cell at
 `n = 512`, where the `detected` IQR `[8.1393, 8.4987]` ms and the `forced_avx2` IQR
-`[8.4475, 8.8377]` ms overlap over `8.4475–8.4987` ms. In the default-build `c64` `n = 128`
-comparison, 0.1557 ms is a touching value: it is both the `forced_avx2` median and its lower
-quartile (the `detected` IQR ends at 0.1552 ms, so the two arms do not overlap).
+`[8.4475, 8.8377]` ms overlap over `8.4475–8.4987` ms. In the default-build `c64` `n = 128` row,
+the `forced_avx2` median and lower quartile are both 0.1557 ms at the printed precision, and the
+`detected` IQR ends at 0.1552 ms.
 
-Across builds, the `c64` `Par::Seq` medians at `n = 64–256` were observed to be 5.0–9.0% lower in
-the `x86-v4` run than in the default run. The two runs were under different load
-(`load1m = 1.13–1.16` for default, `3.87–4.21` for `x86-v4`), so these differences are
-observations, not gains attributable to `x86-v4`.
+Across builds, the `c64` `Par::Seq` `detected` medians at `n = 64–256` were 4.8–8.3% lower in the
+`x86-v4` run than in the default run, while the `f64` medians at `n = 512` and `1024` were higher
+in the `x86-v4` run (3.4129 vs 3.3590 ms and 37.4464 vs 33.7424 ms). The two runs were under
+different load (`load1m = 1.13–1.16` for default, `3.87–4.21` for `x86-v4`), so none of these
+differences is attributable to `x86-v4`.
 
 ### Team/thread scaling (default build, contended)
 
@@ -136,8 +138,8 @@ Two runs of the default build are summarized to show the effect of concurrent ho
 
 Note also a structural width cap in `update_trailing`: `tiles.ncols() / PANEL = n.div_ceil(24)`
 caps active trailing-update parallelism to 3 (`n=64`), 6 (`n=128`), 11 (`n=256`), 22 (`n=512`),
-and 43 (`n=1024`), so a 32-thread team can only use all 32 workers at `n >= 768` (`n = 1024` in
-the acceptance grid).
+and 43 (`n=1024`), so a 32-thread team can use all 32 workers only at `n >= 745` (in the measured
+sizes, only `n = 1024`).
 
 ### What remains unverified / open in #80
 
