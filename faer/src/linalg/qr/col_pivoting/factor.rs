@@ -13,17 +13,17 @@ use pulp::Simd;
 /// streams compete for the eight ways of one L1 set. Not measured with 32 registers, where more
 /// would fit. The table is in `docs/worklogs/2026-12-24-colpiv-qr-columns-per-pass-469.md`.
 const MAX_COLUMNS: usize = 4;
-/// Columns per pass with `registers` SIMD registers: [`MAX_COLUMNS`] when their accumulators fit
-/// beside what every column needs, else one.
+/// Columns per pass with `registers` SIMD registers: [`MAX_COLUMNS`] when they fit, else one.
 ///
-/// A real pass holds an element of `A10`, of `B10` and of the updated column. A complex
-/// multiply-add takes one operand as its real and imaginary parts and the other also with the
-/// two swapped, so there each of the three takes two registers. The coefficients are not
-/// counted: they do not change during the pass, so on x86 the multiply-add can read them from
-/// memory, and with 32 registers they fit as well.
+/// A real pass holds an element of `A10`, of `B10` and of the updated column, and one accumulator
+/// per column. A complex multiply-add takes one operand split into real and imaginary parts, so
+/// `A10` and `B10` take two registers each. It also takes the updated element with the two parts
+/// swapped, and that register becomes the new accumulator while the old one is still read: two
+/// per column. The coefficients are not counted: they do not change during the pass, so on x86
+/// the multiply-add can read them from memory, and with 32 registers they fit as well.
 const fn columns_per_pass(registers: usize, is_real: bool) -> usize {
-	let shared = if is_real { 3 } else { 6 };
-	if registers >= shared + MAX_COLUMNS {
+	let (shared, per_column) = if is_real { (3, 1) } else { (5, 2) };
+	if registers >= shared + per_column * MAX_COLUMNS {
 		MAX_COLUMNS
 	} else {
 		1
@@ -72,7 +72,7 @@ fn update_mat_and_dot_simd<T: ComplexField>(
 			let n = B11.ncols();
 			let simd =
 				SimdCtx::<'_, T, S>::new_align(T::simd_ctx(simd), m, align);
-			let indices1 = simd.batch_indices::<1>();
+			let indices = simd.indices();
 			let indices4 = simd.batch_indices::<4>();
 
 			// Several columns per pass: a pass per column loads `A10` and `B10` again for each.
@@ -88,7 +88,7 @@ fn update_mat_and_dot_simd<T: ComplexField>(
 						js[c] = n.idx(start + c);
 						rhs[c] = simd.splat(&dot[js[c]]);
 					}
-					simd_iter!(for (_IDX, i) in [indices1; 1] {
+					simd_iter!(for i in [indices] {
 						let lhs0 = simd.read(A10, i);
 						let lhs1 = simd.read(B10, i);
 						for c in 0..MAX_COLUMNS {
@@ -824,7 +824,7 @@ mod tests {
 			assert!(columns_per_pass(registers, true) == MAX_COLUMNS);
 			assert!(columns_per_pass(registers, false) == MAX_COLUMNS);
 		}
-		assert!(columns_per_pass(6 + MAX_COLUMNS - 1, false) == 1);
+		assert!(columns_per_pass(5 + 2 * MAX_COLUMNS - 1, false) == 1);
 		assert!(columns_per_pass(3 + MAX_COLUMNS - 1, true) == 1);
 	}
 	/// One update against the same formulas entry by entry: every number of left over
@@ -838,7 +838,8 @@ mod tests {
 					// `A10`, `B10`, the block and a column that must stay as it is
 					let mut a = random::<T>(rng, first + m + 1, n + 3, new);
 					let before = a.clone();
-					let (l, tau_inv) = (new(0.3, -0.7), from_f64(0.6));
+					let l = new(0.3, -0.7);
+					let tau_inv = from_f64::<T::Real>(0.6);
 					let mut row = random::<T>(rng, n, 3, new);
 					// norms that the downdate cannot make negative
 					for j in 0..n {
@@ -860,7 +861,7 @@ mod tests {
 							src.col(0).try_as_col_major().unwrap(),
 							src.col(1).try_as_col_major().unwrap(),
 							l.copy(),
-							from_f64::<T::Real>(0.6),
+							tau_inv.copy(),
 							simd_align(first),
 						);
 					}
@@ -870,7 +871,6 @@ mod tests {
 								<= tol * &(one::<T::Real>() + y.abs())
 						);
 					};
-					let tau_inv: &T::Real = &tau_inv;
 					for j in 0..n {
 						let mut sum = &u0[j] + &l * &dot0[j];
 						let tmp = sum.copy();
@@ -881,7 +881,7 @@ mod tests {
 							near(&a[(i, j + 2)], &x);
 							a[(i, j + 2)] = before[(i, j + 2)].copy();
 						}
-						let d = -sum.mul_real(tau_inv);
+						let d = -sum.mul_real(&tau_inv);
 						let u = tmp + &d;
 						near(&row[(j, 0)], &d);
 						near(&row[(j, 1)], &u);
