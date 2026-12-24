@@ -21,7 +21,7 @@ upstream `faer`.
   `linalg::matmul::tests::tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`
   and `linalg::matmul::tests::tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`.
   [Record](docs/worklogs/2026-12-24-nano-gemm-tall-tiny-gate-438.md).
-- Certified quiet-host x86-64 and AArch64 campaign rows are pending and will be appended before merge.
+- No separate-route `f64`/`c64` acceptance timings yet; certified quiet-host x86-64 and AArch64 campaign rows are pending and will be appended before merge.
 
 ## Public secular equation roots (#461)
 
