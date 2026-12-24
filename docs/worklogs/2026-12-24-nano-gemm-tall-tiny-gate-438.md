@@ -33,7 +33,8 @@ Issue: [colmat-rs#438](https://github.com/tensor4all/colmat-rs/issues/438).
   - Near-cubic (`4^3..16^3`), small-QR (`4x28x28`, `28x28x4`, `28x4x28`), wide/deep tiny-`m`,
     below-floor, and non-contiguous products stay on `NanoGemm` (`<= 16^3`); `allow_nano == false`
     (diagonal leaves of large triangular products) and parallel team calls (`par_width >= 2`)
-    stay on `GeneralGemm`.
+    stay on `GeneralGemm`. Split-complex calls also stay on `GeneralGemm`, even when the
+    shape and strides would otherwise qualify for tall-tiny.
 
 ## Local measurements (x86_64 i9-13900HX, AVX2+FMA)
 
@@ -112,3 +113,7 @@ column-major `Mat<T>`):
   load > 0). Quiet-host campaign acceptance and aarch64 (Apple M-series / NEON) re-measurement
   remain open; upstream faer was not measured separately (`NANO_GEMM_THRESHOLD = 16^3` is
   inherited from upstream).
+- PR #472 follow-up: the separated f64/c64 sweep was not run. On `minisforum`, all
+  available CPUs (`0-23`) share one L3 domain, so no CPU is available for the required
+  out-of-domain observer (`powersave`, `no_turbo=1`). The earlier guard table is not a
+  fresh 3% acceptance check: `(4, 4, 4)` was 45.7 vs 44.0 ns/call (+3.9%).

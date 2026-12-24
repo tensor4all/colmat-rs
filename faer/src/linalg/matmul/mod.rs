@@ -43,7 +43,8 @@ std::thread_local! {
 /// The gate checks both aspect/rows and volume:
 /// - Tall products with tiny `k, n` (`k in 2..=TALL_TINY_MAX_K`, `n in 2..=TALL_TINY_MAX_N`,
 ///   `m * elem_size >= TALL_TINY_MIN_COL_BYTES`) on contiguous columns (`dst_lhs_col_major`)
-///   that run sequentially (`is_seq`) take [`NativeMatmulRoute::TallTinySmallKernel`],
+///   that run sequentially (`is_seq`) without split-complex take
+///   [`NativeMatmulRoute::TallTinySmallKernel`],
 ///   avoiding both `nano_gemm`'s per-strip dispatch overhead and the general GEMM's packing
 ///   overhead (colmat-rs#438).
 /// - Other small products within `NANO_GEMM_THRESHOLD` (`16^3`) take
@@ -67,6 +68,7 @@ fn select_native_matmul_route(
 	}
 	if dst_lhs_col_major
 		&& is_seq
+		&& !split_complex_enabled
 		&& m.saturating_mul(elem_size) >= TALL_TINY_MIN_COL_BYTES
 		&& (2..=TALL_TINY_MAX_K).contains(&k)
 		&& (2..=TALL_TINY_MAX_N).contains(&n)
@@ -5792,6 +5794,14 @@ mod tests {
 	/// contiguous-column small-kernel path, while near-cubic / small-QR / wide / deep shapes
 	/// stay on `nano_gemm` and large / non-allow_nano products stay on the general kernel.
 	#[test]
+	fn tall_tiny_gate_preserves_split_complex() {
+		assert_eq!(
+			select_native_matmul_route(128, 2, 2, size_of::<c64>(), true, true, true, true),
+			NativeMatmulRoute::GeneralGemm,
+		);
+	}
+
+	#[test]
 	fn tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano()
 	{
 		// Exact gate boundaries across all four native element sizes.
@@ -5951,7 +5961,11 @@ mod tests {
 					] {
 						assert_eq!(
 							run(m, n, k, false),
-							Some(NativeMatmulRoute::TallTinySmallKernel),
+							Some(if split_complex::enabled::<$ty>() {
+								NativeMatmulRoute::GeneralGemm
+							} else {
+								NativeMatmulRoute::TallTinySmallKernel
+							}),
 							"shape=({m},{n},{k})"
 						);
 					}
@@ -5991,10 +6005,31 @@ mod tests {
 		}
 	}
 
+	#[cfg(all(feature = "std", feature = "threadteam"))]
+	#[test]
+	fn tall_tiny_width_one_team_dispatches_to_small_kernel() {
+		let a = Mat::from_fn(64, 2, |_, _| 2.0_f64);
+		let b = Mat::from_fn(2, 2, |_, _| 3.0_f64);
+		let mut dst = Mat::zeros(64, 2);
+		crate::team::with_team(2, |par| {
+			assert!(matches!(par, Par::Team(_)));
+			assert!(crate::utils::cost::par_width::<f64>(
+				&par, 64 * 2 * 2, crate::utils::cost::rate::gemm_mac(), 1,
+			) <= 1);
+			LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take());
+			matmul(dst.as_mut(), Accum::Replace, a.as_ref(), b.as_ref(), 1.0, par);
+			assert_eq!(
+				LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
+				Some(NativeMatmulRoute::TallTinySmallKernel),
+			);
+		});
+		assert_eq!(dst, Mat::from_fn(64, 2, |_, _| 12.0));
+	}
+
 	/// Numerical contract of the tall-tiny small-kernel path across all four native scalar
 	/// types, all supported `(k, n)` pairs in `2..=4 x 2..=4`, non-SIMD-aligned heights,
 	/// `Accum::Replace` (with `NaN`-poisoned destination) and `Accum::Add`, conjugation,
-	/// padded strides, and row-major `rhs` (colmat-rs#438).
+	/// and row-major `rhs` (colmat-rs#438).
 	#[test]
 	fn tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj() {
 		macro_rules! check_dtype {

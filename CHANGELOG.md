@@ -9,7 +9,9 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   `m >= 16` for `c64` — on contiguous column-major `dst`/`lhs` when running sequentially) to a
   fused contiguous-column SIMD small-kernel instead of using the volume-only
   `m * n * k <= 16^3` `nano_gemm` gate (#438). Near-cubic, small-QR, wide, deep, and
-  non-contiguous shapes keep their existing `nano_gemm` / general GEMM routes; no API change.
+  non-contiguous shapes keep their existing `nano_gemm` / general GEMM routes, as do calls
+  with split-complex enabled. Where the kernel changes, floating-point results can differ
+  in the last bits. No API change.
   Local i9-13900HX (x86_64 AVX2+FMA, `no_turbo = 1`, `Par::Seq`, `Accum::Replace`, best of 7):
   `f64` `k = n = 2` drops from 1.01-1.85 ns/row (`m = 32..1024`) and 1.41-1.58 ns/row
   (`m = 1025..30000`) to 0.25-1.03 ns/row (1.8-4.0x faster inside `16^3`, 6.2x at `m = 1025`,

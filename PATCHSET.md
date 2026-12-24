@@ -11,7 +11,7 @@ upstream `faer`.
   `2..=4` and `m * size_of::<T>() >= 256` (`m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
   `m >= 16` for `c64`) to a zero-allocation `pulp::WithSimd` fused small-kernel (`tall_tiny`),
   while keeping near-cubic, small-QR, wide, deep, non-contiguous, `allow_nano = false`, and
-  team-parallel shapes on their existing `nano_gemm` / general GEMM paths
+  team-parallel shapes and split-complex calls on their existing `nano_gemm` / general GEMM paths
   ([#438](https://github.com/tensor4all/colmat-rs/issues/438)). On x86_64 AVX2+FMA
   (i9-13900HX, `no_turbo = 1`, `powersave`, pinned `taskset -c 0`, best of 7): `f64` `k = n = 2`
   improves 1.8-4.0x inside `16^3` (`m = 32..1024`: 1.01-1.85 -> 0.25-1.03 ns/row), 6.2x at
@@ -21,6 +21,7 @@ upstream `faer`.
   `linalg::matmul::tests::tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`
   and `linalg::matmul::tests::tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`.
   [Record](docs/worklogs/2026-12-24-nano-gemm-tall-tiny-gate-438.md).
+- Certified quiet-host x86-64 and AArch64 campaign rows are pending and will be appended before merge.
 
 ## Public secular equation roots (#461)
 
