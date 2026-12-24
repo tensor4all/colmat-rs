@@ -177,6 +177,137 @@ fn tridiag_fused_op<T: ComplexField>(
 		tridiag_fused_op_fallback(A, y2, z2, ry2, rz2, u0, u1, u2, v2, f);
 	}
 }
+/// Adds each column in `srcs` into `dst` in order, using SIMD over contiguous
+/// columns when available so partial reductions avoid per-column scalar traffic.
+#[cfg(feature = "rayon")]
+fn add_assign_cols<T: ComplexField>(
+	mut dst: ColMut<'_, T>,
+	srcs: &[ColRef<'_, T>],
+) {
+	if srcs.is_empty() || dst.nrows() == 0 {
+		return;
+	}
+	if const { T::SIMD_CAPABILITIES.is_simd() } {
+		if let Some(dst_cm) = dst.rb_mut().try_as_col_major_mut() {
+			if srcs.iter().all(|s| s.row_stride() == 1) {
+				struct Impl<'a, 'N, T: ComplexField> {
+					dst: ColMut<'a, T, Dim<'N>, ContiguousFwd>,
+					srcs: &'a [ColRef<'a, T>],
+				}
+				impl<T: ComplexField> pulp::WithSimd for Impl<'_, '_, T> {
+					type Output = ();
+
+					#[inline(always)]
+					fn with_simd<S: pulp::Simd>(self, simd: S) {
+						let Self { mut dst, srcs } = self;
+						let n = dst.nrows();
+						let simd =
+							SimdCtx::<T, S>::new(T::simd_ctx(simd), n);
+						let indices = simd.indices();
+						let mut idx = 0;
+						while idx + 4 <= srcs.len() {
+							let s0 = srcs[idx]
+								.as_row_shape(n)
+								.try_as_col_major()
+								.unwrap();
+							let s1 = srcs[idx + 1]
+								.as_row_shape(n)
+								.try_as_col_major()
+								.unwrap();
+							let s2 = srcs[idx + 2]
+								.as_row_shape(n)
+								.try_as_col_major()
+								.unwrap();
+							let s3 = srcs[idx + 3]
+								.as_row_shape(n)
+								.try_as_col_major()
+								.unwrap();
+							simd_iter!(for i in [indices] {
+								let mut y = simd.read(dst.rb(), i);
+								y = simd.add(y, simd.read(s0, i));
+								y = simd.add(y, simd.read(s1, i));
+								y = simd.add(y, simd.read(s2, i));
+								y = simd.add(y, simd.read(s3, i));
+								simd.write(dst.rb_mut(), i, y);
+							});
+							idx += 4;
+						}
+						while idx < srcs.len() {
+							let s0 = srcs[idx]
+								.as_row_shape(n)
+								.try_as_col_major()
+								.unwrap();
+							simd_iter!(for i in [indices] {
+								let y = simd.add(
+									simd.read(dst.rb(), i),
+									simd.read(s0, i),
+								);
+								simd.write(dst.rb_mut(), i, y);
+							});
+							idx += 1;
+						}
+					}
+				}
+				with_dim!(N, dst_cm.nrows());
+				dispatch!(
+					Impl {
+						dst: dst_cm.as_row_shape_mut(N),
+						srcs,
+					},
+					Impl,
+					T
+				);
+				return;
+			}
+		}
+	}
+	for &src in srcs {
+		z!(dst.rb_mut(), src).for_each(|uz!(y, z)| *y += z);
+	}
+}
+/// Equal-active-work row boundary for the tridiagonal partial reduction.
+///
+/// Column `col` of `z2` is only active from row `first(col) = (1 - sqrt(1 - col/p)) * n2`,
+/// so row `r = t * n2` has active column fraction `2t - t^2` and cumulative work
+/// `W(t) = (3 t^2 - t^3) / 2`. Inverting `W(t) = tid / red` balances the non-zero adds
+/// across threads; when `n2` is wide enough, interior boundaries snap to 64-byte cache-line
+/// boundaries of `y2` so adjacent threads do not false-share `y2`.
+#[cfg(feature = "rayon")]
+fn tridiag_reduction_row_bound(
+	tid: usize,
+	red: usize,
+	n2: usize,
+	cl_elems: usize,
+	align_off: usize,
+) -> usize {
+	if tid == 0 {
+		return 0;
+	}
+	if tid >= red {
+		return n2;
+	}
+	let target = 2.0 * (tid as f64 / red as f64);
+	let mut lo = 0.0f64;
+	let mut hi = 1.0f64;
+	for _ in 0..24 {
+		let mid = 0.5 * (lo + hi);
+		if mid * mid * (3.0 - mid) < target {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	let raw = (0.5 * (lo + hi) * n2 as f64) as usize;
+	if cl_elems > 1 && n2 >= red.saturating_mul(cl_elems).saturating_mul(2) {
+		if raw <= align_off {
+			align_off.min(n2)
+		} else {
+			(align_off + ((raw - align_off) / cl_elems) * cl_elems).min(n2)
+		}
+	} else {
+		raw.min(n2)
+	}
+}
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn tridiag_fused_op_fallback<T: ComplexField>(
 	A: MatMut<'_, T>,
@@ -428,6 +559,9 @@ pub fn tridiag_in_place<T: ComplexField>(
 											idx_to_col_start(idx + 1);
 										let nrows = n2 - first;
 										let ncols = last_col - first;
+										if ncols == 0 {
+											return;
+										}
 										let mut A = unsafe {
 											A22.rb()
 												.subcols(first, ncols)
@@ -467,26 +601,111 @@ pub fn tridiag_in_place<T: ComplexField>(
 													- (k1 + 1) - first,
 											);
 										}
-										z2.rb_mut()
-											.subrows_mut(0, first)
-											.fill(zero());
 									},
 								);
 							}
 							if n2 > 0 {
 								let red = nthreads.min(n2).max(1);
 								let z2_ref = z2.rb();
+								let y2_ref = y2.rb();
+								let elem_size = core::mem::size_of::<T>();
+								let (cl_elems, align_off) = if elem_size > 0
+									&& 64 % elem_size == 0
+									&& y2_ref.row_stride() == 1
+								{
+									let cl = 64 / elem_size;
+									let off = ((64
+										- (y2_ref.as_ptr() as usize % 64))
+										% 64) / elem_size;
+									(cl, off)
+								} else {
+									(1, 0)
+								};
 								crate::utils::thread::for_each(
 									par,
 									red,
-									y2.rb_mut()
-										.par_partition_mut(red)
-										.zip_eq(z2_ref.par_row_partition(red)),
-									|(mut y, z_rows)| {
+									(0..red).into_par_iter(),
+									|tid| {
+										let row_lo =
+											tridiag_reduction_row_bound(
+												tid, red, n2, cl_elems,
+												align_off,
+											);
+										let row_hi =
+											tridiag_reduction_row_bound(
+												tid + 1, red, n2, cl_elems,
+												align_off,
+											);
+										if row_lo >= row_hi {
+											return;
+										}
+										let slice_len = row_hi - row_lo;
+										// SAFETY: `tridiag_reduction_row_bound` is non-decreasing
+										// in `tid` from 0 to `n2`, and `for_each` visits each
+										// `tid` in `0..red` once, so each slice is disjoint.
+										let mut y_slice = unsafe {
+											y2_ref
+												.subrows(row_lo, slice_len)
+												.const_cast()
+										};
+										let mut batch = [z2_ref
+											.col(0)
+											.subrows(row_lo, slice_len);
+											4];
+										let mut batch_len = 0usize;
+										let mut first = 0usize;
 										for col in 0..nthreads {
-											let z_col = z_rows.col(col);
-											z!(y.rb_mut(), z_col)
-												.for_each(|uz!(y, z)| *y += z);
+											if first >= row_hi {
+												break;
+											}
+											let last_col =
+												idx_to_col_start(col + 1);
+											if last_col > first {
+												if first <= row_lo {
+													batch[batch_len] = z2_ref
+														.col(col)
+														.subrows(
+															row_lo, slice_len,
+														);
+													batch_len += 1;
+													if batch_len == 4 {
+														add_assign_cols(
+															y_slice.rb_mut(),
+															&batch,
+														);
+														batch_len = 0;
+													}
+												} else {
+													if batch_len > 0 {
+														add_assign_cols(
+															y_slice.rb_mut(),
+															&batch[..batch_len],
+														);
+														batch_len = 0;
+													}
+													let off = first - row_lo;
+													let len = row_hi - first;
+													add_assign_cols(
+														y_slice
+															.rb_mut()
+															.subrows_mut(
+																off, len,
+															),
+														&[z2_ref
+															.col(col)
+															.subrows(
+																first, len,
+															)],
+													);
+												}
+											}
+											first = last_col;
+										}
+										if batch_len > 0 {
+											add_assign_cols(
+												y_slice.rb_mut(),
+												&batch[..batch_len],
+											);
 										}
 									},
 								);
@@ -867,6 +1086,148 @@ mod tests {
 						<= 1e-10 * (1.0 + want_v[(i, j)].abs()),
 					"V[{i}, {j}]"
 				);
+			}
+		}
+	}
+
+	/// The balanced, zero-skipping SIMD tridiagonal reduction agrees with `Par::Seq` for
+	/// both `f64` and `c64`, handles `n2 < nthreads` (skipping empty column blocks), and is
+	/// bitwise repeatable at a pinned team width (colmat-rs#43).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn tridiag_parallel_reduction_is_bitwise_repeatable_and_covers_c64() {
+		let _gate = crate::utils::team::team_turn();
+		let params_f64 = Spec::<TridiagParams, f64>::new(TridiagParams {
+			par_threshold: ParThreshold::Fixed(1),
+			non_exhaustive: NonExhaustive(()),
+		});
+		let params_c64 = Spec::<TridiagParams, c64>::new(TridiagParams {
+			par_threshold: ParThreshold::Fixed(1),
+			non_exhaustive: NonExhaustive(()),
+		});
+		let rng = &mut StdRng::seed_from_u64(43);
+		// `n = 12` at width 8 exercises `n2 < nthreads` (`ncols == 0` skips);
+		// `n = 96` exercises balanced multi-column SIMD batches and partial-coverage tails.
+		for n in [12usize, 96] {
+			let b = 8usize.min(n - 1);
+			// f64
+			let a_f64 = CwiseMatDistribution {
+				nrows: n,
+				ncols: n,
+				dist: StandardNormal,
+			}
+			.rand::<Mat<f64>>(rng);
+			let a_f64 = a_f64.rb() + a_f64.adjoint();
+			let run_f64 = |mut par: Par| {
+				let mut h = Mat::zeros(b, n - 1);
+				let mut v = a_f64.clone();
+				let mut mem = MemBuffer::new(tridiag_in_place_scratch::<f64>(
+					n,
+					par.shape(),
+					params_f64,
+				));
+				tridiag_in_place(
+					v.as_mut(),
+					h.as_mut(),
+					par.reborrow(),
+					MemStack::new(&mut mem),
+					params_f64,
+				);
+				(v, h)
+			};
+			let (want_v, _) = run_f64(Par::Seq);
+			let (got1, got2) = crate::team::with_team(8, |mut par| {
+				(run_f64(par.reborrow()), run_f64(par))
+			});
+			let bits_f64 = |a: &Mat<f64>| {
+				(0..a.ncols())
+					.flat_map(|j| (0..a.nrows()).map(move |i| a[(i, j)].to_bits()))
+					.collect::<alloc::vec::Vec<_>>()
+			};
+			assert_eq!(
+				bits_f64(&got1.0),
+				bits_f64(&got2.0),
+				"f64 n={n} V not bitwise repeatable"
+			);
+			assert_eq!(
+				bits_f64(&got1.1),
+				bits_f64(&got2.1),
+				"f64 n={n} H not bitwise repeatable"
+			);
+			for j in 0..n {
+				for i in 0..n {
+					assert!(
+						(got1.0[(i, j)] - want_v[(i, j)]).abs()
+							<= 1e-10 * (1.0 + want_v[(i, j)].abs()),
+						"f64 n={n} V[{i}, {j}]"
+					);
+				}
+			}
+
+			// c64
+			let re = CwiseMatDistribution {
+				nrows: n,
+				ncols: n,
+				dist: StandardNormal,
+			}
+			.rand::<Mat<f64>>(rng);
+			let im = CwiseMatDistribution {
+				nrows: n,
+				ncols: n,
+				dist: StandardNormal,
+			}
+			.rand::<Mat<f64>>(rng);
+			let a_c64 =
+				Mat::from_fn(n, n, |i, j| c64::new(re[(i, j)], im[(i, j)]));
+			let a_c64 = a_c64.rb() + a_c64.adjoint();
+			let run_c64 = |mut par: Par| {
+				let mut h = Mat::zeros(b, n - 1);
+				let mut v = a_c64.clone();
+				let mut mem = MemBuffer::new(tridiag_in_place_scratch::<c64>(
+					n,
+					par.shape(),
+					params_c64,
+				));
+				tridiag_in_place(
+					v.as_mut(),
+					h.as_mut(),
+					par.reborrow(),
+					MemStack::new(&mut mem),
+					params_c64,
+				);
+				(v, h)
+			};
+			let (want_vc, _) = run_c64(Par::Seq);
+			let (got1c, got2c) = crate::team::with_team(8, |mut par| {
+				(run_c64(par.reborrow()), run_c64(par))
+			});
+			let bits_c64 = |a: &Mat<c64>| {
+				(0..a.ncols())
+					.flat_map(|j| {
+						(0..a.nrows()).map(move |i| {
+							(a[(i, j)].re.to_bits(), a[(i, j)].im.to_bits())
+						})
+					})
+					.collect::<alloc::vec::Vec<_>>()
+			};
+			assert_eq!(
+				bits_c64(&got1c.0),
+				bits_c64(&got2c.0),
+				"c64 n={n} V not bitwise repeatable"
+			);
+			assert_eq!(
+				bits_c64(&got1c.1),
+				bits_c64(&got2c.1),
+				"c64 n={n} H not bitwise repeatable"
+			);
+			for j in 0..n {
+				for i in 0..n {
+					assert!(
+						(got1c.0[(i, j)] - want_vc[(i, j)]).norm()
+							<= 1e-10 * (1.0 + want_vc[(i, j)].norm()),
+						"c64 n={n} V[{i}, {j}]"
+					);
+				}
 			}
 		}
 	}

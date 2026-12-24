@@ -24,13 +24,18 @@ upstream `faer`.
 
 ## Pending: full-width cost gates and parallel partial reductions (#44, #43)
 
-- **EXPERIMENT (not measured)**: the x86 GEMM kernel gate charges the sections each route opens
-  (per 512-deep depth block one, two when the destination is tall; one for the equal-area lower
-  product), the x86 triangular product's non-team route goes through that gate, and
-  the partial reductions of `tridiag_in_place`, `matvec_colmajor` (row split when rows fill the
-  width) and the compact-WY deep branch are parallel, with their gates counting both sections.
-  The sparse-sparse workspace is already sized to the dispatched width (#367). Quiet-host
-  acceptance cells remain open; no new timing claim.
+- **EXPERIMENT (local i9-13900HX paired scan for #43; 64-core quiet-host acceptance open)**: the
+  x86 GEMM kernel gate charges the sections each route opens (per 512-deep depth block one, two
+  when the destination is tall; one for the equal-area lower product), and the x86 triangular
+  product's non-team route goes through that gate. For `#43`, the four partial-buffer reductions
+  eliminate sequential `O(p)` tails: `tridiag_in_place` uses an equal-active-work, cache-line-aligned
+  4-column SIMD row-chunk reduction that skips the structural zero upper triangle of `z2`;
+  `matvec_colmajor` uses cache-line-aligned row splits when rows supply at least 4 cache lines per
+  thread and otherwise pairs the column split with a parallel row-chunk or `O(log p)` binary-tree
+  SIMD reduction; `upgrade_householder_factor`'s deep branch balances the `n(n-1)/2` strict-upper
+  entries across all `threads` (falling back to an `O(log p)` binary tree when `threads > n(n-1)/2`);
+  and `sparse_sparse_matmul_numeric` combines the `#367` width-sized per-worker-zeroed accumulator
+  with direct per-worker writes on `Accum::Replace` instead of sequential `dst` pre-zeroing.
   [Decisions and limits](docs/worklogs/2026-12-21-full-width-gates-44-43.md).
 
 ## Pending: short-destination GEMM tile route (#166)

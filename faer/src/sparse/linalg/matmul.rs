@@ -105,12 +105,6 @@ fn sparse_sparse_matmul_numeric_with_width<
 ) {
 	let m = lhs.nrows();
 	let n = rhs.ncols();
-	let mut dst = dst;
-	if let Accum::Replace = beta {
-		for j in 0..n {
-			dst.rb_mut().val_of_col_mut(j).fill(zero());
-		}
-	}
 	let alpha = &alpha;
 	let (c_symbolic, c_values) = dst.parts_mut();
 	let total_flop_count = info.flops_prefix_sum[n];
@@ -134,16 +128,48 @@ fn sparse_sparse_matmul_numeric_with_width<
 			) -> impl FnMut(&f64) -> bool {
 				move |&x| x < total_flop_count * (tid as f64 / nthreads as f64)
 			}
-			let col_start = info.flops_prefix_sum.partition_point(partition_fn(
-				total_flop_count,
-				nthreads,
-				tid,
-			));
-			let col_end = col_start
-				+ info.flops_prefix_sum[col_start..].partition_point(
-					partition_fn(total_flop_count, nthreads, tid + 1),
-				);
+			let col_start = if tid == 0 {
+				0
+			} else {
+				info.flops_prefix_sum
+					.partition_point(partition_fn(
+						total_flop_count,
+						nthreads,
+						tid,
+					))
+					.min(n)
+			};
+			let col_end = if tid + 1 == nthreads {
+				n
+			} else {
+				(col_start
+					+ info.flops_prefix_sum[col_start..].partition_point(
+						partition_fn(total_flop_count, nthreads, tid + 1),
+					))
+				.min(n)
+			};
 			if col_start >= col_end {
+				return;
+			}
+			let c_values = unsafe {
+				&*({ c_values }.0 as *const UnsafeCell<[T]>
+					as *const [UnsafeCell<T>])
+			};
+			if info.flops_prefix_sum[col_end]
+				== info.flops_prefix_sum[col_start]
+			{
+				if let Accum::Replace = beta {
+					for j in col_start..col_end {
+						let c_col = unsafe {
+							&mut *UnsafeCell::raw_get(
+								(&c_values[c_symbolic.col_range(j)])
+									as *const [UnsafeCell<T>]
+									as *const UnsafeCell<[T]>,
+							)
+						};
+						c_col.fill(zero());
+					}
+				}
 				return;
 			}
 			// SAFETY: `for_each` (or the sequential `job(0)` path) invokes `job`
@@ -160,10 +186,6 @@ fn sparse_sparse_matmul_numeric_with_width<
 					unsafe { ptr.add(i).write(zero()) };
 				}
 			}
-			let c_values = unsafe {
-				&*({ c_values }.0 as *const UnsafeCell<[T]>
-					as *const [UnsafeCell<T>])
-			};
 			for j in col_start..col_end {
 				for (k, b_k) in
 					iter::zip(rhs.row_idx_of_col(j), rhs.val_of_col(j))
@@ -182,11 +204,23 @@ fn sparse_sparse_matmul_numeric_with_width<
 							as *const [UnsafeCell<T>] as *const UnsafeCell<[T]>,
 					)
 				};
-				for (i, c_i) in
-					iter::zip(c_symbolic.row_idx_of_col(j), c_values)
-				{
-					*c_i += &work[i];
-					work[i] = zero();
+				match beta {
+					Accum::Replace => {
+						for (i, c_i) in
+							iter::zip(c_symbolic.row_idx_of_col(j), c_values)
+						{
+							*c_i = work[i].copy();
+							work[i] = zero();
+						}
+					},
+					Accum::Add => {
+						for (i, c_i) in
+							iter::zip(c_symbolic.row_idx_of_col(j), c_values)
+						{
+							*c_i += &work[i];
+							work[i] = zero();
+						}
+					},
 				}
 			}
 		};
@@ -943,5 +977,160 @@ mod tests {
 		check::<f64>(1e-12, |re, _| re);
 		check::<c32>(1e-5, |re, im| c32::new(re as f32, im as f32));
 		check::<c64>(1e-12, c64::new);
+	}
+
+	/// Trailing zero-flop columns with stored destination sentinels in a skewed parallel
+	/// sparse-sparse product directly exercise the zero-flop worker branch: `Accum::Replace`
+	/// clears stored sentinels, `Accum::Add` preserves them verbatim, the result agrees with
+	/// `Par::Seq` within tolerance, and repeated runs at a pinned team width are bitwise
+	/// identical (colmat-rs#43, `docs/reproducibility.md`).
+	#[test]
+	fn sparse_matmul_trailing_empty_cols_replace_and_add() {
+		let m = 512usize;
+		let n = 64usize;
+		// Concentrate all product flops in column 0 (`64 * 512 = 32_768` flops, well above
+		// the parallel floor on every host class) so columns `1..n` have 0 flops and the
+		// trailing worker enters the zero-flop branch.
+		let a_triplets: alloc::vec::Vec<_> = (0..n)
+			.flat_map(|j| {
+				(0..m).map(move |i| {
+					Triplet::new(
+						i,
+						j,
+						(((j * 3 + i * 5) % 19) as f64) / 7.0 - 1.25,
+					)
+				})
+			})
+			.collect();
+		let a = SparseColMat::<usize, f64>::try_new_from_triplets(
+			m, n, &a_triplets,
+		)
+		.unwrap();
+		let b_triplets: alloc::vec::Vec<_> = (0..n)
+			.map(|k| Triplet::new(k, 0, (((k * 5 + 3) % 13) as f64) / 3.0 + 0.5))
+			.collect();
+		let b = SparseColMat::<usize, f64>::try_new_from_triplets(
+			n, n, &b_triplets,
+		)
+		.unwrap();
+		let (sym, info) =
+			sparse_sparse_matmul_symbolic(a.symbolic(), b.symbolic()).unwrap();
+		assert!(info.flops_prefix_sum[1] > 0.0);
+		assert!(info.flops_prefix_sum[n] == info.flops_prefix_sum[1]);
+
+		// Build a destination pattern that contains the symbolic product in column 0 plus
+		// stored sentinel entries in every trailing zero-flop column `1..n`.
+		let mut dst_triplets: alloc::vec::Vec<_> = sym
+			.row_idx_of_col(0)
+			.map(|i| Triplet::new(i, 0usize, 0.0f64))
+			.collect();
+		for j in 1..n {
+			for t in 0..4usize {
+				dst_triplets.push(Triplet::new((j * 13 + t * 29) % m, j, 0.0));
+			}
+		}
+		let dst_template =
+			SparseColMat::<usize, f64>::try_new_from_triplets(
+				m,
+				n,
+				&dst_triplets,
+			)
+			.unwrap();
+		let dst_sym = dst_template.symbolic();
+
+		for beta in [Accum::Replace, Accum::Add] {
+			// Strictly nonzero sentinels everywhere so clearing vs preserving is observable.
+			let init: alloc::vec::Vec<f64> = (0..dst_sym.row_idx().len())
+				.map(|i| ((i % 11) as f64) + 1.25)
+				.collect();
+			let mut want = init.clone();
+			let mut buf_seq = MemBuffer::new(
+				sparse_sparse_matmul_numeric_scratch::<usize, f64>(
+					dst_sym,
+					ParShape::Seq,
+				),
+			);
+			buf_seq.fill(core::mem::MaybeUninit::new(0xFFu8));
+			sparse_sparse_matmul_numeric(
+				SparseColMatMut::new(dst_sym, &mut want),
+				beta,
+				a.rb(),
+				b.rb(),
+				1.5,
+				&info,
+				Par::Seq,
+				MemStack::new(&mut buf_seq),
+			);
+			let mut got1 = init.clone();
+			let mut got2 = init.clone();
+			let mut buf = MemBuffer::new(temp_mat_scratch::<f64>(m, 4));
+			crate::team::with_team(4, |mut par| {
+				assert!(
+					sparse_sparse_matmul_width::<f64>(
+						&par,
+						info.flops_prefix_sum[n],
+						n,
+					) >= 2
+				);
+				buf.fill(core::mem::MaybeUninit::new(0xFFu8));
+				sparse_sparse_matmul_numeric(
+					SparseColMatMut::new(dst_sym, &mut got1),
+					beta,
+					a.rb(),
+					b.rb(),
+					1.5,
+					&info,
+					par.reborrow(),
+					MemStack::new(&mut buf),
+				);
+				buf.fill(core::mem::MaybeUninit::new(0xFFu8));
+				sparse_sparse_matmul_numeric(
+					SparseColMatMut::new(dst_sym, &mut got2),
+					beta,
+					a.rb(),
+					b.rb(),
+					1.5,
+					&info,
+					par,
+					MemStack::new(&mut buf),
+				);
+			});
+			// Bitwise repeatability at the pinned team width.
+			assert!(
+				got1.iter()
+					.map(|x| x.to_bits())
+					.eq(got2.iter().map(|x| x.to_bits())),
+				"beta = {beta:?} not bitwise repeatable"
+			);
+			// Agreement with `Par::Seq` uses tolerance (`docs/reproducibility.md`).
+			assert!(got1.len() == want.len());
+			for (&g, &w) in got1.iter().zip(&want) {
+				assert!(
+					(g - w).abs() <= 1e-12 * w.abs().max(1.0),
+					"beta = {beta:?}"
+				);
+			}
+			// Direct sentinel verification in the zero-flop columns `1..n`.
+			for j in 1..n {
+				let range = dst_sym.col_range(j);
+				assert!(!range.is_empty());
+				for idx in range {
+					match beta {
+						Accum::Replace => {
+							assert!(
+								got1[idx].to_bits() == 0.0f64.to_bits(),
+								"zero-flop Replace did not clear sentinel in col {j}"
+							);
+						},
+						Accum::Add => {
+							assert!(
+								got1[idx].to_bits() == init[idx].to_bits(),
+								"zero-flop Add did not preserve sentinel in col {j}"
+							);
+						},
+					}
+				}
+			}
+		}
 	}
 }
