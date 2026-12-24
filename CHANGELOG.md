@@ -11,8 +11,9 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   rows of `V`, so `V` traffic does not grow with the task count, and results differ from the column
   split by rounding.
 - The column-pivoted QR updates four columns of the trailing block per pass instead of one (#469).
-  On an AVX2 host, `c64` 1656x772 takes 191 ms instead of 301 ms on one thread and 69 ms instead of
-  90 ms on eight. Results differ from the previous release by rounding.
+  On one AVX2 development host, `c64` 1656x772 takes 190 ms instead of 310 ms on one thread and 70 ms
+  instead of 94 ms on eight; certified acceptance is pending. Results differ from the previous release
+  by rounding.
 
 ## Added
 
