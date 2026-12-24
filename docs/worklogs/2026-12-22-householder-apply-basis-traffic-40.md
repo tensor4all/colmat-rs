@@ -7,10 +7,11 @@
   so each element of `V` is read by one task per product, whatever the task count. The row split
   instead pays one `N x K` partial of `V^H C` per task, summed before the triangular solve, and a
   `N x K` temporary that every task reads in the update.
-- **Chosen by shape, with one size floor.** Rows are split when the basis is at least 1 MiB, the
-  target has at least four rows per column, and the cost model says three sections pay. Otherwise
-  the column split stays. The width is still `cost::par_width_time_upto`'s choice for the column
-  split. The floor's table is beside `ROW_SPLIT_MIN_BASIS_BYTES`.
+- **Chosen by shape, with one size floor.** Rows are split when multiple tasks are used
+  (`n_tasks > 1`), the basis is at least 1 MiB, the target has at least four rows per column, and
+  the cost model says three sections pay. Otherwise the column split stays. The width is still
+  `cost::par_width_time_upto`'s choice for the column split. The floor's table is beside
+  `ROW_SPLIT_MIN_BASIS_BYTES`.
 - **Top-triangle slicing removes the `M / n_tasks >= N` fallback cliff (2026-12-23).** Initially
   (#454) `split_rows` required `M / n_tasks >= N` so task 0 held the entire `N x N` unit-triangular
   `essentials_top` block; at 32T/64T that sent `4096x256/256`, `4096x96/160` (64T), and `4032x64`
@@ -42,12 +43,12 @@
   not divide evenly). The high-task-count test checks the predicate on issue #40's grid and calls
   `apply_row_split` directly at 32 and 64 tasks on smaller stand-in shapes with a four-thread team.
   This is route coverage, not 32T/64T runtime dispatch evidence.
-- The earlier desktop microbenchmark (i9-13900HX, P-cores only, boost on) is separate from the
-  [#468 Evo microbenchmark](https://github.com/tensor4all/colmat-rs/pull/468) (`evo-w2`, eight
-  Zen 5c cores, boost on, `performance` governor, `ebac4406` vs `0117c1ea`, before the partials
-  zero-init fix). Neither is a campaign measurement: the boost-off Evo regression gate, the
-  64-core scaling curve, the OpenBLAS comparison and the `householder_apply` / tall `qr` / `svd`
-  guard cells remain unverified.
+- The earlier desktop microbenchmark (i9-13900HX, P-cores only, turbo off, `powersave` governor)
+  is separate from the [#468 Evo microbenchmark](https://github.com/tensor4all/colmat-rs/pull/468)
+  (`evo-w2`, eight Zen 5c cores, boost on, `performance` governor, `ebac4406` vs `0117c1ea`, before
+  the partials zero-init fix). Neither is a campaign measurement: the boost-off Evo regression gate,
+  the 64-core scaling curve, the OpenBLAS comparison and the `householder_apply` / tall `qr` /
+  `svd` guard cells remain unverified.
 - The basis traffic is computed from the schedule, not read from hardware counters.
 - **What remains.** Targets with fewer than four rows per column, and bases under 1 MiB, still use
   the column split, so their `V` traffic still grows with the task count. A 2-D split would be the

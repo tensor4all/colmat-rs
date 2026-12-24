@@ -1129,8 +1129,9 @@ std::thread_local! {
 /// top `N` rows) is read by one task in each of the two products, so the basis traffic does not
 /// depend on `n_tasks`.
 ///
-/// `tmp` is the `N x K` temporary, and `row_major_tmp` states its layout, which the partials
-/// share. They live in the calling thread's reusable panel, so a warm call allocates nothing.
+/// `tmp` is the `N x K` temporary (which may come from `temp_mat_uninit` and is initialized in
+/// full before being read), and `row_major_tmp` states its layout, which the partials share.
+/// They live in the calling thread's reusable panel, so a warm call allocates nothing.
 /// The caller guarantees `n_tasks <= K` and `M >= N`.
 #[cfg(all(feature = "rayon", feature = "std"))]
 #[allow(clippy::too_many_arguments)] // the kernel's operands, as its caller holds them
@@ -1263,7 +1264,20 @@ fn apply_row_split<T: ComplexField>(
 								sum +=
 									partials[(row, task * cols + col)].clone();
 							}
-							out[(i, j)] = sum;
+							if const { core::mem::needs_drop::<T>() } {
+								out[(i, j)] = sum;
+							} else {
+								// SAFETY: `i < n == out.nrows()`,
+								// `j < out.ncols()`, `out` is uniquely
+								// borrowed by this task, and
+								// `!needs_drop::<T>()`, so a raw write
+								// initializes `tmp` (`temp_mat_uninit`)
+								// without forming `&mut T` to
+								// uninitialized memory.
+								unsafe {
+									out.ptr_inbounds_at_mut(i, j).write(sum);
+								}
+							}
 						}
 					}
 					if forward {
@@ -2325,6 +2339,26 @@ mod gate_tests {
 	fn close_rejects_nan() {
 		let expected = Mat::<f64>::zeros(1, 1);
 		let actual = Mat::from_fn(1, 1, |_, _| f64::NAN);
+		close(expected.as_ref(), actual.as_ref());
+	}
+
+	#[test]
+	#[should_panic(expected = "non-finite difference")]
+	fn close_rejects_partial_nan_c64() {
+		let expected = Mat::from_fn(2, 1, |i, _| {
+			if i == 0 {
+				c64::new(1.0, -0.5)
+			} else {
+				c64::new(0.0, 0.0)
+			}
+		});
+		let actual = Mat::from_fn(2, 1, |i, _| {
+			if i == 0 {
+				c64::new(1.0, -0.5)
+			} else {
+				c64::new(0.0, f64::NAN)
+			}
+		});
 		close(expected.as_ref(), actual.as_ref());
 	}
 
