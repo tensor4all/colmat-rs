@@ -6,12 +6,12 @@ use crate::utils::cost::{ParThreshold, rate};
 use crate::utils::thread::with_width;
 use linalg::householder::{self, HouseholderInfo};
 use pulp::Simd;
-/// Most columns that one pass of [`update_mat_and_dot_simd`] updates. The accumulators are chains
-/// of multiply-adds, and four of them hide the latency of one. More columns only save loads of
-/// the two source vectors and cost more memory streams: measured on AVX2, six are slower for real
-/// scalars, and eight fall to half the speed when the leading dimension is a multiple of 4096
-/// bytes, since ten streams then share the eight ways of one L1 set. Not measured with 32
-/// registers, where more would fit.
+/// Most columns that one pass of [`update_mat_and_dot_simd`] updates. More columns save loads of
+/// the two source vectors but add memory streams. Measured on AVX2 against one column: four are
+/// 1.03 to 1.67 times as fast, six are no faster than four for real scalars, and eight fall to
+/// half the speed of one when the leading dimension is a multiple of 4096 bytes, where ten
+/// streams compete for the eight ways of one L1 set. Not measured with 32 registers, where more
+/// would fit. The table is in `docs/worklogs/2026-12-24-colpiv-qr-columns-per-pass-469.md`.
 const MAX_COLUMNS: usize = 4;
 /// Columns per pass with `registers` SIMD registers: [`MAX_COLUMNS`] when their accumulators fit
 /// beside what every column needs, else one.
