@@ -10,6 +10,9 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   sections pay; otherwise the column split is used. On the row split each task reads only its own
   rows of `V`, so `V` traffic does not grow with the task count, and results differ from the column
   split by rounding.
+- The column-pivoted QR updates four columns of the trailing block per pass instead of one (#469).
+  On an AVX2 host, `c64` 1656x772 takes 191 ms instead of 301 ms on one thread and 69 ms instead of
+  90 ms on eight. Results differ from the previous release by rounding.
 
 ## Added
 
