@@ -6,6 +6,29 @@ use crate::utils::cost::{ParThreshold, rate};
 use crate::utils::thread::with_width;
 use linalg::householder::{self, HouseholderInfo};
 use pulp::Simd;
+/// Most columns that one pass of [`update_mat_and_dot_simd`] updates. The accumulators are chains
+/// of multiply-adds, and four of them hide the latency of one. More columns only save loads of
+/// the two source vectors and cost more memory streams: measured on AVX2, six are slower for real
+/// scalars, and eight fall to half the speed when the leading dimension is a multiple of 4096
+/// bytes, since ten streams then share the eight ways of one L1 set. Not measured with 32
+/// registers, where more would fit.
+const MAX_COLUMNS: usize = 4;
+/// Columns per pass with `registers` SIMD registers: [`MAX_COLUMNS`] when their accumulators fit
+/// beside what every column needs, else one.
+///
+/// A real pass holds an element of `A10`, of `B10` and of the updated column. A complex
+/// multiply-add takes one operand as its real and imaginary parts and the other also with the
+/// two swapped, so there each of the three takes two registers. The coefficients are not
+/// counted: they do not change during the pass, so on x86 the multiply-add can read them from
+/// memory, and with 32 registers they fit as well.
+const fn columns_per_pass(registers: usize, is_real: bool) -> usize {
+	let shared = if is_real { 3 } else { 6 };
+	if registers >= shared + MAX_COLUMNS {
+		MAX_COLUMNS
+	} else {
+		1
+	}
+}
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn update_mat_and_dot_simd<T: ComplexField>(
 	norm: RowMut<'_, T>,
@@ -49,9 +72,47 @@ fn update_mat_and_dot_simd<T: ComplexField>(
 			let n = B11.ncols();
 			let simd =
 				SimdCtx::<'_, T, S>::new_align(T::simd_ctx(simd), m, align);
+			let indices1 = simd.batch_indices::<1>();
 			let indices4 = simd.batch_indices::<4>();
 
-			for j in n.indices() {
+			// Several columns per pass: a pass per column loads `A10` and `B10` again for each.
+			let mut start = 0;
+			if const {
+				columns_per_pass(S::REGISTER_COUNT, T::IS_REAL) == MAX_COLUMNS
+			} {
+				while start + MAX_COLUMNS <= *n {
+					let mut js = [n.idx(start); MAX_COLUMNS];
+					let mut rhs = [simd.zero(); MAX_COLUMNS];
+					let mut acc = [simd.zero(); MAX_COLUMNS];
+					for c in 0..MAX_COLUMNS {
+						js[c] = n.idx(start + c);
+						rhs[c] = simd.splat(&dot[js[c]]);
+					}
+					simd_iter!(for (_IDX, i) in [indices1; 1] {
+						let lhs0 = simd.read(A10, i);
+						let lhs1 = simd.read(B10, i);
+						for c in 0..MAX_COLUMNS {
+							let mut dst0 = simd.read(B11.rb().col(js[c]), i);
+							dst0 = simd.mul_add(lhs0, rhs[c], dst0);
+							acc[c] = simd.conj_mul_add(lhs1, dst0, acc[c]);
+							simd.write(B11.rb_mut().col_mut(js[c]), i, dst0);
+						}
+					});
+					for c in 0..MAX_COLUMNS {
+						let j = js[c];
+						let tmp = &u[j] + &l * &dot[j];
+						let d0 =
+							(&tmp + simd.reduce_sum(acc[c])).mul_real(-tau_inv);
+						u[j] = tmp + &d0;
+						dot[j] = d0;
+						norm[j] =
+							(norm[j].abs2() - u[j].abs2()).sqrt().to_cplx();
+					}
+					start += MAX_COLUMNS;
+				}
+			}
+			// the columns left over
+			for j in n.indices().skip(start) {
 				let b0 = dot[j].copy();
 				let rhs0 = simd.splat(&b0);
 				let mut acc = [simd.zero(); 4];
@@ -333,23 +394,31 @@ fn qr_in_place_unblocked<'out, I: Index, T: ComplexField>(
 						},
 						#[cfg(feature = "rayon")]
 						_ => {
-							let nthreads =
-								core::num::NonZeroUsize::new(par.degree())
-									.unwrap();
-							let nthreads = nthreads.get();
 							use rayon::prelude::*;
+							// whole passes for every thread, so that only the last one has
+							// columns left over
+							let n = B11.ncols();
+							let chunk = n
+								.msrv_div_ceil(MAX_COLUMNS)
+								.msrv_div_ceil(par.degree())
+								* MAX_COLUMNS;
+							let norm = norm.rb_mut().as_mat_mut();
+							let dot = dot.rb_mut().as_mat_mut();
+							let B01 = B01.rb_mut().as_mat_mut();
 							crate::utils::thread::for_each(
 								par,
-								nthreads,
-								norm.par_partition_mut(nthreads)
-									.zip(dot.par_partition_mut(nthreads))
-									.zip(B01.par_partition_mut(nthreads))
-									.zip(B11.par_col_partition_mut(nthreads)),
+								n.msrv_div_ceil(chunk),
+								norm.par_col_chunks_mut(chunk)
+									.zip(dot.par_col_chunks_mut(chunk))
+									.zip(B01.par_col_chunks_mut(chunk))
+									.zip(
+										B11.rb_mut().par_col_chunks_mut(chunk),
+									),
 								|(((norm, dot), B01), B11)| {
 									update_mat_and_dot_simd(
-										norm,
-										dot,
-										B01,
+										norm.row_mut(0),
+										dot.row_mut(0),
+										B01.row_mut(0),
 										B11.try_as_col_major_mut().unwrap(),
 										A10.try_as_col_major().unwrap(),
 										B10.rb().try_as_col_major().unwrap(),
@@ -736,5 +805,218 @@ mod tests {
 				<= eps::<T::Real>() * from_f64::<T::Real>(32.0)
 		);
 		assert!(q * QR.as_ref() * perm ~ a);
+	}
+
+	fn random<T: ComplexField>(
+		rng: &mut StdRng,
+		m: usize,
+		n: usize,
+		new: fn(f64, f64) -> T,
+	) -> Mat<T> {
+		Mat::from_fn(m, n, |_, _| {
+			new(rng.sample(StandardNormal), rng.sample(StandardNormal))
+		})
+	}
+	#[test]
+	fn columns_per_pass_fit_the_registers() {
+		// SSE and AVX2 have 16 registers, AVX-512, NEON and wasm 32
+		for registers in [16, 32] {
+			assert!(columns_per_pass(registers, true) == MAX_COLUMNS);
+			assert!(columns_per_pass(registers, false) == MAX_COLUMNS);
+		}
+		assert!(columns_per_pass(6 + MAX_COLUMNS - 1, false) == 1);
+		assert!(columns_per_pass(3 + MAX_COLUMNS - 1, true) == 1);
+	}
+	/// One update against the same formulas entry by entry: every number of left over
+	/// columns, heads, bodies and tails of every length, and nothing written outside the block.
+	fn check_update<T: ComplexField>(new: fn(f64, f64) -> T) {
+		let rng = &mut StdRng::seed_from_u64(1);
+		let tol = &(eps::<T::Real>() * from_f64::<T::Real>(200.0));
+		for n in 0..=2 * MAX_COLUMNS + 1 {
+			for m in [1, 2, 3, 4, 7, 8, 15, 16, 17, 33, 70] {
+				for first in 0..5 {
+					// `A10`, `B10`, the block and a column that must stay as it is
+					let mut a = random::<T>(rng, first + m + 1, n + 3, new);
+					let before = a.clone();
+					let (l, tau_inv) = (new(0.3, -0.7), from_f64(0.6));
+					let mut row = random::<T>(rng, n, 3, new);
+					// norms that the downdate cannot make negative
+					for j in 0..n {
+						row[(j, 2)] = from_f64::<T>(1e3);
+					}
+					let (dot0, u0) =
+						(row.col(0).to_owned(), row.col(1).to_owned());
+					{
+						let (src, dst) = a.as_mut().split_at_col_mut(2);
+						let src = src.into_const().subrows(first, m);
+						let block = dst.subrows_mut(first, m).subcols_mut(0, n);
+						let (dot, rest) = row.as_mut().split_at_col_mut(1);
+						let (u, norm) = rest.split_at_col_mut(1);
+						update_mat_and_dot_simd(
+							norm.col_mut(0).transpose_mut(),
+							dot.col_mut(0).transpose_mut(),
+							u.col_mut(0).transpose_mut(),
+							block.try_as_col_major_mut().unwrap(),
+							src.col(0).try_as_col_major().unwrap(),
+							src.col(1).try_as_col_major().unwrap(),
+							l.copy(),
+							from_f64::<T::Real>(0.6),
+							simd_align(first),
+						);
+					}
+					let near = |x: &T, y: &T| {
+						assert!(
+							(x - y).abs()
+								<= tol * &(one::<T::Real>() + y.abs())
+						);
+					};
+					let tau_inv: &T::Real = &tau_inv;
+					for j in 0..n {
+						let mut sum = &u0[j] + &l * &dot0[j];
+						let tmp = sum.copy();
+						for i in first..first + m {
+							let x = &before[(i, j + 2)]
+								+ &before[(i, 0)] * &dot0[j];
+							sum += before[(i, 1)].conj() * &x;
+							near(&a[(i, j + 2)], &x);
+							a[(i, j + 2)] = before[(i, j + 2)].copy();
+						}
+						let d = -sum.mul_real(tau_inv);
+						let u = tmp + &d;
+						near(&row[(j, 0)], &d);
+						near(&row[(j, 1)], &u);
+						let norm = from_f64::<T::Real>(1e6) - u.abs2();
+						near(&row[(j, 2)], &norm.sqrt().to_cplx());
+					}
+					assert!(a == before);
+				}
+			}
+		}
+	}
+	#[test]
+	fn update_matches_the_formulas_for_every_column_count() {
+		check_update::<f32>(|x, _| x as f32);
+		check_update::<f64>(|x, _| x);
+		check_update::<c32>(|x, y| c32::new(x as f32, y as f32));
+		check_update::<c64>(c64::new);
+	}
+	/// Reconstruction, the pivot order, and the `max_rank` prefix at the same thread count.
+	fn check_factorization<T: ComplexField>(
+		a: MatRef<'_, T>,
+		mut par: Par<'_>,
+		par_threshold: ParThreshold,
+	) {
+		let (m, n) = a.shape();
+		let size = Ord::min(m, n);
+		let bs = 4;
+		let mut factor = |max_rank: Option<usize>| {
+			let params = ColPivQrParams {
+				par_threshold,
+				max_rank,
+				..<ColPivQrParams as Auto<T>>::auto()
+			};
+			let mut qr = a.to_owned();
+			let mut h = Mat::<T>::zeros(bs, size);
+			let (mut p, mut p_inv) = (vec![0usize; n], vec![0usize; n]);
+			let scratch = qr_in_place_scratch::<usize, T>(
+				m,
+				n,
+				bs,
+				par.shape(),
+				params.into(),
+			);
+			qr_in_place(
+				qr.as_mut(),
+				h.as_mut(),
+				&mut p,
+				&mut p_inv,
+				par.reborrow(),
+				MemStack::new(&mut MemBuffer::new(scratch)),
+				params.into(),
+			);
+			(qr, h, p)
+		};
+		let (qr, h, p) = factor(None);
+		let unit =
+			&(eps::<T::Real>() * from_f64::<T::Real>(8.0 * (m + n) as f64));
+		let mut r = Mat::<T>::zeros(m, n);
+		r.as_mut().copy_from_triangular_upper(qr.as_ref());
+		// a column's norm is downdated, so the pivot order is exact up to the rounding of the
+		// squared norms, which is relative to the largest one
+		let slack = unit * &r[(0, 0)].abs2();
+		for k in 0..size {
+			for j in k..n {
+				let tail = r.col(j).subrows(k, Ord::min(j + 1, m) - k);
+				assert!(tail.squared_norm_l2() <= r[(k, k)].abs2() + &slack);
+			}
+		}
+		let scratch = householder::apply_block_householder_sequence_on_the_left_in_place_scratch::<T>(m, bs, n);
+		householder::apply_block_householder_sequence_on_the_left_in_place_with_conj(
+			qr.as_ref().subcols(0, size),
+			h.as_ref(),
+			Conj::No,
+			r.as_mut(),
+			Par::Seq,
+			MemStack::new(&mut MemBuffer::new(scratch)),
+		);
+		let permuted = Mat::from_fn(m, n, |i, j| a[(i, p[j])].copy());
+		assert!((&r - &permuted).norm_l2() <= unit * &a.norm_l2());
+
+		let steps = size / 2;
+		let (cut, _, q) = factor(Some(steps));
+		assert!(p[..steps] == q[..steps]);
+		for j in 0..n {
+			let same = p.iter().position(|&c| c == q[j]).unwrap();
+			for i in 0..Ord::min(steps, j + 1) {
+				assert!(cut[(i, j)] == qr[(i, same)]);
+			}
+		}
+	}
+	fn check_factorizations<T: ComplexField>(new: fn(f64, f64) -> T) {
+		let rng = &mut StdRng::seed_from_u64(2);
+		let mut inputs = vec![];
+		let shapes = (1..=9).flat_map(|n| [(n, n), (40, n), (3, n)]).chain([
+			(9, 40),
+			(33, 33),
+			(70, 50),
+			(50, 71),
+		]);
+		for (m, n) in shapes {
+			let a = random(rng, m, n, new);
+			let k = Ord::min(m, n);
+			let b = random(rng, k, n, new);
+			// the singular values fall by 1e-20 over the short side
+			let decaying = a.subcols(0, k)
+				* Mat::from_fn(k, n, |i, j| {
+					let s = 10f64.powf(-20.0 * i as f64 / k as f64);
+					b[(i, j)].mul_real(from_f64::<T::Real>(s))
+				});
+			let rank = k.div_ceil(2);
+			let deficient = a.subcols(0, rank) * b.subrows(0, rank);
+			let mut holes = a.clone();
+			for j in (1..n).step_by(2) {
+				holes.col_mut(j).fill(zero());
+			}
+			inputs.extend([a, decaying, deficient, holes]);
+		}
+		for a in &inputs {
+			check_factorization(a.as_ref(), Par::Seq, ParThreshold::Derived);
+		}
+		for threads in [2, 3, 8] {
+			crate::team::with_team(threads, |mut par| {
+				for a in &inputs {
+					// every update of the trailing block on the team
+					let threshold = ParThreshold::Fixed(0);
+					check_factorization(a.as_ref(), par.reborrow(), threshold);
+				}
+			});
+		}
+	}
+	#[test]
+	fn factorizations_with_every_number_of_left_over_columns() {
+		check_factorizations::<f32>(|x, _| x as f32);
+		check_factorizations::<f64>(|x, _| x);
+		check_factorizations::<c32>(|x, y| c32::new(x as f32, y as f32));
+		check_factorizations::<c64>(c64::new);
 	}
 }
