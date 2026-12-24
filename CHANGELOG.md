@@ -4,6 +4,17 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Performance
 
+- Native `matmul` now routes tall products with tiny `k, n` (`k, n` in `2..=4` and
+  `m * size_of::<T>() >= 256` bytes — i.e. `m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
+  `m >= 16` for `c64` — on contiguous column-major `dst`/`lhs` when running sequentially) to a
+  fused contiguous-column SIMD small-kernel instead of using the volume-only
+  `m * n * k <= 16^3` `nano_gemm` gate (#438). Near-cubic, small-QR, wide, deep, and
+  non-contiguous shapes keep their existing `nano_gemm` / general GEMM routes; no API change.
+  Local i9-13900HX (x86_64 AVX2+FMA, `no_turbo = 1`, `Par::Seq`, `Accum::Replace`, best of 7):
+  `f64` `k = n = 2` drops from 1.01-1.85 ns/row (`m = 32..1024`) and 1.41-1.58 ns/row
+  (`m = 1025..30000`) to 0.25-1.03 ns/row (1.8-4.0x faster inside `16^3`, 6.2x at `m = 1025`,
+  1.5-2.0x at `m = 1638..30000`); `f64` `k = 2, n = 3` drops by 1.3-4.0x; `f32`/`c64`/`c32`
+  across `k, n` in `2..=4` drop by 1.2-5.6x.
 - The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
   It needs a basis of at least 1 MiB, a target with at least four rows per column, row tasks deep
   enough to hold the basis' triangular block, and a cost estimate that says the row split's three

@@ -15,6 +15,72 @@ pub use gemm::MixedRealGemmToF64;
 use pulp::Simd;
 use reborrow::*;
 const NANO_GEMM_THRESHOLD: usize = 16 * 16 * 16;
+/// Minimum column height in bytes for the tall-tiny small-kernel path (`m * size_of::<T>() >= 256`:
+/// `m >= 64` for `f32`, `m >= 32` for `f64`/`c32`, `m >= 16` for `c64`).
+const TALL_TINY_MIN_COL_BYTES: usize = 256;
+const TALL_TINY_MAX_K: usize = 4;
+const TALL_TINY_MAX_N: usize = 4;
+
+/// Dispatch target for a native-type (`f32`/`f64`/`c32`/`c64`) product with `m, n, k >= 2`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NativeMatmulRoute {
+	/// Contiguous-column SIMD kernel for tall products with tiny `k, n`.
+	TallTinySmallKernel,
+	/// `nano_gemm::planless` for small products where microkernel setup pays off.
+	NanoGemm,
+	/// General blocked GEMM (`gemm_team`, `private_gemm_x86`, or `split_complex::gemm`).
+	GeneralGemm,
+}
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+	static LAST_NATIVE_MATMUL_ROUTE: core::cell::Cell<Option<NativeMatmulRoute>> =
+		const { core::cell::Cell::new(None) };
+}
+
+/// Decides which native kernel handles an `m x n x k` product (`m, n, k >= 2`).
+///
+/// The gate checks both aspect/rows and volume:
+/// - Tall products with tiny `k, n` (`k in 2..=TALL_TINY_MAX_K`, `n in 2..=TALL_TINY_MAX_N`,
+///   `m * elem_size >= TALL_TINY_MIN_COL_BYTES`) on contiguous columns (`dst_lhs_col_major`)
+///   that run sequentially (`is_seq`) take [`NativeMatmulRoute::TallTinySmallKernel`],
+///   avoiding both `nano_gemm`'s per-strip dispatch overhead and the general GEMM's packing
+///   overhead (colmat-rs#438).
+/// - Other small products within `NANO_GEMM_THRESHOLD` (`16^3`) take
+///   [`NativeMatmulRoute::NanoGemm`] unless `split_complex` is active.
+/// - Everything else (and any call with `allow_nano == false`) takes
+///   [`NativeMatmulRoute::GeneralGemm`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn select_native_matmul_route(
+	m: usize,
+	n: usize,
+	k: usize,
+	elem_size: usize,
+	allow_nano: bool,
+	split_complex_enabled: bool,
+	dst_lhs_col_major: bool,
+	is_seq: bool,
+) -> NativeMatmulRoute {
+	if !allow_nano {
+		return NativeMatmulRoute::GeneralGemm;
+	}
+	if dst_lhs_col_major
+		&& is_seq
+		&& m.saturating_mul(elem_size) >= TALL_TINY_MIN_COL_BYTES
+		&& (2..=TALL_TINY_MAX_K).contains(&k)
+		&& (2..=TALL_TINY_MAX_N).contains(&n)
+	{
+		return NativeMatmulRoute::TallTinySmallKernel;
+	}
+	if !split_complex_enabled
+		&& m.saturating_mul(n).saturating_mul(k) <= NANO_GEMM_THRESHOLD
+	{
+		NativeMatmulRoute::NanoGemm
+	} else {
+		NativeMatmulRoute::GeneralGemm
+	}
+}
 pub(crate) mod internal;
 pub(crate) mod split_complex;
 /// triangular matrix multiplication module, where some of the operands are
@@ -1628,6 +1694,197 @@ mod rank_update {
 		})
 	}
 }
+mod tall_tiny {
+	use super::*;
+	use crate::assert;
+
+	macro_rules! define_tall_tiny_kn {
+		($name:ident, $K:expr, $N:expr) => {
+			#[allow(clippy::too_many_arguments)]
+			fn $name<'M, T: ComplexField>(
+				dst: MatMut<'_, T, Dim<'M>, usize, ContiguousFwd>,
+				beta: Accum,
+				lhs: MatRef<'_, T, Dim<'M>, usize, ContiguousFwd>,
+				conj_lhs: Conj,
+				rhs: MatRef<'_, T>,
+				conj_rhs: Conj,
+				alpha: &T,
+			) {
+				assert!(T::SIMD_CAPABILITIES.is_simd());
+				const K: usize = $K;
+				const N: usize = $N;
+				let rhs_scaled: [[T; K]; N] = core::array::from_fn(|j| {
+					core::array::from_fn(|p| {
+						alpha * conj_rhs.apply_rt(&rhs[(p, j)])
+					})
+				});
+				struct Impl<'a, 'M, T: ComplexField> {
+					dst: MatMut<'a, T, Dim<'M>, usize, ContiguousFwd>,
+					beta: Accum,
+					lhs: MatRef<'a, T, Dim<'M>, usize, ContiguousFwd>,
+					conj_lhs: Conj,
+					rhs: [[T; K]; N],
+				}
+				impl<'M, T: ComplexField> pulp::WithSimd for Impl<'_, 'M, T> {
+					type Output = ();
+
+					#[inline(always)]
+					fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+						let Self {
+							dst,
+							beta,
+							lhs,
+							conj_lhs,
+							rhs,
+						} = self;
+						let m = dst.nrows();
+						let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), m);
+						let indices = simd.indices();
+						let lhs_cols: [ColRef<'_, T, Dim<'M>, ContiguousFwd>;
+							K] = core::array::from_fn(|p| lhs.col(p));
+						let mut dst_iter = dst.col_iter_mut();
+						let mut dst_cols: [ColMut<
+							'_,
+							T,
+							Dim<'M>,
+							ContiguousFwd,
+						>; N] = core::array::from_fn(|_| {
+							dst_iter.next().unwrap()
+						});
+						let r: [[T::SimdVec<S>; K]; N] =
+							core::array::from_fn(|j| {
+								core::array::from_fn(|p| simd.splat(&rhs[j][p]))
+							});
+						macro_rules! run_loop {
+							($mul:ident, $mul_add:ident, $add_dst:expr) => {{
+								simd_iter!(for i in [indices] {
+									let a0 = simd.read(lhs_cols[0], i);
+									let mut acc: [T::SimdVec<S>; N] =
+										core::array::from_fn(|j| {
+											simd.$mul(a0, r[j][0])
+										});
+									for p in 1..K {
+										let ap = simd.read(lhs_cols[p], i);
+										for j in 0..N {
+											acc[j] = simd.$mul_add(
+												ap, r[j][p], acc[j],
+											);
+										}
+									}
+									for j in 0..N {
+										let out = if $add_dst {
+											simd.add(
+												simd.read(
+													dst_cols[j].rb(),
+													i,
+												),
+												acc[j],
+											)
+										} else {
+											acc[j]
+										};
+										simd.write(
+											dst_cols[j].rb_mut(),
+											i,
+											out,
+										);
+									}
+								});
+							}};
+						}
+						if const { !T::IS_REAL } && conj_lhs.is_conj() {
+							match beta {
+								Accum::Replace => {
+									run_loop!(conj_mul, conj_mul_add, false)
+								},
+								Accum::Add => {
+									run_loop!(conj_mul, conj_mul_add, true)
+								},
+							}
+						} else {
+							match beta {
+								Accum::Replace => {
+									run_loop!(mul, mul_add, false)
+								},
+								Accum::Add => run_loop!(mul, mul_add, true),
+							}
+						}
+					}
+				}
+				dispatch!(
+					Impl {
+						dst,
+						beta,
+						lhs,
+						conj_lhs,
+						rhs: rhs_scaled,
+					},
+					Impl,
+					T
+				);
+			}
+		};
+	}
+
+	define_tall_tiny_kn!(tall_tiny_2x2, 2, 2);
+	define_tall_tiny_kn!(tall_tiny_2x3, 2, 3);
+	define_tall_tiny_kn!(tall_tiny_2x4, 2, 4);
+	define_tall_tiny_kn!(tall_tiny_3x2, 3, 2);
+	define_tall_tiny_kn!(tall_tiny_3x3, 3, 3);
+	define_tall_tiny_kn!(tall_tiny_3x4, 3, 4);
+	define_tall_tiny_kn!(tall_tiny_4x2, 4, 2);
+	define_tall_tiny_kn!(tall_tiny_4x3, 4, 3);
+	define_tall_tiny_kn!(tall_tiny_4x4, 4, 4);
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn matmul<'M, 'N, 'K, T: ComplexField>(
+		dst: MatMut<'_, T, Dim<'M>, Dim<'N>, ContiguousFwd>,
+		beta: Accum,
+		lhs: MatRef<'_, T, Dim<'M>, Dim<'K>, ContiguousFwd>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T, Dim<'K>, Dim<'N>>,
+		conj_rhs: Conj,
+		alpha: &T,
+	) {
+		let k = *lhs.ncols();
+		let n = *dst.ncols();
+		let dst = dst.as_dyn_cols_mut();
+		let lhs = lhs.as_dyn_cols();
+		let rhs = rhs.as_dyn();
+		match (k, n) {
+			(2, 2) => {
+				tall_tiny_2x2(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(2, 3) => {
+				tall_tiny_2x3(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(2, 4) => {
+				tall_tiny_2x4(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(3, 2) => {
+				tall_tiny_3x2(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(3, 3) => {
+				tall_tiny_3x3(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(3, 4) => {
+				tall_tiny_3x4(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(4, 2) => {
+				tall_tiny_4x2(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(4, 3) => {
+				tall_tiny_4x3(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			(4, 4) => {
+				tall_tiny_4x4(dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha)
+			},
+			_ => unreachable!(
+				"tall_tiny::matmul called with unsupported (k={k}, n={n})"
+			),
+		}
+	}
+}
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 	dst: MatMut<'_, T, Dim<'M>, Dim<'N>>,
@@ -1781,146 +2038,186 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 						MatRef<'_, T, Dim<'K>, Dim<'N>>,
 						MatRef<'_, $ty, Dim<'K>, Dim<'N>>,
 					>(&rhs);
-					let alpha = *core::mem::transmute_copy::<&T, &$ty>(&alpha);
-					if allow_nano
-						&& !split_complex::enabled::<$ty>()
-						&& (*M).saturating_mul(*N).saturating_mul(*K)
-							<= NANO_GEMM_THRESHOLD
-					{
-						nano_gemm::planless::$nanogemm(
-							*M,
-							*N,
-							*K,
-							dst.as_ptr_mut(),
-							dst.row_stride(),
-							dst.col_stride(),
-							lhs.as_ptr(),
-							lhs.row_stride(),
-							lhs.col_stride(),
-							rhs.as_ptr(),
-							rhs.row_stride(),
-							rhs.col_stride(),
-							match beta {
-								Accum::Replace => core::mem::zeroed(),
-								Accum::Add => {
-									<$ty as ComplexFieldExt>::from_f64(1.0)
-								},
-							},
-							alpha,
-							conj_lhs == Conj::Yes,
-							conj_rhs == Conj::Yes,
-						);
-						return;
-					} else {
-						let _ = match par {
-							#[cfg(feature = "threadteam")]
-							Par::Team(team) => {
-							// the team path runs both kernels below on the team. On
-							// x86_64 the `private_gemm_x86` kernel runs on the team's own members
-							// (its packing and job queue, gated by `pays(.., 2 sections)`); elsewhere
-							// one sequential gemm per member on its own tile of the output
-							crate::utils::team::gemm_team::<$ty>(
-								team,
-								M.unbound(),
-								N.unbound(),
-								K.unbound(),
-								$crate::utils::cost::gemm_ns_per_mac::<T>(),
+					let alpha_val =
+						*core::mem::transmute_copy::<&T, &$ty>(&alpha);
+					let dst_lhs_col_major =
+						dst.row_stride() == 1 && lhs.row_stride() == 1;
+					let is_seq = matches!(par, Par::Seq)
+						|| crate::utils::cost::par_width::<T>(
+							&par,
+							(*M).saturating_mul(*N).saturating_mul(*K),
+							crate::utils::cost::rate::gemm_mac(),
+							1,
+						) <= 1;
+					let route = select_native_matmul_route(
+						*M,
+						*N,
+						*K,
+						core::mem::size_of::<$ty>(),
+						allow_nano,
+						split_complex::enabled::<$ty>(),
+						dst_lhs_col_major,
+						is_seq,
+					);
+					#[cfg(all(test, feature = "std"))]
+					LAST_NATIVE_MATMUL_ROUTE
+						.with(|slot| slot.set(Some(route)));
+					match route {
+						NativeMatmulRoute::TallTinySmallKernel => {
+							let dst = dst.try_as_col_major_mut().unwrap();
+							let lhs = lhs.try_as_col_major().unwrap();
+							tall_tiny::matmul(
+								dst, beta, lhs, conj_lhs, rhs, conj_rhs,
+								&alpha_val,
+							);
+							return;
+						},
+						NativeMatmulRoute::NanoGemm => {
+							nano_gemm::planless::$nanogemm(
+								*M,
+								*N,
+								*K,
 								dst.as_ptr_mut(),
-								dst.col_stride(),
 								dst.row_stride(),
-								beta != Accum::Replace,
+								dst.col_stride(),
 								lhs.as_ptr(),
-								lhs.col_stride(),
 								lhs.row_stride(),
+								lhs.col_stride(),
 								rhs.as_ptr(),
-								rhs.col_stride(),
 								rhs.row_stride(),
+								rhs.col_stride(),
 								match beta {
 									Accum::Replace => core::mem::zeroed(),
 									Accum::Add => {
 										<$ty as ComplexFieldExt>::from_f64(1.0)
 									},
 								},
-								alpha,
+								alpha_val,
 								conj_lhs == Conj::Yes,
 								conj_rhs == Conj::Yes,
 							);
 							return;
-							},
-							other => other,
-						};
-						#[cfg(all(target_arch = "x86_64", feature = "std"))]
-						{
-							use private_gemm_x86::*;
-							let feat = crate::utils::x86_gemm_instr();
-							if let Some(feat) = feat {
-								gemm(
-									DType::$kind,
-									IType::U64,
-									feat,
-									*M,
-									*N,
-									*K,
-									dst.as_ptr_mut() as *mut (),
-									dst.row_stride(),
-									dst.col_stride(),
-									core::ptr::null(),
-									core::ptr::null(),
-									DstKind::Full,
-									match beta {
-										$crate::Accum::Replace => {
-											Accum::Replace
+						},
+						NativeMatmulRoute::GeneralGemm => {
+							let _ = match par {
+								#[cfg(feature = "threadteam")]
+								Par::Team(team) => {
+									// the team path runs both kernels below on the team. On
+									// x86_64 the `private_gemm_x86` kernel runs on the team's own members
+									// (its packing and job queue, gated by `pays(.., 2 sections)`); elsewhere
+									// one sequential gemm per member on its own tile of the output
+									crate::utils::team::gemm_team::<$ty>(
+										team,
+										M.unbound(),
+										N.unbound(),
+										K.unbound(),
+										$crate::utils::cost::gemm_ns_per_mac::<T>(),
+										dst.as_ptr_mut(),
+										dst.col_stride(),
+										dst.row_stride(),
+										beta != Accum::Replace,
+										lhs.as_ptr(),
+										lhs.col_stride(),
+										lhs.row_stride(),
+										rhs.as_ptr(),
+										rhs.col_stride(),
+										rhs.row_stride(),
+										match beta {
+											Accum::Replace => {
+												core::mem::zeroed()
+											},
+											Accum::Add => {
+												<$ty as ComplexFieldExt>::from_f64(
+													1.0,
+												)
+											},
 										},
-										$crate::Accum::Add => Accum::Add,
-									},
-									lhs.as_ptr() as *const (),
-									lhs.row_stride(),
+										alpha_val,
+										conj_lhs == Conj::Yes,
+										conj_rhs == Conj::Yes,
+									);
+									return;
+								},
+								other => other,
+							};
+							#[cfg(all(
+								target_arch = "x86_64",
+								feature = "std"
+							))]
+							{
+								use private_gemm_x86::*;
+								let feat = crate::utils::x86_gemm_instr();
+								if let Some(feat) = feat {
+									gemm(
+										DType::$kind,
+										IType::U64,
+										feat,
+										*M,
+										*N,
+										*K,
+										dst.as_ptr_mut() as *mut (),
+										dst.row_stride(),
+										dst.col_stride(),
+										core::ptr::null(),
+										core::ptr::null(),
+										DstKind::Full,
+										match beta {
+											$crate::Accum::Replace => {
+												Accum::Replace
+											},
+											$crate::Accum::Add => Accum::Add,
+										},
+										lhs.as_ptr() as *const (),
+										lhs.row_stride(),
+										lhs.col_stride(),
+										conj_lhs == Conj::Yes,
+										core::ptr::null(),
+										0,
+										rhs.as_ptr() as *const (),
+										rhs.row_stride(),
+										rhs.col_stride(),
+										conj_rhs == Conj::Yes,
+										&raw const alpha_val as *const (),
+										// one thread: a team returned above (`gemm_team`), so `par`
+										// is sequential here
+										1,
+										// a team is the only parallel route: the `gemm` crate's own
+										// parallelism is never handed a thread (the team runs the
+										// kernel on its members instead, or the kernel stays serial)
+									);
+									return;
+								}
+							}
+							{
+								split_complex::gemm(
+									M.unbound(),
+									N.unbound(),
+									K.unbound(),
+									dst.as_ptr_mut(),
+									dst.col_stride(),
+									dst.row_stride(),
+									beta != Accum::Replace,
+									lhs.as_ptr(),
 									lhs.col_stride(),
-									conj_lhs == Conj::Yes,
-									core::ptr::null(),
-									0,
-									rhs.as_ptr() as *const (),
-									rhs.row_stride(),
+									lhs.row_stride(),
+									rhs.as_ptr(),
 									rhs.col_stride(),
+									rhs.row_stride(),
+									match beta {
+										Accum::Replace => core::mem::zeroed(),
+										Accum::Add => {
+											<$ty as ComplexFieldExt>::from_f64(
+												1.0,
+											)
+										},
+									},
+									alpha_val,
+									conj_lhs == Conj::Yes,
 									conj_rhs == Conj::Yes,
-									&raw const alpha as *const (),
-									// one thread: a team returned above (`gemm_team`), so `par`
-									// is sequential here
-									1,
-									// a team is the only parallel route: the `gemm` crate's own
-									// parallelism is never handed a thread (the team runs the
-									// kernel on its members instead, or the kernel stays serial)
 								);
 								return;
 							}
-						}
-						{
-							split_complex::gemm(
-								M.unbound(),
-								N.unbound(),
-								K.unbound(),
-								dst.as_ptr_mut(),
-								dst.col_stride(),
-								dst.row_stride(),
-								beta != Accum::Replace,
-								lhs.as_ptr(),
-								lhs.col_stride(),
-								lhs.row_stride(),
-								rhs.as_ptr(),
-								rhs.col_stride(),
-								rhs.row_stride(),
-								match beta {
-									Accum::Replace => core::mem::zeroed(),
-									Accum::Add => {
-										<$ty as ComplexFieldExt>::from_f64(1.0)
-									},
-								},
-								alpha,
-								conj_lhs == Conj::Yes,
-								conj_rhs == Conj::Yes,
-							);
-							return;
-						}
+						},
 					}
 				};
 			};
@@ -5488,5 +5785,327 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// Regression test for colmat-rs#438: tall products with tiny `k, n` that previously fell
+	/// inside the volume-only `nano_gemm` gate (`m * n * k <= 16^3`) now dispatch to the
+	/// contiguous-column small-kernel path, while near-cubic / small-QR / wide / deep shapes
+	/// stay on `nano_gemm` and large / non-allow_nano products stay on the general kernel.
+	#[test]
+	fn tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano()
+	{
+		// Exact gate boundaries across all four native element sizes.
+		for (elem_size, min_rows) in [
+			(core::mem::size_of::<f32>(), 64usize),
+			(core::mem::size_of::<f64>(), 32),
+			(core::mem::size_of::<c32>(), 32),
+			(core::mem::size_of::<c64>(), 16),
+		] {
+			// One row below the byte-height floor stays on `nano_gemm`.
+			assert_eq!(
+				select_native_matmul_route(
+					min_rows - 1,
+					2,
+					2,
+					elem_size,
+					true,
+					false,
+					true,
+					true,
+				),
+				NativeMatmulRoute::NanoGemm
+			);
+			// At and above the floor with `k, n in 2..=4` takes the small kernel, both
+			// inside and above `NANO_GEMM_THRESHOLD`.
+			for k in 2..=TALL_TINY_MAX_K {
+				for n in 2..=TALL_TINY_MAX_N {
+					assert_eq!(
+						select_native_matmul_route(
+							min_rows, n, k, elem_size, true, false, true, true,
+						),
+						NativeMatmulRoute::TallTinySmallKernel
+					);
+					assert_eq!(
+						select_native_matmul_route(
+							1024, n, k, elem_size, true, false, true, true,
+						),
+						NativeMatmulRoute::TallTinySmallKernel
+					);
+					assert_eq!(
+						select_native_matmul_route(
+							1025, n, k, elem_size, true, false, true, true,
+						),
+						NativeMatmulRoute::TallTinySmallKernel
+					);
+				}
+			}
+			// Wider `k` or `n` (`> 4`) keeps the existing volume gate.
+			assert_eq!(
+				select_native_matmul_route(
+					128, 5, 2, elem_size, true, false, true, true,
+				),
+				NativeMatmulRoute::NanoGemm
+			);
+			assert_eq!(
+				select_native_matmul_route(
+					128, 2, 5, elem_size, true, false, true, true,
+				),
+				NativeMatmulRoute::NanoGemm
+			);
+			// `allow_nano == false` always keeps the general kernel (triangular leaves).
+			assert_eq!(
+				select_native_matmul_route(
+					1024, 2, 2, elem_size, false, false, true, true,
+				),
+				NativeMatmulRoute::GeneralGemm
+			);
+			// Non-contiguous columns keep `nano_gemm` / `GeneralGemm`.
+			assert_eq!(
+				select_native_matmul_route(
+					1024, 2, 2, elem_size, true, false, false, true,
+				),
+				NativeMatmulRoute::NanoGemm
+			);
+			assert_eq!(
+				select_native_matmul_route(
+					1025, 2, 2, elem_size, true, false, false, true,
+				),
+				NativeMatmulRoute::GeneralGemm
+			);
+			// Parallel dispatch (`is_seq == false`) defers to `GeneralGemm` (`gemm_team`).
+			assert_eq!(
+				select_native_matmul_route(
+					1025, 2, 2, elem_size, true, false, true, false,
+				),
+				NativeMatmulRoute::GeneralGemm
+			);
+			// Well-behaved small cubic / small-QR / wide / deep shapes stay on `nano_gemm`.
+			for (m, n, k) in [
+				(4, 4, 4),
+				(8, 8, 8),
+				(12, 12, 12),
+				(16, 16, 16),
+				(4, 28, 28),
+				(28, 28, 4),
+				(2, 1024, 2),
+				(2, 2, 1024),
+			] {
+				assert_eq!(
+					select_native_matmul_route(
+						m, n, k, elem_size, true, false, true, true,
+					),
+					NativeMatmulRoute::NanoGemm,
+					"elem_size={elem_size} shape=({m},{n},{k})"
+				);
+			}
+		}
+
+		// End-to-end dispatch check through the public `matmul` entry point for all four
+		// native scalar types.
+		#[cfg(feature = "std")]
+		{
+			fn take_route() -> Option<NativeMatmulRoute> {
+				LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take())
+			}
+			macro_rules! check_dispatch {
+				($ty:ty, $one:expr, $min_rows:expr) => {{
+					let run = |m: usize, n: usize, k: usize, row_major: bool| {
+						let a = Mat::<$ty>::from_fn(m, k, |_, _| $one);
+						let b = Mat::<$ty>::from_fn(k, n, |_, _| $one);
+						let _ = take_route();
+						if row_major {
+							let mut d_t = Mat::<$ty>::zeros(n, m);
+							matmul(
+								d_t.as_mut().transpose_mut(),
+								Accum::Replace,
+								a.as_ref(),
+								b.as_ref(),
+								$one,
+								Par::Seq,
+							);
+						} else {
+							let mut d = Mat::<$ty>::zeros(m, n);
+							matmul(
+								d.as_mut(),
+								Accum::Replace,
+								a.as_ref(),
+								b.as_ref(),
+								$one,
+								Par::Seq,
+							);
+						}
+						take_route()
+					};
+					// Affected tall-tiny shapes (previously `NanoGemm` for `m*n*k <= 4096`
+					// and `GeneralGemm` above it) now take `TallTinySmallKernel`.
+					for (m, n, k) in [
+						($min_rows, 2, 2),
+						(128, 2, 2),
+						(256, 2, 3),
+						(682, 3, 2),
+						(683, 3, 2),
+						(1024, 2, 2),
+						(1025, 2, 2),
+						(455, 3, 3),
+						(256, 4, 4),
+					] {
+						assert_eq!(
+							run(m, n, k, false),
+							Some(NativeMatmulRoute::TallTinySmallKernel),
+							"shape=({m},{n},{k})"
+						);
+					}
+					let expected_small = if split_complex::enabled::<$ty>() {
+						NativeMatmulRoute::GeneralGemm
+					} else {
+						NativeMatmulRoute::NanoGemm
+					};
+					// Shapes below the byte-height floor, near-cubic, small-QR, wide/deep,
+					// and non-contiguous tall-tiny keep their existing route.
+					for (m, n, k, row_major) in [
+						($min_rows - 1, 2, 2, false),
+						(4, 4, 4, false),
+						(8, 8, 8, false),
+						(16, 16, 16, false),
+						(4, 28, 28, false),
+						(2, 1024, 2, false),
+						(2, 2, 1024, false),
+						(128, 2, 2, true),
+					] {
+						assert_eq!(
+							run(m, n, k, row_major),
+							Some(expected_small),
+							"shape=({m},{n},{k}) row_major={row_major}"
+						);
+					}
+					assert_eq!(
+						run(32, 32, 32, false),
+						Some(NativeMatmulRoute::GeneralGemm),
+					);
+				}};
+			}
+			check_dispatch!(f64, 1.0_f64, 32);
+			check_dispatch!(f32, 1.0_f32, 64);
+			check_dispatch!(c64, c64::new(1.0, 0.0), 16);
+			check_dispatch!(c32, c32::new(1.0, 0.0), 32);
+		}
+	}
+
+	/// Numerical contract of the tall-tiny small-kernel path across all four native scalar
+	/// types, all supported `(k, n)` pairs in `2..=4 x 2..=4`, non-SIMD-aligned heights,
+	/// `Accum::Replace` (with `NaN`-poisoned destination) and `Accum::Add`, conjugation,
+	/// padded strides, and row-major `rhs` (colmat-rs#438).
+	#[test]
+	fn tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj() {
+		macro_rules! check_dtype {
+			($ty:ty, $tol:expr, $make:expr, $nan:expr, $alphas:expr) => {{
+				for m in [65usize, 131] {
+					for k in 2..=TALL_TINY_MAX_K {
+						for n in 2..=TALL_TINY_MAX_N {
+							let a = Mat::<$ty>::from_fn(m, k, |i, p| {
+								$make(
+									((i * 5 + p * 7) % 13) as f64 * 0.25 - 1.5,
+									((i * 3 + p * 11) % 9) as f64 * 0.25 - 1.0,
+								)
+							});
+							let b_col = Mat::<$ty>::from_fn(k, n, |p, j| {
+								$make(
+									((p * 7 + j * 3) % 11) as f64 * 0.25 - 1.25,
+									((p * 5 + j * 13) % 7) as f64 * 0.25 - 0.75,
+								)
+							});
+							let b_row_backing = b_col.transpose().to_owned();
+							let b_row = b_row_backing.transpose();
+							let init = Mat::<$ty>::from_fn(m, n, |i, j| {
+								$make(
+									((i + 3 * j) % 17) as f64 * 0.125 - 1.0,
+									((2 * i + j) % 11) as f64 * 0.125 - 0.5,
+								)
+							});
+							for b in [b_col.as_ref(), b_row] {
+								for conj_lhs in [Conj::No, Conj::Yes] {
+									for conj_rhs in [Conj::No, Conj::Yes] {
+										for beta in [Accum::Replace, Accum::Add]
+										{
+											for alpha in $alphas {
+												let mut got = match beta {
+													Accum::Replace => {
+														Mat::<$ty>::from_fn(
+															m,
+															n,
+															|_, _| $nan,
+														)
+													},
+													Accum::Add => init.clone(),
+												};
+												let mut expected = init.clone();
+												matmul_with_conj_fallback(
+													expected.as_mut(),
+													a.as_ref(),
+													conj_lhs,
+													b,
+													conj_rhs,
+													beta,
+													alpha,
+												);
+												matmul_with_conj(
+													got.as_mut(),
+													beta,
+													a.as_ref(),
+													conj_lhs,
+													b,
+													conj_rhs,
+													alpha,
+													Par::Seq,
+												);
+												for j in 0..n {
+													for i in 0..m {
+														let diff = (got[(i, j)]
+															- expected[(i, j)])
+															.abs();
+														assert!(
+															diff <= $tol,
+															"m={m} n={n} k={k} beta={beta:?} conj=({conj_lhs:?},{conj_rhs:?}) at ({i},{j}): diff={diff}"
+														);
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}};
+		}
+		check_dtype!(
+			f64,
+			1e-12_f64,
+			|re: f64, _im: f64| re,
+			f64::NAN,
+			[0.0_f64, 1.0, -2.25]
+		);
+		check_dtype!(
+			f32,
+			1e-5_f32,
+			|re: f64, _im: f64| re as f32,
+			f32::NAN,
+			[0.0_f32, 1.0, -2.25]
+		);
+		check_dtype!(
+			c64,
+			1e-12_f64,
+			|re: f64, im: f64| c64::new(re, im),
+			c64::new(f64::NAN, f64::NAN),
+			[c64::new(0.0, 0.0), c64::new(1.0, 0.0), c64::new(1.5, -0.75)]
+		);
+		check_dtype!(
+			c32,
+			1e-4_f32,
+			|re: f64, im: f64| c32::new(re as f32, im as f32),
+			c32::new(f32::NAN, f32::NAN),
+			[c32::new(0.0, 0.0), c32::new(1.0, 0.0), c32::new(1.5, -0.75)]
+		);
 	}
 }

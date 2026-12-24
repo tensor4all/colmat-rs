@@ -3,6 +3,25 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Tall tiny-`k, n` matmul dispatch past the volume-only `nano_gemm` gate (#438)
+
+- **EXPERIMENT (local i9-13900HX paired scan; quiet-host campaign and aarch64 re-measurement open)**:
+  `linalg::matmul::matmul_imp` replaces the volume-only `m * n * k <= 16^3` `nano_gemm` gate with
+  `select_native_matmul_route`, routing sequential contiguous-column tall products with `k, n` in
+  `2..=4` and `m * size_of::<T>() >= 256` (`m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
+  `m >= 16` for `c64`) to a zero-allocation `pulp::WithSimd` fused small-kernel (`tall_tiny`),
+  while keeping near-cubic, small-QR, wide, deep, non-contiguous, `allow_nano = false`, and
+  team-parallel shapes on their existing `nano_gemm` / general GEMM paths
+  ([#438](https://github.com/tensor4all/colmat-rs/issues/438)). On x86_64 AVX2+FMA
+  (i9-13900HX, `no_turbo = 1`, `powersave`, pinned `taskset -c 0`, best of 7): `f64` `k = n = 2`
+  improves 1.8-4.0x inside `16^3` (`m = 32..1024`: 1.01-1.85 -> 0.25-1.03 ns/row), 6.2x at
+  `m = 1025` (1.58 -> 0.25 ns/row), and 1.5-2.0x at `m = 1638..30000`; `f64` `k = 2, n = 3`
+  improves 1.3-4.0x; `f32`/`c64`/`c32` improve 1.2-5.6x across `k, n` in `2..=4`; cubic and
+  small-QR shapes stay unchanged. Guarded by
+  `linalg::matmul::tests::tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`
+  and `linalg::matmul::tests::tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`.
+  [Record](docs/worklogs/2026-12-24-nano-gemm-tall-tiny-gate-438.md).
+
 ## Public secular equation roots (#461)
 
 - **API**: `linalg::evd::secular` exposes individual roots and ranges as
