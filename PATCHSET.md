@@ -20,8 +20,9 @@ upstream `faer`.
   ([#438](https://github.com/tensor4all/colmat-rs/issues/438)). Both `tall_tiny` kernels apply
   `alpha` after dot-product accumulation and skip the trailing scaling multiply when `alpha == 1`.
   In local non-campaign scans on Apple M5 Max (`aarch64`, 1T P-core, `f64`, best of 7), the
-  `(2,2)`/`(2,3)` table beats both pre-PR #472 (`m = 128..1024`: 2.3-3.5x faster; `m = 30000`:
-  1.30-1.47x faster) and PR #472 fused-only `tall_tiny` (`m = 4096..30000`: 1.77-2.67x faster);
+  `(2,2)`/`(2,3)` table beats both pre-PR #472 (`(2,2)` `m = 128..1024`: 2.5-3.5x faster;
+  `(2,3)` `m = 128..640`: 2.3-3.0x faster and `m = 1024`: 1.28x faster; `m = 30000`: 1.30-1.47x
+  faster) and PR #472 fused-only `tall_tiny` (`m = 4096..30000`: 1.77-2.67x faster);
   on x86_64 (`i9-13900HX` AVX2+FMA and `Ryzen AI 9 HX 470` AVX-512, `Par::Seq`, `Accum::Replace`,
   `alpha = 1`), the measured tall-tiny cells across `f64`/`f32`/`c64`/`c32` improve over
   `nano_gemm` inside `16^3` and over `private_gemm_x86` above `16^3`. Guarded by
