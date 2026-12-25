@@ -36,12 +36,14 @@ Issue: [colmat-rs#438](https://github.com/tensor4all/colmat-rs/issues/438).
     `const { !T::IS_REAL }`. Skipping the redundant `alpha == 1` multiply is material on
     complex types (`c64`/`c32`): on Zen 5 AVX-512, scaling unconditionally after accumulation
     made `tall_tiny` (AVX2 `pulp`) 6-14% slower than AVX-512 `private_gemm_x86` at
-    `(683..4096, 2, 3)`, whereas skipping the unit multiply brings it to 1.60-1.86x faster.
+    `(683..4096, 2, 3)`. With the unit multiply skipped, the displayed Zen 5 `c64` cells
+    at `(683, 2, 3)` and `(4096, 2, 3)` show 1.60-1.74x speedups over `private_gemm_x86`.
   - Near-cubic (`4^3..16^3`), small-QR (`4x28x28`, `28x28x4`, `28x4x28`), wide/deep tiny-`m`,
-    below-floor, and non-contiguous products stay on `NanoGemm` (`<= 16^3`); `allow_nano == false`
-    (diagonal leaves of large triangular products) and parallel team calls (`par_width >= 2`)
-    stay on `GeneralGemm`. Split-complex calls also stay on `GeneralGemm`, even when the
-    shape and strides would otherwise qualify for tall-tiny.
+    below-floor, and non-contiguous products that don't qualify for tall-tiny still use
+    `NanoGemm` within `16^3` when nano is allowed and split-complex is off. An effective
+    team width greater than one excludes the tall-tiny kernel but does not exclude `NanoGemm`.
+    When `allow_nano == false` (diagonal leaves of large triangular products) or split-complex
+    is enabled, the route is `GeneralGemm`.
 
 ## Local measurements (x86_64 i9-13900HX, AVX2+FMA)
 

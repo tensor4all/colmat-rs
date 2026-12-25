@@ -5970,26 +5970,22 @@ mod tests {
 						let a = Mat::<$ty>::from_fn(m, k, |_, _| $one);
 						let b = Mat::<$ty>::from_fn(k, n, |_, _| $one);
 						let _ = take_route();
-						if row_major {
-							let mut d_t = Mat::<$ty>::zeros(n, m);
-							matmul(
-								d_t.as_mut().transpose_mut(),
-								Accum::Replace,
-								a.as_ref(),
-								b.as_ref(),
-								$one,
-								Par::Seq,
-							);
+						let (rows, cols) = if row_major { (n, m) } else { (m, n) };
+						let mut d = Mat::<$ty>::zeros(rows, cols);
+						let dst = if row_major {
+							d.as_mut().transpose_mut()
 						} else {
-							let mut d = Mat::<$ty>::zeros(m, n);
-							matmul(
-								d.as_mut(),
-								Accum::Replace,
-								a.as_ref(),
-								b.as_ref(),
-								$one,
-								Par::Seq,
-							);
+							d.as_mut()
+						};
+						matmul(dst, Accum::Replace, a.as_ref(), b.as_ref(), $one, Par::Seq);
+						let expected = <$ty as ComplexFieldExt>::from_f64(k as f64);
+						for j in 0..cols {
+							for i in 0..rows {
+								assert_eq!(
+									d[(i, j)], expected,
+									"shape=({m},{n},{k}) row_major={row_major} storage entry=({i},{j})"
+								);
+							}
 						}
 						take_route()
 					};
