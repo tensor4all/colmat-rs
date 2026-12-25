@@ -269,17 +269,12 @@ mod linux_run {
 	use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 	use std::thread::JoinHandle;
 
-	/// Every thread of this process except `skip` (the sampler, which is not a team thread):
-	/// tid -> (utime+stime ticks, last cpu, voluntary, involuntary ctx switches).
-	pub fn tasks(skip: Option<u32>) -> BTreeMap<u32, (u64, i32, u64, u64)> {
+	/// Team participant TID -> (utime+stime ticks, last CPU, voluntary, involuntary switches).
+	pub fn tasks(tids: &[u32]) -> BTreeMap<u32, (u64, i32, u64, u64)> {
 		let mut m = BTreeMap::new();
-		for e in std::fs::read_dir("/proc/self/task").unwrap() {
-			let p = e.unwrap().path();
-			let tid: u32 =
-				p.file_name().unwrap().to_str().unwrap().parse().unwrap();
-			if Some(tid) == skip {
-				continue;
-			}
+		for &tid in tids {
+			let p =
+				std::path::Path::new("/proc/self/task").join(tid.to_string());
 			let Ok(stat) = std::fs::read_to_string(p.join("stat")) else {
 				continue;
 			};
@@ -310,20 +305,13 @@ mod linux_run {
 		assert!(ok, "taskset -pc {cpu} {tid} failed");
 	}
 
-	/// `(tid, state, cpu)` of every thread of this process except `skip`.
-	fn states(skip: u32) -> Vec<(u32, char, i32)> {
+	/// `(tid, state, cpu)` of the team participants.
+	pub fn states(tids: &[u32]) -> Vec<(u32, char, i32)> {
 		let mut v = Vec::new();
-		let Ok(rd) = std::fs::read_dir("/proc/self/task") else {
-			return v;
-		};
-		for e in rd {
-			let p = e.unwrap().path();
-			let tid: u32 =
-				p.file_name().unwrap().to_str().unwrap().parse().unwrap();
-			if tid == skip {
-				continue;
-			}
-			let Ok(stat) = std::fs::read_to_string(p.join("stat")) else {
+		for &tid in tids {
+			let Ok(stat) =
+				std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+			else {
 				continue;
 			};
 			if let Some((state, _, cpu)) = parse_proc_stat(&stat) {
@@ -470,13 +458,12 @@ mod linux_run {
 				.acquire_timeout(std::time::Duration::from_secs(30)),
 		);
 
-		// Optional sampler thread, pinned and idle before the team starts.
-		let sampler = std::env::var("PROBE_SAMPLE").ok().map(|c| {
-			let cpu: usize = c.parse().expect("invalid PROBE_SAMPLE CPU id");
+		// Create the optional sampler once the team has reported its participant TIDs.
+		let spawn_sampler = |cpu, tids: Vec<u32>| {
 			Sampler::spawn(
 				move || pin_tid(my_tid(), cpu),
-				|index| {
-					let st = states(my_tid());
+				move |index| {
+					let st = states(&tids);
 					let mut per_cpu = BTreeMap::new();
 					let mut running = 0u64;
 					for &(_, state, cpu) in &st {
@@ -491,18 +478,30 @@ mod linux_run {
 					(per_cpu.values().any(|&c| c >= 2), running)
 				},
 			)
-		});
-		let sampler_tid = sampler.as_ref().map(|s| s.tid);
-
+		};
 		let pool = builder.build().unwrap();
 		let team = pool.into_team(w).unwrap();
 		let pool_ref = team.pool();
 		let mut exec = team.exec(w);
 
 		exec.team(|mut t| {
-			if let Some(cpus) = pin.clone() {
-				t.reborrow()
-					.run(|i, _| pin_tid(my_tid(), cpus[i % cpus.len()]));
+			let tids = std::sync::Mutex::new(Vec::with_capacity(w));
+			t.reborrow().run(|i, _| {
+				let tid = my_tid();
+				if let Some(cpus) = &pin {
+					pin_tid(tid, cpus[i % cpus.len()]);
+				}
+				tids.lock().unwrap().push(tid);
+			});
+			let mut tids = tids.into_inner().unwrap();
+			tids.sort_unstable();
+			let sampler = std::env::var("PROBE_SAMPLE").ok().map(|cpu| {
+				spawn_sampler(cpu.parse().expect("invalid PROBE_SAMPLE CPU id"), tids.clone())
+			});
+			if let Some(s) = &sampler {
+				debug_assert!(!tids.contains(&s.tid));
+			}
+			if let Some(cpus) = &pin {
 				println!(
 					"pinned: participant i on cpu list[i % len] of {cpus:?}"
 				);
@@ -518,7 +517,7 @@ mod linux_run {
 			let mut mem = MemBuffer::new(req);
 			let mut q = Mat::<f64>::zeros(bs, n);
 			let mut times = Vec::with_capacity(reps);
-			let before = tasks(sampler_tid);
+			let before = tasks(&tids);
 			stats::enable(true);
 			let _ = stats::take();
 			#[cfg(feature = "team-trace")]
@@ -548,6 +547,7 @@ mod linux_run {
 					stacked.push(s.end());
 				}
 			}
+			let after = tasks(&tids);
 
 			#[cfg(feature = "team-trace")]
 			{
@@ -642,7 +642,6 @@ mod linux_run {
 
 			stats::enable(false);
 			let s = stats::take();
-			let after = tasks(sampler_tid);
 			let mut sorted = times.clone();
 			sorted.sort_by(f64::total_cmp);
 			println!(
@@ -685,12 +684,11 @@ mod linux_run {
 				total_vol,
 				total_invol,
 			);
+			if let Some(s) = sampler {
+				s.stop();
+			}
 		})
 		.unwrap();
-
-		if let Some(s) = sampler {
-			s.stop();
-		}
 	}
 }
 
@@ -865,14 +863,16 @@ nonvoluntary_ctxt_switches:\t42
 	#[cfg(all(target_os = "linux", feature = "threadteam"))]
 	#[test]
 	fn tasks_leaves_out_the_sampler_thread() {
-		use super::linux_run::{Sampler, my_tid, tasks};
+		use super::linux_run::{Sampler, my_tid, states, tasks};
 
 		let sampler = Sampler::spawn(|| {}, |_| (false, 0));
-		assert_ne!(sampler.tid, my_tid());
-		assert!(tasks(None).contains_key(&sampler.tid));
-		let team = tasks(Some(sampler.tid));
-		assert!(!team.contains_key(&sampler.tid));
-		assert!(team.contains_key(&my_tid()));
+		let tid = my_tid();
+		assert_ne!(sampler.tid, tid);
+		assert!(tasks(&[tid, sampler.tid]).contains_key(&sampler.tid));
+		assert_eq!(tasks(&[tid]).into_keys().collect::<Vec<_>>(), [tid]);
+		let sampled = states(&[tid]);
+		assert_eq!(sampled.len(), 1);
+		assert_eq!(sampled[0].0, tid);
 		sampler.stop();
 	}
 }
