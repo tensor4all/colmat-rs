@@ -28,6 +28,10 @@ fn sqrt_f32(x: f32) -> f32 {
 }
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(
+	clippy::chunks_exact_to_as_chunks,
+	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
+)]
 fn mul_ratio_range_f64<S: pulp::Simd>(
 	simd: S,
 	di: f64,
@@ -129,6 +133,10 @@ fn weight_f64<S: pulp::Simd>(
 }
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(
+	clippy::chunks_exact_to_as_chunks,
+	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
+)]
 fn mul_ratio_range_f32<S: pulp::Simd>(
 	simd: S,
 	di: f32,
@@ -444,6 +452,10 @@ pub(super) fn weights<T: RealField>(
 }
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(
+	clippy::chunks_exact_to_as_chunks,
+	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
+)]
 fn column_f64<S: pulp::Simd>(
 	simd: S,
 	col: &mut [f64],
@@ -525,6 +537,10 @@ fn column_f64<S: pulp::Simd>(
 }
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(
+	clippy::chunks_exact_to_as_chunks,
+	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
+)]
 fn column_f32<S: pulp::Simd>(
 	simd: S,
 	col: &mut [f32],

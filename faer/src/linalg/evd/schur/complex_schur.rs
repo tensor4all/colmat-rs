@@ -59,15 +59,11 @@ fn lahqr<T: ComplexField>(
 			}
 			break;
 		}
-		let istart_m;
-		let istop_m;
-		if want_t {
-			istart_m = 0;
-			istop_m = n;
+		let (istart_m, istop_m) = if want_t {
+			(0, n)
 		} else {
-			istart_m = istart;
-			istop_m = istop;
-		}
+			(istart, istop)
+		};
 		for i in (istart + 1..istop).rev() {
 			if A[(i, i - 1)].abs1() < *smlnum {
 				A[(i, i - 1)] = zero();

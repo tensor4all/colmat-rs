@@ -346,23 +346,19 @@ pub(super) fn generalized_eigval_2x2<T: RealField>(
 	let as22;
 	let ss;
 	let abi22;
-	let pp;
-	let shift;
-	if s1.abs() <= s2.abs() {
+	let (pp, shift) = if s1.abs() <= s2.abs() {
 		as12 = a12 - s1 * b12;
 		as22 = a22 - s1 * b22;
 		ss = a21 * (binv11 * binv22);
 		abi22 = as22 * binv22 - &ss * b12;
-		pp = half * &abi22;
-		shift = s1;
+		(half * &abi22, s1)
 	} else {
 		as12 = a12 - s2 * b12;
 		as11 = a11 - s2 * b11;
 		ss = a21 * (binv11 * binv22);
 		abi22 = -&ss * b12;
-		pp = half * (as11 * binv11 + &abi22);
-		shift = s2;
-	}
+		(half * (as11 * binv11 + &abi22), s2)
+	};
 	let qq = &ss * as12;
 	let discr;
 	let r;
@@ -550,20 +546,19 @@ fn hessenberg_to_qz_unblocked<T: RealField>(
 							break 'goto70;
 						}
 						for j in (ilo..ilast).rev() {
-							let ilazro: bool;
 							let mut ilazr2: bool;
-							if j == ilo {
-								ilazro = true;
+							let ilazro: bool = if j == ilo {
+								true
 							} else if H[(j, j - 1)].abs()
 								<= safmin.fmax(
 									&ulp * (H[(j, j)].abs()
 										+ H[(j - 1, j - 1)].abs()),
 								) {
 								H[(j, j - 1)] = zero();
-								ilazro = true;
+								true
 							} else {
-								ilazro = false;
-							}
+								false
+							};
 							if T[(j, j)].abs() < btol {
 								T[(j, j)] = zero();
 								ilazr2 = false;
@@ -2527,15 +2522,11 @@ fn aggressive_early_deflation<T: RealField>(
 			}
 		}
 	}
-	let istartm;
-	let istopm;
-	if !eigvals_only {
-		istartm = 0;
-		istopm = n - 1;
+	let (istartm, istopm) = if !eigvals_only {
+		(0, n - 1)
 	} else {
-		istartm = ilo;
-		istopm = ihi;
-	}
+		(ilo, ihi)
+	};
 	if istopm - ihi > 0 {
 		let (mut work, _) = unsafe {
 			linalg::temp_mat_uninit::<T, _, _>(jw, istopm - ihi, stack)
@@ -3105,15 +3096,11 @@ fn multishift_sweep<T: RealField>(
 	if ilo >= ihi {
 		return;
 	}
-	let istartm;
-	let istopm;
-	if !eigvals_only {
-		istartm = 0;
-		istopm = n - 1;
+	let (istartm, istopm) = if !eigvals_only {
+		(0, n - 1)
 	} else {
-		istartm = ilo;
-		istopm = ihi;
-	}
+		(ilo, ihi)
+	};
 	let nblock_desired = QC.ncols();
 	for i in (0..nshifts - 2).step_by(2) {
 		if si[i] != -&si[i + 1] {

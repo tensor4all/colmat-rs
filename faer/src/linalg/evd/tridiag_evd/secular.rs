@@ -710,6 +710,10 @@ fn solve_last_two_pole(a: f64, delta: f64, a1: f64, a2: f64) -> f64 {
 }
 
 #[inline(always)]
+#[allow(
+	clippy::chunks_exact_to_as_chunks,
+	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
+)]
 fn eval_range_f64<S: pulp::Simd>(
 	simd: S,
 	d: &[f64],
@@ -755,6 +759,10 @@ fn eval_range_f64<S: pulp::Simd>(
 }
 
 #[inline(always)]
+#[allow(
+	clippy::chunks_exact_to_as_chunks,
+	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
+)]
 fn eval_range_f32<S: pulp::Simd>(
 	simd: S,
 	d: &[f32],

@@ -470,17 +470,16 @@ pub(super) fn qr_algorithm<T: RealField>(
 			let t11 = diag[end1].abs2() + subdiag[end2].abs2();
 			let t01 = &diag[end2] * &subdiag[end2];
 			let t01_2 = &t01.abs2();
-			let mu;
-			if *t01_2 > *sml {
+			let mu = if *t01_2 > *sml {
 				let d = &(t00 - &t11).mul_pow2(from_f64::<T>(0.5));
 				let mut delta = (d.abs2() + t01_2).sqrt();
 				if *d < zero() {
 					delta = -delta;
 				}
-				mu = t11 - t01_2 / (d + delta);
+				t11 - t01_2 / (d + delta)
 			} else {
-				mu = t11;
-			}
+				t11
+			};
 			let mut y = diag[start].abs2() - mu;
 			let mut z = &diag[start] * &subdiag[start];
 			for k in start..end1 {
