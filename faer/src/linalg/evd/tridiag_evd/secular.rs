@@ -710,6 +710,7 @@ fn solve_last_two_pole(a: f64, delta: f64, a1: f64, a2: f64) -> f64 {
 }
 
 #[inline(always)]
+#[allow(unknown_lints, reason = "This Clippy lint is absent on Rust 1.96")]
 #[allow(
 	clippy::chunks_exact_to_as_chunks,
 	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
@@ -759,6 +760,7 @@ fn eval_range_f64<S: pulp::Simd>(
 }
 
 #[inline(always)]
+#[allow(unknown_lints, reason = "This Clippy lint is absent on Rust 1.96")]
 #[allow(
 	clippy::chunks_exact_to_as_chunks,
 	reason = "Keep the SIMD pair iterator and its remainder handling unchanged"
