@@ -1741,6 +1741,7 @@ mod tall_tiny {
 						} = self;
 						let m = dst.nrows();
 						let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), m);
+						let unit_alpha = *alpha == one::<T>();
 						let alpha = simd.splat(alpha);
 						let indices = simd.indices();
 						let lhs_cols: [ColRef<'_, T, Dim<'M>, ContiguousFwd>;
@@ -1759,7 +1760,7 @@ mod tall_tiny {
 								core::array::from_fn(|p| simd.splat(&rhs[j][p]))
 							});
 						macro_rules! run_loop {
-							($mul:ident, $mul_add:ident, $add_dst:expr) => {{
+							($mul:ident, $mul_add:ident, $add_dst:expr, $unit_alpha:expr) => {{
 								simd_iter!(for i in [indices] {
 									let a0 = simd.read(lhs_cols[0], i);
 									let mut acc: [T::SimdVec<S>; N] =
@@ -1775,7 +1776,11 @@ mod tall_tiny {
 										}
 									}
 									for j in 0..N {
-										let scaled = simd.mul(acc[j], alpha);
+										let scaled = if $unit_alpha {
+											acc[j]
+										} else {
+											simd.mul(acc[j], alpha)
+										};
 										let out = if $add_dst {
 											simd.add(
 												simd.read(
@@ -1797,20 +1802,54 @@ mod tall_tiny {
 							}};
 						}
 						if const { !T::IS_REAL } && conj_lhs.is_conj() {
-							match beta {
-								Accum::Replace => {
-									run_loop!(conj_mul, conj_mul_add, false)
+							match (beta, unit_alpha) {
+								(Accum::Replace, true) => {
+									run_loop!(
+										conj_mul,
+										conj_mul_add,
+										false,
+										true
+									)
 								},
-								Accum::Add => {
-									run_loop!(conj_mul, conj_mul_add, true)
+								(Accum::Replace, false) => {
+									run_loop!(
+										conj_mul,
+										conj_mul_add,
+										false,
+										false
+									)
+								},
+								(Accum::Add, true) => {
+									run_loop!(
+										conj_mul,
+										conj_mul_add,
+										true,
+										true
+									)
+								},
+								(Accum::Add, false) => {
+									run_loop!(
+										conj_mul,
+										conj_mul_add,
+										true,
+										false
+									)
 								},
 							}
 						} else {
-							match beta {
-								Accum::Replace => {
-									run_loop!(mul, mul_add, false)
+							match (beta, unit_alpha) {
+								(Accum::Replace, true) => {
+									run_loop!(mul, mul_add, false, true)
 								},
-								Accum::Add => run_loop!(mul, mul_add, true),
+								(Accum::Replace, false) => {
+									run_loop!(mul, mul_add, false, false)
+								},
+								(Accum::Add, true) => {
+									run_loop!(mul, mul_add, true, true)
+								},
+								(Accum::Add, false) => {
+									run_loop!(mul, mul_add, true, false)
+								},
 							}
 						}
 					}
@@ -5807,6 +5846,7 @@ mod tests {
 	#[test]
 	fn tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano()
 	{
+		assert_eq!(NANO_GEMM_THRESHOLD, 16 * 16 * 16);
 		// Exact gate boundaries across all four native element sizes.
 		for (elem_size, min_rows) in [
 			(core::mem::size_of::<f32>(), 64usize),
@@ -5829,27 +5869,19 @@ mod tests {
 				NativeMatmulRoute::NanoGemm
 			);
 			// At and above the floor with `k, n in 2..=4` takes the small kernel, both
-			// inside and above `NANO_GEMM_THRESHOLD`.
+			// inside and above `NANO_GEMM_THRESHOLD` (including the exact old 16^3 cutoff
+			// boundaries `m = 1024/1025` for `k = n = 2` and `m = 682/683` for `k = 2, n = 3`).
 			for k in 2..=TALL_TINY_MAX_K {
 				for n in 2..=TALL_TINY_MAX_N {
-					assert_eq!(
-						select_native_matmul_route(
-							min_rows, n, k, elem_size, true, false, true, true,
-						),
-						NativeMatmulRoute::TallTinySmallKernel
-					);
-					assert_eq!(
-						select_native_matmul_route(
-							1024, n, k, elem_size, true, false, true, true,
-						),
-						NativeMatmulRoute::TallTinySmallKernel
-					);
-					assert_eq!(
-						select_native_matmul_route(
-							1025, n, k, elem_size, true, false, true, true,
-						),
-						NativeMatmulRoute::TallTinySmallKernel
-					);
+					for m in [min_rows, 682, 683, 1024, 1025] {
+						assert_eq!(
+							select_native_matmul_route(
+								m, n, k, elem_size, true, false, true, true,
+							),
+							NativeMatmulRoute::TallTinySmallKernel,
+							"elem_size={elem_size} shape=({m},{n},{k})"
+						);
+					}
 				}
 			}
 			// Wider `k` or `n` (`> 4`) keeps the existing volume gate.
@@ -5872,7 +5904,7 @@ mod tests {
 				),
 				NativeMatmulRoute::GeneralGemm
 			);
-			// Non-contiguous columns keep `nano_gemm` / `GeneralGemm`.
+			// Non-contiguous columns keep `nano_gemm` / `GeneralGemm` across both 16^3 boundaries.
 			assert_eq!(
 				select_native_matmul_route(
 					1024, 2, 2, elem_size, true, false, false, true,
@@ -5882,6 +5914,18 @@ mod tests {
 			assert_eq!(
 				select_native_matmul_route(
 					1025, 2, 2, elem_size, true, false, false, true,
+				),
+				NativeMatmulRoute::GeneralGemm
+			);
+			assert_eq!(
+				select_native_matmul_route(
+					682, 3, 2, elem_size, true, false, false, true,
+				),
+				NativeMatmulRoute::NanoGemm
+			);
+			assert_eq!(
+				select_native_matmul_route(
+					683, 3, 2, elem_size, true, false, false, true,
 				),
 				NativeMatmulRoute::GeneralGemm
 			);
@@ -6032,7 +6076,8 @@ mod tests {
 	#[test]
 	fn tall_tiny_scales_after_dot_product() {
 		let lhs = Mat::from_fn(32, 2, |_, _| f64::MIN_POSITIVE);
-		let rhs = Mat::from_fn(2, 2, |_, _| f64::from_bits(0x7fd0_0000_0000_0000));
+		let rhs =
+			Mat::from_fn(2, 2, |_, _| f64::from_bits(0x7fd0_0000_0000_0000));
 		let mut dst = Mat::zeros(32, 2);
 		matmul(
 			dst.as_mut(),
@@ -6042,11 +6087,32 @@ mod tests {
 			4.0,
 			Par::Seq,
 		);
+		#[cfg(feature = "std")]
 		assert_eq!(
 			LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
 			Some(NativeMatmulRoute::TallTinySmallKernel),
 		);
 		assert_eq!(dst, Mat::from_fn(32, 2, |_, _| 8.0));
+
+		// Also cover large finite RHS with small LHS where pre-scaling RHS by `alpha`
+		// would overflow to `+inf` before contracting.
+		let lhs_small = Mat::from_fn(32, 2, |_, _| 0.125_f64);
+		let rhs_large = Mat::from_fn(2, 2, |_, _| f64::MAX / 2.0);
+		let mut dst_large = Mat::zeros(32, 2);
+		matmul(
+			dst_large.as_mut(),
+			Accum::Replace,
+			lhs_small.as_ref(),
+			rhs_large.as_ref(),
+			4.0,
+			Par::Seq,
+		);
+		#[cfg(feature = "std")]
+		assert_eq!(
+			LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
+			Some(NativeMatmulRoute::TallTinySmallKernel),
+		);
+		assert_eq!(dst_large, Mat::from_fn(32, 2, |_, _| f64::MAX / 2.0));
 	}
 
 	/// Numerical contract of the tall-tiny small-kernel path across all four native scalar

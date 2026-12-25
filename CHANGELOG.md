@@ -8,16 +8,15 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   `m * size_of::<T>() >= 256` bytes — i.e. `m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
   `m >= 16` for `c64` — on contiguous column-major `dst`/`lhs` when running sequentially) to a
   fused contiguous-column SIMD small-kernel instead of using the volume-only
-  `m * n * k <= 16^3` `nano_gemm` gate (#438). Near-cubic, small-QR, wide, deep, and
-  non-contiguous shapes keep their existing `nano_gemm` / general GEMM routes, as do calls
-  with split-complex enabled. Where the kernel changes, floating-point results can differ
-  in the last bits. No API change.
-  Local i9-13900HX (x86_64 AVX2+FMA, `no_turbo = 1`, `Par::Seq`, `Accum::Replace`, best of 7):
-  `f64` `k = n = 2` drops from 1.01-1.85 ns/row (`m = 32..1024`) and 1.41-1.58 ns/row
-  (`m = 1025..30000`) to 0.25-1.03 ns/row (1.8-4.0x faster inside `16^3`, 6.2x at `m = 1025`,
-  1.5-2.0x at `m = 1638..30000`); `f64` `k = 2, n = 3` drops by 1.3-4.0x; `f32`/`c64`/`c32`
-  across `k, n` in `2..=4` drop by 1.2-5.6x in the earlier scan. No separate-route
-  `f64`/`c64` acceptance timings yet; the certified quiet-host campaign is pending.
+  `m * n * k <= 16^3` `nano_gemm` gate (#438). `NANO_GEMM_THRESHOLD` (`16^3`) is unchanged;
+  near-cubic, small-QR, wide, deep, non-contiguous, `allow_nano = false`, parallel team, and
+  split-complex calls keep their existing `nano_gemm` / general GEMM routes. Where the kernel
+  changes, floating-point results can differ in the last bits. No API change.
+  Local non-campaign x86_64 probes (`i9-13900HX` AVX2+FMA and `Ryzen AI 9 HX 470` AVX-512,
+  `Par::Seq`, `Accum::Replace`, `alpha = 1`) improve the measured tall-tiny cells across
+  `f64`/`f32`/`c64`/`c32` against both `nano_gemm` (`m * n * k <= 16^3`) and `private_gemm_x86`
+  (`m * n * k > 16^3`). Certified quiet-host `faer-benchmark` x86-64 and AArch64 campaign
+  acceptance remains pending.
 - The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
   It needs a basis of at least 1 MiB, a target with at least four rows per column, row tasks deep
   enough to hold the basis' triangular block, and a cost estimate that says the row split's three

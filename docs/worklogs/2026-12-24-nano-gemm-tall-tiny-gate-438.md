@@ -22,14 +22,21 @@ Issue: [colmat-rs#438](https://github.com/tensor4all/colmat-rs/issues/438).
     `k in 2..=4`, `n in 2..=4`, and `m * size_of::<T>() >= 256` bytes (`m >= 64` for `f32`,
     `m >= 32` for `f64`/`c32`, `m >= 16` for `c64`) take `tall_tiny::matmul`.
   - The 256-byte column-height floor (8 AVX2 vectors / 16 NEON vectors) matches the measured
-    crossover across all four native scalar types: `f32` at `m = 32` (4 AVX2 vectors) was 3-9%
-    slower than `nano_gemm` on `(2, 3)` and `(3, 3)`, whereas from `m * size_of::<T>() >= 256`
-    every `(k, n)` in `2..=4 x 2..=4` across `f64`/`f32`/`c64`/`c32` wins decisively.
-  - `tall_tiny::matmul` loads each of the `k` source columns once per SIMD vector via `SimdCtx`
-    and accumulates all `n` destination columns in registers using fused `mul_add` before adding
+    crossover in the local non-campaign scans: `f32` at `m = 32` (4 AVX2 vectors) was 3-9%
+    slower than `nano_gemm` on `(2, 3)` and `(3, 3)` on `i9-13900HX`, whereas at and above
+    `m * size_of::<T>() >= 256` every measured cell in the local `i9-13900HX` and Zen 5
+    (`Ryzen AI 9 HX 470`) probes below beats `nano_gemm` inside `16^3` and `private_gemm_x86`
+    above `16^3` (including all nine `(k, n)` pairs in `2..=4 x 2..=4` at `m = 256` across
+    `f64`/`f32`/`c64`/`c32` on Zen 5).
+  - `tall_tiny::matmul` loads each of the `k` source columns once per SIMD vector via `SimdCtx`,
+    accumulates all `n` destination columns in registers using fused `mul_add`, applies `alpha`
+    after dot-product accumulation (skipping the trailing multiply when `alpha == 1`), and adds
     `dst` on `Accum::Add` (zero heap allocation, supports `no_std`, all `Conj` combinations,
     and preserves LU/LLT bit-identity on x86_64). Real types skip dead conjugation loops via
-    `const { !T::IS_REAL }`.
+    `const { !T::IS_REAL }`. Skipping the redundant `alpha == 1` multiply is material on
+    complex types (`c64`/`c32`): on Zen 5 AVX-512, scaling unconditionally after accumulation
+    made `tall_tiny` (AVX2 `pulp`) 6-14% slower than AVX-512 `private_gemm_x86` at
+    `(683..4096, 2, 3)`, whereas skipping the unit multiply brings it to 1.60-1.86x faster.
   - Near-cubic (`4^3..16^3`), small-QR (`4x28x28`, `28x28x4`, `28x4x28`), wide/deep tiny-`m`,
     below-floor, and non-contiguous products stay on `NanoGemm` (`<= 16^3`); `allow_nano == false`
     (diagonal leaves of large triangular products) and parallel team calls (`par_width >= 2`)
@@ -101,19 +108,66 @@ column-major `Mat<T>`):
 | `(2, 2, 1024)` | 2827.5 ns | 2774.6 ns |
 | `(2, 1024, 2)` | 1930.6 ns | 1888.1 ns |
 
+## Local non-campaign measurements (x86_64 Zen 5, Ryzen AI 9 HX 470, AVX-512 `private_gemm_x86`)
+
+Release build (`--release`), shared worker host `evo` (AMD Ryzen AI 9 HX 470, `performance`
+governor, `boost = 1`, loadavg ~3.5, best of 7 timed loops, `Par::Seq`, `Accum::Replace`,
+`alpha = 1`, column-major `Mat<T>`). Separate-route local probe comparing `nano_gemm::planless`,
+`private_gemm_x86::gemm` (runtime AVX-512), and `colmat::linalg::matmul::matmul` (`tall_tiny`
+at/above the 256-byte floor via AVX2 `pulp`). All numbers below are local, non-campaign probes:
+
+| dtype | shape `(m, k, n)` | `nano` (ns/row) | `general` AVX-512 (ns/row) | `colmat` after (ns/row) | before route | before/after |
+|---|---|---:|---:|---:|---|---:|
+| `f64` | `(256, 2, 2)` | 0.632 | 0.524 | 0.229 | `nano` | 2.77x |
+| `f64` | `(1024, 2, 2)` | 0.606 | 0.319 | 0.171 | `nano` | 3.55x |
+| `f64` | `(1025, 2, 2)` | 0.611 | 0.329 | 0.177 | `general` | 1.86x |
+| `f64` | `(4096, 2, 2)` | 0.600 | 0.362 | 0.213 | `general` | 1.70x |
+| `f64` | `(256, 2, 3)` | 0.802 | 0.626 | 0.305 | `nano` | 2.63x |
+| `f64` | `(682, 2, 3)` | 0.782 | 0.469 | 0.274 | `nano` | 2.86x |
+| `f64` | `(683, 2, 3)` | 0.785 | 0.467 | 0.278 | `general` | 1.68x |
+| `f64` | `(1024, 2, 3)` | 0.783 | 0.433 | 0.255 | `general` | 1.70x |
+| `f64` | `(1025, 2, 3)` | 0.786 | 0.430 | 0.267 | `general` | 1.61x |
+| `f64` | `(4096, 2, 3)` | 0.757 | 0.453 | 0.247 | `general` | 1.84x |
+| `f32` | `(256, 2, 2)` | 0.340 | 0.394 | 0.200 | `nano` | 1.70x |
+| `f32` | `(1024, 2, 2)` | 0.323 | 0.197 | 0.106 | `nano` | 3.03x |
+| `f32` | `(1025, 2, 2)` | 0.318 | 0.203 | 0.108 | `general` | 1.87x |
+| `f32` | `(4096, 2, 2)` | 0.312 | 0.215 | 0.088 | `general` | 2.43x |
+| `f32` | `(682, 2, 3)` | 0.414 | 0.283 | 0.175 | `nano` | 2.36x |
+| `f32` | `(683, 2, 3)` | 0.413 | 0.282 | 0.174 | `general` | 1.62x |
+| `f32` | `(4096, 2, 3)` | 0.371 | 0.247 | 0.159 | `general` | 1.55x |
+| `c64` | `(256, 2, 2)` | 2.215 | 1.270 | 0.727 | `nano` | 3.05x |
+| `c64` | `(1024, 2, 2)` | 2.105 | 1.274 | 0.654 | `nano` | 3.22x |
+| `c64` | `(1025, 2, 2)` | 2.086 | 1.331 | 0.650 | `general` | 2.05x |
+| `c64` | `(4096, 2, 2)` | 2.063 | 1.139 | 0.621 | `general` | 1.83x |
+| `c64` | `(682, 2, 3)` | 3.487 | 1.584 | 0.980 | `nano` | 3.56x |
+| `c64` | `(683, 2, 3)` | 3.469 | 1.582 | 0.992 | `general` | 1.60x |
+| `c64` | `(4096, 2, 3)` | 3.477 | 1.606 | 0.922 | `general` | 1.74x |
+| `c32` | `(256, 2, 2)` | 1.081 | 0.779 | 0.427 | `nano` | 2.53x |
+| `c32` | `(1024, 2, 2)` | 1.023 | 0.569 | 0.334 | `nano` | 3.07x |
+| `c32` | `(1025, 2, 2)` | 1.019 | 0.572 | 0.349 | `general` | 1.64x |
+| `c32` | `(4096, 2, 2)` | 0.998 | 0.613 | 0.311 | `general` | 1.97x |
+| `c32` | `(682, 2, 3)` | 1.788 | 0.847 | 0.522 | `nano` | 3.43x |
+| `c32` | `(683, 2, 3)` | 1.783 | 0.844 | 0.526 | `general` | 1.61x |
+| `c32` | `(4096, 2, 3)` | 1.748 | 0.825 | 0.463 | `general` | 1.78x |
+
+At `m = 256`, all nine `(k, n)` pairs in `2..=4 x 2..=4` across all four dtypes beat `nano_gemm`
+in this local probe (`f64`: 1.56-2.77x; `f32`: 1.36-1.95x; `c64`: 1.82-3.36x; `c32`: 1.35-3.09x).
+
 ## Verification conclusions and constraints
 
-- Verified locally on x86_64 (i9-13900HX): dispatch-choice regression test
-  (`tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`), full
-  4-dtype numerical & conjugation test
-  (`tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`), `linalg::matmul` + BLAS
-  sweep, `linalg::lu` (including bit-identity checks), `no_step_alloc`, `no_std` build, and
-  ISA gate (`scripts/check-isa-gate.sh`).
-- Local timings were taken on a shared worker host (`no_turbo = 1`, `powersave`, background
-  load > 0). Quiet-host campaign acceptance and aarch64 (Apple M-series / NEON) re-measurement
-  remain open; upstream faer was not measured separately (`NANO_GEMM_THRESHOLD = 16^3` is
-  inherited from upstream).
-- PR #472 follow-up: the separated f64/c64 sweep was not run. On `minisforum`, all
-  available CPUs (`0-23`) share one L3 domain, so no CPU is available for the required
-  out-of-domain observer (`powersave`, `no_turbo=1`). The earlier guard table is not a
-  fresh 3% acceptance check: `(4, 4, 4)` was 45.7 vs 44.0 ns/call (+3.9%).
+- Verified locally on x86_64: route-level and end-to-end dispatch regression tests
+  (`tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`,
+  `tall_tiny_gate_preserves_split_complex`,
+  `tall_tiny_width_one_team_dispatches_to_small_kernel`), post-accumulation scaling test
+  (`tall_tiny_scales_after_dot_product`), 4-dtype numerical & conjugation test
+  (`tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`), `linalg::matmul`,
+  `linalg::lu`, `no_step_alloc`, `no_std` build, and ISA gate (`scripts/check-isa-gate.sh`).
+- All timings in this record are local, non-campaign probes on shared worker hosts (`minisforum`:
+  `no_turbo = 1`, `powersave`, single L3 domain so no out-of-domain observer; `evo`: `boost = 1`,
+  loadavg > 0). The earlier `minisforum` guard table is not a fresh 3% acceptance check
+  (`(4, 4, 4)` was 45.7 vs 44.0 ns/call, +3.9%).
+- Quiet-host `faer-benchmark` campaign acceptance (x86-64 `evo2` and AArch64 Apple M-series,
+  including affected guard cells) and adding the `m x 2 x 2` / `m x 2 x 3` (`m in
+  {256, 1024, 1025, 4096}`) cells to `faer-benchmark` remain open with the bench lead; `#438`
+  stays open until campaign acceptance lands. Upstream faer was not measured separately
+  (`NANO_GEMM_THRESHOLD = 16^3` is inherited from upstream).
