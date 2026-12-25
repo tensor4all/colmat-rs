@@ -5,23 +5,28 @@ upstream `faer`.
 
 ## Pending: tall tiny-`k, n` matmul dispatch past the volume-only `nano_gemm` gate (#438)
 
-- **EXPERIMENT (local non-campaign scans on i9-13900HX AVX2 and Ryzen AI 9 HX 470 AVX-512; quiet-host campaign and aarch64 acceptance open)**:
+- **EXPERIMENT (local non-campaign scans on i9-13900HX AVX2, Ryzen AI 9 HX 470 AVX-512, and Apple M5 Max aarch64; quiet-host campaign acceptance open)**:
   `linalg::matmul::matmul_imp` replaces the volume-only `m * n * k <= 16^3` `nano_gemm` gate with
   `select_native_matmul_route`, routing sequential contiguous-column tall products with `k, n` in
   `2..=4` and `m * size_of::<T>() >= 256` (`m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
-  `m >= 16` for `c64`) to a zero-allocation `pulp::WithSimd` fused small-kernel (`tall_tiny`),
-  while keeping `NANO_GEMM_THRESHOLD = 16^3` unchanged and keeping near-cubic, small-QR, wide,
-  deep, non-contiguous, `allow_nano = false`, parallel team (`par_width >= 2`), and split-complex
-  calls on their existing `nano_gemm` / general GEMM paths
-  ([#438](https://github.com/tensor4all/colmat-rs/issues/438)). `tall_tiny` applies `alpha` after
-  dot-product accumulation and skips the trailing scaling multiply when `alpha == 1`. In local
-  non-campaign scans on x86_64 (`i9-13900HX` AVX2+FMA and `Ryzen AI 9 HX 470` AVX-512, `Par::Seq`,
-  `Accum::Replace`, `alpha = 1`), the measured tall-tiny cells across `f64`/`f32`/`c64`/`c32`
-  improve over `nano_gemm` inside `16^3` and over `private_gemm_x86` above `16^3` (on Zen 5
-  AVX-512: `f64` `(1024,2,2)` 3.55x vs `nano` and `(1025,2,2)` 1.86x vs `general`; `f64`
-  `(682,2,3)` 2.86x vs `nano` and `(683,2,3)` 1.68x vs `general`; `c64`/`c32` `(682,2,3)`
-  3.43-3.56x vs `nano` and `(683,2,3)` 1.60-1.61x vs `general`). Guarded by
+  `m >= 16` for `c64`) to zero-allocation `pulp::WithSimd` small-kernels (`tall_tiny`): a
+  single-pass fused multi-column SIMD kernel (`TallTinySmallKernel`) when
+  `m * (k + n) * size_of::<T>() <= 64 KiB`, and an L1-tiled single-destination-column 4-way
+  pipelined SIMD kernel (`TallTinyTiledKernel`) above `64 KiB` so large-`m` products do not
+  trigger multi-stream write-allocate stalls on Apple Silicon (`m = 4096..30000`).
+  `NANO_GEMM_THRESHOLD = 16^3` is unchanged, and near-cubic, small-QR, wide, deep,
+  non-contiguous, `allow_nano = false`, parallel team (`par_width >= 2`), and split-complex calls
+  stay on their existing `nano_gemm` / general GEMM paths
+  ([#438](https://github.com/tensor4all/colmat-rs/issues/438)). Both `tall_tiny` kernels apply
+  `alpha` after dot-product accumulation and skip the trailing scaling multiply when `alpha == 1`.
+  In local non-campaign scans on Apple M5 Max (`aarch64`, 1T P-core, `f64`, best of 7), the
+  `(2,2)`/`(2,3)` table beats both pre-PR #472 (`m = 128..1024`: 2.3-3.5x faster; `m = 30000`:
+  1.30-1.47x faster) and PR #472 fused-only `tall_tiny` (`m = 4096..30000`: 1.77-2.67x faster);
+  on x86_64 (`i9-13900HX` AVX2+FMA and `Ryzen AI 9 HX 470` AVX-512, `Par::Seq`, `Accum::Replace`,
+  `alpha = 1`), the measured tall-tiny cells across `f64`/`f32`/`c64`/`c32` improve over
+  `nano_gemm` inside `16^3` and over `private_gemm_x86` above `16^3`. Guarded by
   `linalg::matmul::tests::tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`,
+  `linalg::matmul::tests::tall_tiny_tiled_route_boundary_and_numerical_contract`,
   `linalg::matmul::tests::tall_tiny_gate_preserves_split_complex`,
   `linalg::matmul::tests::tall_tiny_width_one_team_dispatches_to_small_kernel`,
   `linalg::matmul::tests::tall_tiny_scales_after_dot_product`, and

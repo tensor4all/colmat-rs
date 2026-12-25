@@ -18,14 +18,30 @@ const NANO_GEMM_THRESHOLD: usize = 16 * 16 * 16;
 /// Minimum column height in bytes for the tall-tiny small-kernel path (`m * size_of::<T>() >= 256`:
 /// `m >= 64` for `f32`, `m >= 32` for `f64`/`c32`, `m >= 16` for `c64`).
 const TALL_TINY_MIN_COL_BYTES: usize = 256;
+/// Maximum total operand footprint (`m * (k + n) * size_of::<T>()`) for the single-pass fused
+/// multi-column `tall_tiny` kernel (`64 KiB`). Above this bound, writing `n >= 2` columns
+/// simultaneously spills L1D and stalls hardware write-allocate streams (especially on Apple
+/// Silicon aarch64, where `m = 4096..30000` regressed 1.7-2.5x against single-column streaming);
+/// larger tall-tiny products switch to [`NativeMatmulRoute::TallTinyTiledKernel`], which tiles
+/// rows into L1D and writes one destination column per pass.
+const TALL_TINY_FUSED_MAX_BYTES: usize = 64 * 1024;
+/// Target byte budget per row tile (`(k + 1) * tile_rows * size_of::<T>()`) in
+/// [`NativeMatmulRoute::TallTinyTiledKernel`] so the `k` source columns remain hot in L1D/L2
+/// across all `n` single-column destination passes while keeping tile loops long enough for
+/// hardware stream prefetchers.
+const TALL_TINY_TILE_BYTES: usize = 64 * 1024;
 const TALL_TINY_MAX_K: usize = 4;
 const TALL_TINY_MAX_N: usize = 4;
 
 /// Dispatch target for a native-type (`f32`/`f64`/`c32`/`c64`) product with `m, n, k >= 2`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum NativeMatmulRoute {
-	/// Contiguous-column SIMD kernel for tall products with tiny `k, n`.
+	/// Single-pass fused contiguous-column SIMD kernel for L1-resident tall products with tiny
+	/// `k, n`.
 	TallTinySmallKernel,
+	/// Row-tiled, single-destination-column SIMD kernel for tall products with tiny `k, n` whose
+	/// working set exceeds [`TALL_TINY_FUSED_MAX_BYTES`].
+	TallTinyTiledKernel,
 	/// `nano_gemm::planless` for small products where microkernel setup pays off.
 	NanoGemm,
 	/// General blocked GEMM (`gemm_team`, `private_gemm_x86`, or `split_complex::gemm`).
@@ -40,13 +56,16 @@ std::thread_local! {
 
 /// Decides which native kernel handles an `m x n x k` product (`m, n, k >= 2`).
 ///
-/// The gate checks both aspect/rows and volume:
+/// The gate checks aspect/rows, working-set size, and volume:
 /// - Tall products with tiny `k, n` (`k in 2..=TALL_TINY_MAX_K`, `n in 2..=TALL_TINY_MAX_N`,
 ///   `m * elem_size >= TALL_TINY_MIN_COL_BYTES`) on contiguous columns (`dst_lhs_col_major`)
-///   that run sequentially (`is_seq`) without split-complex take
-///   [`NativeMatmulRoute::TallTinySmallKernel`],
-///   avoiding both `nano_gemm`'s per-strip dispatch overhead and the general GEMM's packing
-///   overhead (colmat-rs#438).
+///   that run sequentially (`is_seq`) without split-complex bypass both `nano_gemm`'s per-strip
+///   dispatch overhead and general GEMM's packing overhead (colmat-rs#438):
+///   - When all `k + n` columns fit within [`TALL_TINY_FUSED_MAX_BYTES`] (`64 KiB`), they take
+///     [`NativeMatmulRoute::TallTinySmallKernel`] (single-pass fused multi-column SIMD).
+///   - When `m * (k + n) * elem_size > TALL_TINY_FUSED_MAX_BYTES`, they take
+///     [`NativeMatmulRoute::TallTinyTiledKernel`] (L1-tiled single-destination-column SIMD),
+///     avoiding multi-stream write-allocate stalls at large `m`.
 /// - Other small products within `NANO_GEMM_THRESHOLD` (`16^3`) take
 ///   [`NativeMatmulRoute::NanoGemm`] unless `split_complex` is active.
 /// - Everything else (and any call with `allow_nano == false`) takes
@@ -73,7 +92,14 @@ fn select_native_matmul_route(
 		&& (2..=TALL_TINY_MAX_K).contains(&k)
 		&& (2..=TALL_TINY_MAX_N).contains(&n)
 	{
-		return NativeMatmulRoute::TallTinySmallKernel;
+		let working_set = m
+			.saturating_mul(k.saturating_add(n))
+			.saturating_mul(elem_size);
+		return if working_set <= TALL_TINY_FUSED_MAX_BYTES {
+			NativeMatmulRoute::TallTinySmallKernel
+		} else {
+			NativeMatmulRoute::TallTinyTiledKernel
+		};
 	}
 	if !split_complex_enabled
 		&& m.saturating_mul(n).saturating_mul(k) <= NANO_GEMM_THRESHOLD
@@ -1928,6 +1954,330 @@ mod tall_tiny {
 			),
 		}
 	}
+
+	macro_rules! define_tall_tiny_tiled_k {
+		($name:ident, $K:expr) => {
+			#[allow(clippy::too_many_arguments)]
+			fn $name<'M, T: ComplexField>(
+				dst: MatMut<'_, T, Dim<'M>, usize, ContiguousFwd>,
+				beta: Accum,
+				lhs: MatRef<'_, T, Dim<'M>, usize, ContiguousFwd>,
+				conj_lhs: Conj,
+				rhs: MatRef<'_, T>,
+				conj_rhs: Conj,
+				alpha: &T,
+			) {
+				assert!(T::SIMD_CAPABILITIES.is_simd());
+				const K: usize = $K;
+				struct Impl<'a, 'M, T: ComplexField> {
+					dst: MatMut<'a, T, Dim<'M>, usize, ContiguousFwd>,
+					beta: Accum,
+					lhs: MatRef<'a, T, Dim<'M>, usize, ContiguousFwd>,
+					conj_lhs: Conj,
+					rhs: MatRef<'a, T>,
+					conj_rhs: Conj,
+					alpha: &'a T,
+				}
+				impl<'M, T: ComplexField> pulp::WithSimd for Impl<'_, 'M, T> {
+					type Output = ();
+
+					#[inline(always)]
+					fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+						let Self {
+							mut dst,
+							beta,
+							lhs,
+							conj_lhs,
+							rhs,
+							conj_rhs,
+							alpha,
+						} = self;
+						let m_total = *dst.nrows();
+						let n = dst.ncols();
+						let unit_alpha = *alpha == one::<T>();
+						let elem_size = core::mem::size_of::<T>().max(1);
+						let raw_tile =
+							TALL_TINY_TILE_BYTES / ((K + 1) * elem_size);
+						let tile_rows = (raw_tile & !63).max(64);
+						let mut row = 0;
+						while row < m_total {
+							let len = Ord::min(tile_rows, m_total - row);
+							with_dim!(TILE, len);
+							let mut dst_tile = dst
+								.rb_mut()
+								.as_dyn_rows_mut()
+								.subrows_mut(row, len)
+								.as_row_shape_mut(TILE);
+							let lhs_tile = lhs
+								.as_dyn_rows()
+								.subrows(row, len)
+								.as_row_shape(TILE);
+							let simd =
+								SimdCtx::<T, S>::new(T::simd_ctx(simd), TILE);
+							let alpha_v = simd.splat(alpha);
+							let lhs_cols: [ColRef<
+								'_,
+								T,
+								Dim<'_>,
+								ContiguousFwd,
+							>; K] = core::array::from_fn(|p| lhs_tile.col(p));
+							let indices = simd.batch_indices::<4>();
+							for j in 0..n {
+								let rj: [T::SimdVec<S>; K] =
+									core::array::from_fn(|p| {
+										let v =
+											conj_rhs.apply_rt(&rhs[(p, j)]);
+										simd.splat(&v)
+									});
+								let mut dst_col =
+									dst_tile.rb_mut().col_mut(j);
+								macro_rules! run_col {
+									($mul:ident, $mul_add:ident, $add_dst:expr, $unit_alpha:expr) => {{
+										let (
+											head,
+											body_batch,
+											body_item,
+											tail,
+										) = &indices;
+										macro_rules! step_one {
+											($idx:expr) => {{
+												let i = $idx;
+												let mut acc = simd.$mul(
+													simd.read(lhs_cols[0], i),
+													rj[0],
+												);
+												for p in 1..K {
+													acc = simd.$mul_add(
+														simd.read(
+															lhs_cols[p],
+															i,
+														),
+														rj[p],
+														acc,
+													);
+												}
+												let scaled = if $unit_alpha {
+													acc
+												} else {
+													simd.mul(acc, alpha_v)
+												};
+												let out = if $add_dst {
+													simd.add(
+														simd.read(
+															dst_col.rb(),
+															i,
+														),
+														scaled,
+													)
+												} else {
+													scaled
+												};
+												simd.write(
+													dst_col.rb_mut(),
+													i,
+													out,
+												);
+											}};
+										}
+										if let &Some(i) = head {
+											step_one!(i);
+										}
+										for [i0, i1, i2, i3] in
+											body_batch.clone()
+										{
+											let mut acc0 = simd.$mul(
+												simd.read(lhs_cols[0], i0),
+												rj[0],
+											);
+											let mut acc1 = simd.$mul(
+												simd.read(lhs_cols[0], i1),
+												rj[0],
+											);
+											let mut acc2 = simd.$mul(
+												simd.read(lhs_cols[0], i2),
+												rj[0],
+											);
+											let mut acc3 = simd.$mul(
+												simd.read(lhs_cols[0], i3),
+												rj[0],
+											);
+											for p in 1..K {
+												let a0 =
+													simd.read(lhs_cols[p], i0);
+												let a1 =
+													simd.read(lhs_cols[p], i1);
+												let a2 =
+													simd.read(lhs_cols[p], i2);
+												let a3 =
+													simd.read(lhs_cols[p], i3);
+												acc0 = simd.$mul_add(
+													a0, rj[p], acc0,
+												);
+												acc1 = simd.$mul_add(
+													a1, rj[p], acc1,
+												);
+												acc2 = simd.$mul_add(
+													a2, rj[p], acc2,
+												);
+												acc3 = simd.$mul_add(
+													a3, rj[p], acc3,
+												);
+											}
+											if !$unit_alpha {
+												acc0 = simd.mul(acc0, alpha_v);
+												acc1 = simd.mul(acc1, alpha_v);
+												acc2 = simd.mul(acc2, alpha_v);
+												acc3 = simd.mul(acc3, alpha_v);
+											}
+											if $add_dst {
+												let d0 =
+													simd.read(dst_col.rb(), i0);
+												let d1 =
+													simd.read(dst_col.rb(), i1);
+												let d2 =
+													simd.read(dst_col.rb(), i2);
+												let d3 =
+													simd.read(dst_col.rb(), i3);
+												acc0 = simd.add(d0, acc0);
+												acc1 = simd.add(d1, acc1);
+												acc2 = simd.add(d2, acc2);
+												acc3 = simd.add(d3, acc3);
+											}
+											simd.write(
+												dst_col.rb_mut(),
+												i0,
+												acc0,
+											);
+											simd.write(
+												dst_col.rb_mut(),
+												i1,
+												acc1,
+											);
+											simd.write(
+												dst_col.rb_mut(),
+												i2,
+												acc2,
+											);
+											simd.write(
+												dst_col.rb_mut(),
+												i3,
+												acc3,
+											);
+										}
+										for i in body_item.clone() {
+											step_one!(i);
+										}
+										if let &Some(i) = tail {
+											step_one!(i);
+										}
+									}};
+								}
+								if const { !T::IS_REAL } && conj_lhs.is_conj() {
+									match (beta, unit_alpha) {
+										(Accum::Replace, true) => {
+											run_col!(
+												conj_mul,
+												conj_mul_add,
+												false,
+												true
+											)
+										},
+										(Accum::Replace, false) => {
+											run_col!(
+												conj_mul,
+												conj_mul_add,
+												false,
+												false
+											)
+										},
+										(Accum::Add, true) => {
+											run_col!(
+												conj_mul,
+												conj_mul_add,
+												true,
+												true
+											)
+										},
+										(Accum::Add, false) => {
+											run_col!(
+												conj_mul,
+												conj_mul_add,
+												true,
+												false
+											)
+										},
+									}
+								} else {
+									match (beta, unit_alpha) {
+										(Accum::Replace, true) => {
+											run_col!(mul, mul_add, false, true)
+										},
+										(Accum::Replace, false) => {
+											run_col!(mul, mul_add, false, false)
+										},
+										(Accum::Add, true) => {
+											run_col!(mul, mul_add, true, true)
+										},
+										(Accum::Add, false) => {
+											run_col!(mul, mul_add, true, false)
+										},
+									}
+								}
+							}
+							row += len;
+						}
+					}
+				}
+				dispatch!(
+					Impl {
+						dst,
+						beta,
+						lhs,
+						conj_lhs,
+						rhs,
+						conj_rhs,
+						alpha,
+					},
+					Impl,
+					T
+				);
+			}
+		};
+	}
+
+	define_tall_tiny_tiled_k!(tall_tiny_tiled_k2, 2);
+	define_tall_tiny_tiled_k!(tall_tiny_tiled_k3, 3);
+	define_tall_tiny_tiled_k!(tall_tiny_tiled_k4, 4);
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn matmul_tiled<'M, 'N, 'K, T: ComplexField>(
+		dst: MatMut<'_, T, Dim<'M>, Dim<'N>, ContiguousFwd>,
+		beta: Accum,
+		lhs: MatRef<'_, T, Dim<'M>, Dim<'K>, ContiguousFwd>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T, Dim<'K>, Dim<'N>>,
+		conj_rhs: Conj,
+		alpha: &T,
+	) {
+		let k = *lhs.ncols();
+		let dst = dst.as_dyn_cols_mut();
+		let lhs = lhs.as_dyn_cols();
+		let rhs = rhs.as_dyn();
+		match k {
+			2 => tall_tiny_tiled_k2(
+				dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha,
+			),
+			3 => tall_tiny_tiled_k3(
+				dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha,
+			),
+			4 => tall_tiny_tiled_k4(
+				dst, beta, lhs, conj_lhs, rhs, conj_rhs, alpha,
+			),
+			_ => unreachable!(
+				"tall_tiny::matmul_tiled called with unsupported k={k}"
+			),
+		}
+	}
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
@@ -2111,6 +2461,15 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 							let dst = dst.try_as_col_major_mut().unwrap();
 							let lhs = lhs.try_as_col_major().unwrap();
 							tall_tiny::matmul(
+								dst, beta, lhs, conj_lhs, rhs, conj_rhs,
+								&alpha_val,
+							);
+							return;
+						},
+						NativeMatmulRoute::TallTinyTiledKernel => {
+							let dst = dst.try_as_col_major_mut().unwrap();
+							let lhs = lhs.try_as_col_major().unwrap();
+							tall_tiny::matmul_tiled(
 								dst, beta, lhs, conj_lhs, rhs, conj_rhs,
 								&alpha_val,
 							);
@@ -5868,17 +6227,25 @@ mod tests {
 				),
 				NativeMatmulRoute::NanoGemm
 			);
-			// At and above the floor with `k, n in 2..=4` takes the small kernel, both
-			// inside and above `NANO_GEMM_THRESHOLD` (including the exact old 16^3 cutoff
+			// At and above the floor with `k, n in 2..=4` takes the tall-tiny kernel,
+			// selecting `TallTinySmallKernel` when `m * (k + n) * elem_size <= TALL_TINY_FUSED_MAX_BYTES`
+			// and `TallTinyTiledKernel` above it (including the exact old 16^3 cutoff
 			// boundaries `m = 1024/1025` for `k = n = 2` and `m = 682/683` for `k = 2, n = 3`).
 			for k in 2..=TALL_TINY_MAX_K {
 				for n in 2..=TALL_TINY_MAX_N {
 					for m in [min_rows, 682, 683, 1024, 1025] {
+						let expected_route = if m * (k + n) * elem_size
+							<= TALL_TINY_FUSED_MAX_BYTES
+						{
+							NativeMatmulRoute::TallTinySmallKernel
+						} else {
+							NativeMatmulRoute::TallTinyTiledKernel
+						};
 						assert_eq!(
 							select_native_matmul_route(
 								m, n, k, elem_size, true, false, true, true,
 							),
-							NativeMatmulRoute::TallTinySmallKernel,
+							expected_route,
 							"elem_size={elem_size} shape=({m},{n},{k})"
 						);
 					}
@@ -5990,7 +6357,8 @@ mod tests {
 						take_route()
 					};
 					// Affected tall-tiny shapes (previously `NanoGemm` for `m*n*k <= 4096`
-					// and `GeneralGemm` above it) now take `TallTinySmallKernel`.
+					// and `GeneralGemm` above it) now take `TallTinySmallKernel` within
+					// `TALL_TINY_FUSED_MAX_BYTES` and `TallTinyTiledKernel` above it.
 					for (m, n, k) in [
 						($min_rows, 2, 2),
 						(128, 2, 2),
@@ -6001,13 +6369,23 @@ mod tests {
 						(1025, 2, 2),
 						(455, 3, 3),
 						(256, 4, 4),
+						(4096, 2, 2),
+						(4096, 3, 2),
 					] {
+						let expected_tall_tiny =
+							if m * (k + n) * core::mem::size_of::<$ty>()
+								<= TALL_TINY_FUSED_MAX_BYTES
+							{
+								NativeMatmulRoute::TallTinySmallKernel
+							} else {
+								NativeMatmulRoute::TallTinyTiledKernel
+							};
 						assert_eq!(
 							run(m, n, k, false),
 							Some(if split_complex::enabled::<$ty>() {
 								NativeMatmulRoute::GeneralGemm
 							} else {
-								NativeMatmulRoute::TallTinySmallKernel
+								expected_tall_tiny
 							}),
 							"shape=({m},{n},{k})"
 						);
@@ -6222,6 +6600,198 @@ mod tests {
 		);
 		check_dtype!(
 			c32,
+			1e-4_f32,
+			|re: f64, im: f64| c32::new(re as f32, im as f32),
+			c32::new(f32::NAN, f32::NAN),
+			[c32::new(0.0, 0.0), c32::new(1.0, 0.0), c32::new(1.5, -0.75)]
+		);
+	}
+
+	/// Regression test for colmat-rs#438: pins the exact `TALL_TINY_FUSED_MAX_BYTES` (64 KiB)
+	/// routing boundary between `TallTinySmallKernel` (single-pass fused multi-column SIMD) and
+	/// `TallTinyTiledKernel` (L1-tiled single-destination-column SIMD), and verifies numerical
+	/// agreement and post-accumulation `alpha` scaling on the tiled route across all four native
+	/// scalar types and multi-tile non-SIMD-aligned row counts.
+	#[test]
+	fn tall_tiny_tiled_route_boundary_and_numerical_contract() {
+		assert_eq!(TALL_TINY_FUSED_MAX_BYTES, 64 * 1024);
+		let f64_size = core::mem::size_of::<f64>();
+		// Exact `f64` fused-vs-tiled boundary for `(k, n) = (2, 2)` (`2048 * 4 * 8 == 64 KiB`)
+		// and `(k, n) = (2, 3)` (`1638 * 5 * 8 == 65520 <= 64 KiB`, `1639 * 5 * 8 == 65560 > 64 KiB`).
+		assert_eq!(
+			select_native_matmul_route(
+				2048, 2, 2, f64_size, true, false, true, true,
+			),
+			NativeMatmulRoute::TallTinySmallKernel,
+		);
+		assert_eq!(
+			select_native_matmul_route(
+				2049, 2, 2, f64_size, true, false, true, true,
+			),
+			NativeMatmulRoute::TallTinyTiledKernel,
+		);
+		assert_eq!(
+			select_native_matmul_route(
+				1638, 3, 2, f64_size, true, false, true, true,
+			),
+			NativeMatmulRoute::TallTinySmallKernel,
+		);
+		assert_eq!(
+			select_native_matmul_route(
+				1639, 3, 2, f64_size, true, false, true, true,
+			),
+			NativeMatmulRoute::TallTinyTiledKernel,
+		);
+		// Non-contiguous columns or `allow_nano == false` above the boundary still route to
+		// `GeneralGemm`, never `TallTinyTiledKernel`.
+		assert_eq!(
+			select_native_matmul_route(
+				4096, 3, 2, f64_size, true, false, false, true,
+			),
+			NativeMatmulRoute::GeneralGemm,
+		);
+		assert_eq!(
+			select_native_matmul_route(
+				4096, 3, 2, f64_size, false, false, true, true,
+			),
+			NativeMatmulRoute::GeneralGemm,
+		);
+
+		// Post-accumulation `alpha` scaling on the tiled route (m = 2053 > 2048 for f64 (2, 2)).
+		let lhs_small = Mat::from_fn(2053, 2, |_, _| 0.125_f64);
+		let rhs_large = Mat::from_fn(2, 2, |_, _| f64::MAX / 2.0);
+		let mut dst_large = Mat::zeros(2053, 2);
+		matmul(
+			dst_large.as_mut(),
+			Accum::Replace,
+			lhs_small.as_ref(),
+			rhs_large.as_ref(),
+			4.0,
+			Par::Seq,
+		);
+		#[cfg(feature = "std")]
+		assert_eq!(
+			LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
+			Some(NativeMatmulRoute::TallTinyTiledKernel),
+		);
+		assert_eq!(dst_large, Mat::from_fn(2053, 2, |_, _| f64::MAX / 2.0));
+
+		// Multi-tile numerical check across all four dtypes (each `m` exceeds both
+		// `TALL_TINY_FUSED_MAX_BYTES` and at least one `tile_rows` strip, with non-aligned tail).
+		macro_rules! check_tiled_dtype {
+			($ty:ty, $m:expr, $tol:expr, $make:expr, $nan:expr, $alphas:expr) => {{
+				let m: usize = $m;
+				for k in 2..=TALL_TINY_MAX_K {
+					let n = if k == 2 { 3 } else { k };
+					let a = Mat::<$ty>::from_fn(m, k, |i, p| {
+						$make(
+							((i * 5 + p * 7) % 13) as f64 * 0.25 - 1.5,
+							((i * 3 + p * 11) % 9) as f64 * 0.25 - 1.0,
+						)
+					});
+					let b = Mat::<$ty>::from_fn(k, n, |p, j| {
+						$make(
+							((p * 7 + j * 3) % 11) as f64 * 0.25 - 1.25,
+							((p * 5 + j * 13) % 7) as f64 * 0.25 - 0.75,
+						)
+					});
+					let init = Mat::<$ty>::from_fn(m, n, |i, j| {
+						$make(
+							((i + 3 * j) % 17) as f64 * 0.125 - 1.0,
+							((2 * i + j) % 11) as f64 * 0.125 - 0.5,
+						)
+					});
+					for conj_lhs in [Conj::No, Conj::Yes] {
+						for conj_rhs in [Conj::No, Conj::Yes] {
+							for beta in [Accum::Replace, Accum::Add] {
+								for alpha in $alphas {
+									let mut got = match beta {
+										Accum::Replace => {
+											Mat::<$ty>::from_fn(m, n, |_, _| {
+												$nan
+											})
+										},
+										Accum::Add => init.clone(),
+									};
+									let mut expected = init.clone();
+									matmul_with_conj_fallback(
+										expected.as_mut(),
+										a.as_ref(),
+										conj_lhs,
+										b.as_ref(),
+										conj_rhs,
+										beta,
+										alpha,
+									);
+									#[cfg(feature = "std")]
+									LAST_NATIVE_MATMUL_ROUTE
+										.with(|slot| slot.take());
+									matmul_with_conj(
+										got.as_mut(),
+										beta,
+										a.as_ref(),
+										conj_lhs,
+										b.as_ref(),
+										conj_rhs,
+										alpha,
+										Par::Seq,
+									);
+									#[cfg(feature = "std")]
+									assert_eq!(
+										LAST_NATIVE_MATMUL_ROUTE
+											.with(|slot| slot.take()),
+										Some(if split_complex::enabled::<$ty>() {
+											NativeMatmulRoute::GeneralGemm
+										} else {
+											NativeMatmulRoute::TallTinyTiledKernel
+										}),
+										"m={m} n={n} k={k}"
+									);
+									for j in 0..n {
+										for i in 0..m {
+											let diff =
+												(got[(i, j)] - expected[(i, j)])
+													.abs();
+											assert!(
+												diff <= $tol,
+												"m={m} n={n} k={k} beta={beta:?} conj=({conj_lhs:?},{conj_rhs:?}) at ({i},{j}): diff={diff}"
+											);
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}};
+		}
+		check_tiled_dtype!(
+			f64,
+			2755,
+			1e-12_f64,
+			|re: f64, _im: f64| re,
+			f64::NAN,
+			[0.0_f64, 1.0, -2.25]
+		);
+		check_tiled_dtype!(
+			f32,
+			5507,
+			1e-5_f32,
+			|re: f64, _im: f64| re as f32,
+			f32::NAN,
+			[0.0_f32, 1.0, -2.25]
+		);
+		check_tiled_dtype!(
+			c64,
+			1411,
+			1e-12_f64,
+			|re: f64, im: f64| c64::new(re, im),
+			c64::new(f64::NAN, f64::NAN),
+			[c64::new(0.0, 0.0), c64::new(1.0, 0.0), c64::new(1.5, -0.75)]
+		);
+		check_tiled_dtype!(
+			c32,
+			2755,
 			1e-4_f32,
 			|re: f64, im: f64| c32::new(re as f32, im as f32),
 			c32::new(f32::NAN, f32::NAN),

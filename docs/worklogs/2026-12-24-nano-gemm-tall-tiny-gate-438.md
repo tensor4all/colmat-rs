@@ -14,13 +14,23 @@ Issue: [colmat-rs#438](https://github.com/tensor4all/colmat-rs/issues/438).
   Routing those shapes to `private_gemm_x86::gemm` would have regressed x86_64 by 1.4-2.2x.
 - **Chosen approach — aspect/row-aware gate (`select_native_matmul_route`) + zero-allocation
   fused SIMD small-kernel (`tall_tiny`):**
-  - `matmul_imp` decides between `TallTinySmallKernel`, `NanoGemm`, and `GeneralGemm` via
-    `select_native_matmul_route(m, n, k, elem_size, allow_nano, split_complex_enabled,
-    dst_lhs_col_major, is_seq)`.
+  - `matmul_imp` decides between `TallTinySmallKernel`, `TallTinyTiledKernel`, `NanoGemm`, and
+    `GeneralGemm` via `select_native_matmul_route(m, n, k, elem_size, allow_nano,
+    split_complex_enabled, dst_lhs_col_major, is_seq)`.
   - Sequential (`Par::Seq`, or `Par::Team` whose `par_width <= 1`) column-major products
     (`dst.row_stride() == 1 && lhs.row_stride() == 1`) with `allow_nano == true`,
     `k in 2..=4`, `n in 2..=4`, and `m * size_of::<T>() >= 256` bytes (`m >= 64` for `f32`,
-    `m >= 32` for `f64`/`c32`, `m >= 16` for `c64`) take `tall_tiny::matmul`.
+    `m >= 32` for `f64`/`c32`, `m >= 16` for `c64`) take `tall_tiny`:
+    - When the total operand footprint fits in L1D (`m * (k + n) * size_of::<T>() <= 64 KiB`,
+      `TALL_TINY_FUSED_MAX_BYTES`), they take `TallTinySmallKernel` (`tall_tiny::matmul`:
+      single-pass fused multi-column SIMD).
+    - Above `64 KiB`, they take `TallTinyTiledKernel` (`tall_tiny::matmul_tiled`: row-tiled
+      with `64 KiB` `(k + 1) * tile_rows * size_of::<T>()` strips, writing one destination column
+      per pass with 4-way pipelined `SimdCtx::batch_indices::<4>()`). On Apple M5 Max (`aarch64`),
+      writing `n >= 2` destination columns simultaneously once the working set exceeds L1D
+      stalled hardware write-allocate streams and regressed `m = 4096..30000` by 1.7-2.3x against
+      `t4a-gemm::gevv`; switching to single-destination-column tiled SIMD eliminates the cliff on
+      Apple Silicon while keeping `k` source columns hot in L1D/L2 across all `n` passes.
   - The 256-byte column-height floor (8 AVX2 vectors / 16 NEON vectors) matches the measured
     crossover in the local non-campaign scans: `f32` at `m = 32` (4 AVX2 vectors) was 3-9%
     slower than `nano_gemm` on `(2, 3)` and `(3, 3)` on `i9-13900HX`, whereas at and above
@@ -155,15 +165,43 @@ at/above the 256-byte floor via AVX2 `pulp`). All numbers below are local, non-c
 At `m = 256`, all nine `(k, n)` pairs in `2..=4 x 2..=4` across all four dtypes beat `nano_gemm`
 in this local probe (`f64`: 1.56-2.77x; `f32`: 1.36-1.95x; `c64`: 1.82-3.36x; `c32`: 1.35-3.09x).
 
+## Local non-campaign measurements (aarch64 Apple M5 Max, `MacBook-Pro-9.local`, 18 CPUs: 6P + 12E)
+
+Release build (`--release`, `rustc 1.100.0`), 1 thread (`Par::Seq`, `QOS_CLASS_USER_INTERACTIVE`
+P-core QoS, `Accum::Replace`, `alpha = 1.0`, column-major `Mat<f64>`, best of 7 timed loops,
+shared host under load). Compares pre-PR #472 (`317f20f7`: volume-only `nano_gemm` ->
+`t4a-gemm::gevv`), PR #472 fused-only `tall_tiny` (`0730beee`), and fused (`<= 64 KiB`) +
+L1-tiled single-destination-column (`> 64 KiB`) `tall_tiny`:
+
+| `m` | `317f20f7` `(2,2)` ns/call (ns/row) | `0730beee` fused `(2,2)` ns/call (ns/row) | **after** `(2,2)` ns/call (ns/row) | `317f20f7` `(2,3)` ns/call (ns/row) | `0730beee` fused `(2,3)` ns/call (ns/row) | **after** `(2,3)` ns/call (ns/row) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 82.0 (0.641) | 34.9 (0.272) | 32.6 (0.255) | 95.2 (0.744) | 42.7 (0.333) | 40.8 (0.319) |
+| 256 | 152.1 (0.594) | 53.2 (0.208) | 51.7 (0.202) | 176.8 (0.691) | 69.5 (0.271) | 68.6 (0.268) |
+| 418 | 241.2 (0.577) | 75.5 (0.181) | 74.7 (0.179) | 283.0 (0.677) | 96.5 (0.231) | 95.5 (0.228) |
+| 640 | 357.3 (0.558) | 110.5 (0.173) | 108.8 (0.170) | 421.8 (0.659) | 152.8 (0.239) | 151.9 (0.237) |
+| 1024 | 563.6 (0.550) | 162.4 (0.159) | 160.7 (0.157) | 300.6 (0.294) | 235.9 (0.230) | 235.4 (0.230) |
+| 1638 | 318.9 (0.195) | 244.4 (0.149) | 243.6 (0.149) | 467.0 (0.285) | 319.3 (0.195) | 320.7 (0.196) |
+| 4096 | 759.4 (0.185) | 1345.8 (0.329) | 762.2 (0.186) | 1130.2 (0.276) | 2672.1 (0.652) | 1135.2 (0.277) |
+| 30000 | 10112.4 (0.337) | 20769.6 (0.692) | 7767.6 (0.259) | 16284.4 (0.543) | 22751.4 (0.758) | 11096.9 (0.370) |
+
+Spot checks on `f64` `(3, 3)`, `f32`, `c64`, and `c32` on Apple M5 Max:
+- `f64 (4096, 3, 3)`: `317f20f7` 3620 ns (0.884) -> `0730beee` 2978 ns (0.727) -> **after 1882 ns (0.459)**.
+- `f64 (30000, 3, 3)`: `317f20f7` 24100 ns (0.803) -> `0730beee` 22524 ns (0.751) -> **after 15055 ns (0.502)**.
+- `c64 (4096, 2, 3)`: `317f20f7` 7198 ns (1.757) -> **after 5777 ns (1.410)**; `(30000, 2, 3)`: 52592 ns -> **42216 ns**.
+- `f32 (4096, 2, 2)`: `317f20f7` 393 ns (0.096) -> **after 304 ns (0.074)**; `(30000, 2, 3)`: 7968 ns -> **6054 ns**.
+- Guard shapes (`f64` `(4,4,4)`, `(8,8,8)`, `(16,16,16)`, `(4,28,28)`, `(28,28,4)`) remain on `NanoGemm`.
+
 ## Verification conclusions and constraints
 
-- Verified locally on x86_64: route-level and end-to-end dispatch regression tests
-  (`tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`,
+- Verified locally on x86_64 and aarch64 (Apple M5 Max): route-level and end-to-end dispatch
+  regression tests (`tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`,
+  `tall_tiny_tiled_route_boundary_and_numerical_contract`,
   `tall_tiny_gate_preserves_split_complex`,
   `tall_tiny_width_one_team_dispatches_to_small_kernel`), post-accumulation scaling test
-  (`tall_tiny_scales_after_dot_product`), 4-dtype numerical & conjugation test
-  (`tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`), `linalg::matmul`,
-  `linalg::lu`, `no_step_alloc`, `no_std` build, and ISA gate (`scripts/check-isa-gate.sh`).
+  (`tall_tiny_scales_after_dot_product`), 4-dtype numerical & conjugation tests
+  (`tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`,
+  `tall_tiny_tiled_route_boundary_and_numerical_contract`), `linalg::matmul`, `linalg::lu`,
+  `no_step_alloc`, `no_std` build, and ISA gate (`scripts/check-isa-gate.sh` on x86_64).
 - All timings in this record are local, non-campaign probes on shared worker hosts (`minisforum`:
   `no_turbo = 1`, `powersave`, single L3 domain so no out-of-domain observer; `evo`: `boost = 1`,
   loadavg > 0). The earlier `minisforum` guard table is not a fresh 3% acceptance check
