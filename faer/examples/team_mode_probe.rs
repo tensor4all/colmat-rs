@@ -50,7 +50,9 @@
 //!   section on each participant's own thread.
 //! * `PROBE_SAMPLE=<cpu>`: spawns a sampler thread pinned to `<cpu>` (outside the measured set)
 //!   that reads every thread's state and CPU from `/proc` during each repetition and reports how
-//!   often two runnable (`R`) team threads sat on the same CPU.
+//!   often two runnable (`R`) team threads sat on the same CPU. The sampler hands over its counts
+//!   at the end of each repetition, before the next one starts, and its own thread is left out of
+//!   the per-thread list and of the busy-thread, distinct-CPU and context-switch totals.
 
 #[cfg(any(test, all(target_os = "linux", feature = "threadteam")))]
 mod probe {
@@ -263,15 +265,21 @@ mod linux_run {
 	use colmat::{Mat, Par};
 	use std::collections::BTreeMap;
 	use std::sync::Arc;
-	use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as O};
+	use std::sync::atomic::{AtomicBool, Ordering as O};
+	use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+	use std::thread::JoinHandle;
 
-	fn tasks() -> BTreeMap<u32, (u64, i32, u64, u64)> {
-		// tid -> (utime+stime ticks, last cpu, voluntary, involuntary ctx switches)
+	/// Every thread of this process except `skip` (the sampler, which is not a team thread):
+	/// tid -> (utime+stime ticks, last cpu, voluntary, involuntary ctx switches).
+	pub fn tasks(skip: Option<u32>) -> BTreeMap<u32, (u64, i32, u64, u64)> {
 		let mut m = BTreeMap::new();
 		for e in std::fs::read_dir("/proc/self/task").unwrap() {
 			let p = e.unwrap().path();
 			let tid: u32 =
 				p.file_name().unwrap().to_str().unwrap().parse().unwrap();
+			if Some(tid) == skip {
+				continue;
+			}
 			let Ok(stat) = std::fs::read_to_string(p.join("stat")) else {
 				continue;
 			};
@@ -287,7 +295,7 @@ mod linux_run {
 		m
 	}
 
-	fn my_tid() -> u32 {
+	pub fn my_tid() -> u32 {
 		let l = std::fs::read_link("/proc/thread-self").unwrap();
 		l.file_name().unwrap().to_str().unwrap().parse().unwrap()
 	}
@@ -323,6 +331,94 @@ mod linux_run {
 			}
 		}
 		v
+	}
+
+	/// Sampler counts of one repetition.
+	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+	pub struct Counts {
+		pub samples: u64,
+		/// Samples with two or more runnable threads on one CPU.
+		pub stacked: u64,
+		pub max_runnable: u64,
+	}
+
+	/// Thread that samples only between [`Sampler::begin`] and [`Sampler::end`].
+	///
+	/// The counts of a repetition are local to the sampler thread and are sent once its last scan
+	/// has finished. `end` waits for that message, so no scan is in flight when it returns.
+	pub struct Sampler {
+		pub tid: u32,
+		active: Arc<AtomicBool>,
+		begin: Sender<()>,
+		done: Receiver<Counts>,
+		handle: JoinHandle<()>,
+	}
+
+	impl Sampler {
+		/// Runs `setup` on the new thread and returns once it has finished. `sample` gets the
+		/// index of the scan in its repetition and returns `(stacked, runnable)`.
+		pub fn spawn(
+			setup: impl FnOnce() + Send + 'static,
+			mut sample: impl FnMut(u64) -> (bool, u64) + Send + 'static,
+		) -> Self {
+			let active = Arc::new(AtomicBool::new(false));
+			let (begin, begin_rx) = channel::<()>();
+			let (done_tx, done) = channel();
+			let (ready_tx, ready) = channel();
+			let flag = active.clone();
+			let handle = std::thread::spawn(move || {
+				setup();
+				ready_tx.send(my_tid()).unwrap();
+				while begin_rx.recv().is_ok() {
+					let mut c = Counts::default();
+					while flag.load(O::Acquire) {
+						let (stacked, runnable) = sample(c.samples);
+						c.samples += 1;
+						c.stacked += u64::from(stacked);
+						c.max_runnable = c.max_runnable.max(runnable);
+					}
+					if done_tx.send(c).is_err() {
+						break;
+					}
+				}
+			});
+			let tid = ready.recv().expect("sampler thread failed to start");
+			Self {
+				tid,
+				active,
+				begin,
+				done,
+				handle,
+			}
+		}
+
+		pub fn begin(&self) {
+			self.active.store(true, O::Release);
+			self.begin.send(()).expect("sampler thread died");
+		}
+
+		/// Ends the repetition and waits for the sampler's counts. A scan that began before the
+		/// end is finished and counted in this repetition.
+		///
+		/// Spins rather than blocks: the caller is the team leader, and a blocking wait would add
+		/// to the voluntary context switches the probe reports.
+		pub fn end(&self) -> Counts {
+			self.active.store(false, O::Release);
+			loop {
+				match self.done.try_recv() {
+					Ok(c) => return c,
+					Err(TryRecvError::Empty) => std::hint::spin_loop(),
+					Err(TryRecvError::Disconnected) => {
+						panic!("sampler thread died")
+					},
+				}
+			}
+		}
+
+		pub fn stop(self) {
+			drop(self.begin);
+			self.handle.join().unwrap();
+		}
 	}
 
 	pub fn run() {
@@ -374,24 +470,13 @@ mod linux_run {
 				.acquire_timeout(std::time::Duration::from_secs(30)),
 		);
 
-		// Optional sampler thread: (in_rep flag, per-rep (samples, stacked runnable pairs, max runnable))
-		let sampling = Arc::new(AtomicBool::new(false));
-		let stop = Arc::new(AtomicBool::new(false));
-		let counts =
-			Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+		// Optional sampler thread, pinned and idle before the team starts.
 		let sampler = std::env::var("PROBE_SAMPLE").ok().map(|c| {
 			let cpu: usize = c.parse().expect("invalid PROBE_SAMPLE CPU id");
-			let (sampling, stop, counts) =
-				(sampling.clone(), stop.clone(), counts.clone());
-			std::thread::spawn(move || {
-				let me = my_tid();
-				pin_tid(me, cpu);
-				while !stop.load(O::Relaxed) {
-					if !sampling.load(O::Relaxed) {
-						std::hint::spin_loop();
-						continue;
-					}
-					let st = states(me);
+			Sampler::spawn(
+				move || pin_tid(my_tid(), cpu),
+				|index| {
+					let st = states(my_tid());
 					let mut per_cpu = BTreeMap::new();
 					let mut running = 0u64;
 					for &(_, state, cpu) in &st {
@@ -400,19 +485,14 @@ mod linux_run {
 							*per_cpu.entry(cpu).or_insert(0u32) += 1;
 						}
 					}
-					if std::env::var("PROBE_DEBUG").is_ok()
-						&& counts[0].load(O::Relaxed) == 5
-					{
+					if index == 5 && std::env::var("PROBE_DEBUG").is_ok() {
 						eprintln!("sample: {st:?}");
 					}
-					counts[0].fetch_add(1, O::Relaxed);
-					if per_cpu.values().any(|&c| c >= 2) {
-						counts[1].fetch_add(1, O::Relaxed);
-					}
-					counts[2].fetch_max(running, O::Relaxed);
-				}
-			})
+					(per_cpu.values().any(|&c| c >= 2), running)
+				},
+			)
 		});
+		let sampler_tid = sampler.as_ref().map(|s| s.tid);
 
 		let pool = builder.build().unwrap();
 		let team = pool.into_team(w).unwrap();
@@ -438,7 +518,7 @@ mod linux_run {
 			let mut mem = MemBuffer::new(req);
 			let mut q = Mat::<f64>::zeros(bs, n);
 			let mut times = Vec::with_capacity(reps);
-			let before = tasks();
+			let before = tasks(sampler_tid);
 			stats::enable(true);
 			let _ = stats::take();
 			#[cfg(feature = "team-trace")]
@@ -450,10 +530,9 @@ mod linux_run {
 				let mut m = a0.clone();
 				#[cfg(feature = "team-trace")]
 				let t0 = threadteam::trace::now_ns(pool_ref);
-				for c in counts.iter() {
-					c.store(0, O::Relaxed);
+				if let Some(s) = &sampler {
+					s.begin();
 				}
-				sampling.store(true, O::Relaxed);
 				let t = std::time::Instant::now();
 				qrf::qr_in_place(
 					m.as_mut(),
@@ -463,16 +542,11 @@ mod linux_run {
 					Default::default(),
 				);
 				times.push(t.elapsed().as_secs_f64() * 1e3);
-				sampling.store(false, O::Relaxed);
-				if sampler.is_some() {
-					stacked.push((
-						counts[0].load(O::Relaxed),
-						counts[1].load(O::Relaxed),
-						counts[2].load(O::Relaxed),
-					));
-				}
 				#[cfg(feature = "team-trace")]
 				per_rep.push((t0, threadteam::trace::now_ns(pool_ref)));
+				if let Some(s) = &sampler {
+					stacked.push(s.end());
+				}
 			}
 
 			#[cfg(feature = "team-trace")]
@@ -536,10 +610,13 @@ mod linux_run {
 						maxlat as f64 / 1e3,
 						busy as f64 / 1e6,
 					);
-					if let Some(&(sn, sk, mx)) = stacked.get(r) {
+					if let Some(c) = stacked.get(r) {
 						println!(
-							"    sampler: {sn} samples, {sk} with two runnable threads on one cpu ({:.1} %), at most {mx} runnable",
-							100.0 * sk as f64 / sn.max(1) as f64,
+							"    sampler: {} samples, {} with two runnable threads on one cpu ({:.1} %), at most {} runnable",
+							c.samples,
+							c.stacked,
+							100.0 * c.stacked as f64 / c.samples.max(1) as f64,
+							c.max_runnable,
 						);
 					}
 				}
@@ -551,10 +628,13 @@ mod linux_run {
 				);
 				for (r, &ms) in times.iter().enumerate() {
 					println!("  rep {r}: {ms:.3} ms");
-					if let Some(&(sn, sk, mx)) = stacked.get(r) {
+					if let Some(c) = stacked.get(r) {
 						println!(
-							"    sampler: {sn} samples, {sk} with two runnable threads on one cpu ({:.1} %), at most {mx} runnable",
-							100.0 * sk as f64 / sn.max(1) as f64,
+							"    sampler: {} samples, {} with two runnable threads on one cpu ({:.1} %), at most {} runnable",
+							c.samples,
+							c.stacked,
+							100.0 * c.stacked as f64 / c.samples.max(1) as f64,
+							c.max_runnable,
 						);
 					}
 				}
@@ -562,7 +642,7 @@ mod linux_run {
 
 			stats::enable(false);
 			let s = stats::take();
-			let after = tasks();
+			let after = tasks(sampler_tid);
 			let mut sorted = times.clone();
 			sorted.sort_by(f64::total_cmp);
 			println!(
@@ -608,9 +688,8 @@ mod linux_run {
 		})
 		.unwrap();
 
-		stop.store(true, O::Relaxed);
-		if let Some(h) = sampler {
-			h.join().unwrap();
+		if let Some(s) = sampler {
+			s.stop();
 		}
 	}
 }
@@ -744,5 +823,56 @@ nonvoluntary_ctxt_switches:\t42
 			.build()
 			.unwrap();
 		assert_eq!(unpinned.proc_bind(), &[threadteam::ProcBind::Unpinned]);
+	}
+
+	#[cfg(all(target_os = "linux", feature = "threadteam"))]
+	#[test]
+	fn sampler_end_waits_for_the_scan_in_flight() {
+		use super::linux_run::Sampler;
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicU64, Ordering as O};
+		use std::time::Duration;
+
+		let started = Arc::new(AtomicU64::new(0));
+		let finished = Arc::new(AtomicU64::new(0));
+		let (s, f) = (started.clone(), finished.clone());
+		let sampler = Sampler::spawn(
+			|| {},
+			move |_| {
+				s.fetch_add(1, O::SeqCst);
+				// Slow scan, so that `end` is called while it is in flight.
+				std::thread::sleep(Duration::from_millis(5));
+				f.fetch_add(1, O::SeqCst);
+				(true, 1)
+			},
+		);
+		let mut reported = 0;
+		for _ in 0..10 {
+			sampler.begin();
+			while started.load(O::SeqCst) == reported {
+				std::hint::spin_loop();
+			}
+			let c = sampler.end();
+			reported += c.samples;
+			assert_eq!(c.stacked, c.samples);
+			// Every scan so far has finished and is counted in its own repetition.
+			assert_eq!(finished.load(O::SeqCst), reported);
+			assert_eq!(started.load(O::SeqCst), reported);
+		}
+		sampler.stop();
+	}
+
+	#[cfg(all(target_os = "linux", feature = "threadteam"))]
+	#[test]
+	fn tasks_leaves_out_the_sampler_thread() {
+		use super::linux_run::{Sampler, my_tid, tasks};
+
+		let sampler = Sampler::spawn(|| {}, |_| (false, 0));
+		assert_ne!(sampler.tid, my_tid());
+		assert!(tasks(None).contains_key(&sampler.tid));
+		let team = tasks(Some(sampler.tid));
+		assert!(!team.contains_key(&sampler.tid));
+		assert!(team.contains_key(&my_tid()));
+		sampler.stop();
 	}
 }
