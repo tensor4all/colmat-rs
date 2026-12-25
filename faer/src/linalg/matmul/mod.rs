@@ -6676,6 +6676,48 @@ mod tests {
 		);
 		assert_eq!(dst_large, Mat::from_fn(2053, 2, |_, _| f64::MAX / 2.0));
 
+		// Padded column strides (`row_stride() == 1`, `col_stride() > m`) on `dst`/`lhs`
+		// still take the tiled route and read/write the correct elements.
+		let m_pad = 2053usize;
+		let lhs_full = Mat::<f64>::from_fn(m_pad + 5, 5, |i, j| {
+			((i * 7 + j * 13) % 17) as f64 * 0.25 - 1.5
+		});
+		let rhs_full = Mat::<f64>::from_fn(2, 4, |i, j| {
+			((i * 5 + j * 11) % 13) as f64 * 0.25 - 1.0
+		});
+		let mut dst_full = Mat::<f64>::from_fn(m_pad + 7, 4, |_, _| f64::NAN);
+		{
+			let lhs_pad = lhs_full.as_ref().subrows(0, m_pad).subcols(0, 2);
+			let rhs = rhs_full.as_ref().subcols(0, 2);
+			let dst_pad =
+				dst_full.as_mut().subrows_mut(0, m_pad).subcols_mut(0, 2);
+			assert_eq!(lhs_pad.row_stride(), 1);
+			assert!(lhs_pad.col_stride() > m_pad as isize);
+			LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take());
+			matmul(dst_pad, Accum::Replace, lhs_pad, rhs, 1.0, Par::Seq);
+			#[cfg(feature = "std")]
+			assert_eq!(
+				LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
+				Some(NativeMatmulRoute::TallTinyTiledKernel),
+			);
+		}
+		let mut expected_pad = Mat::<f64>::zeros(m_pad, 2);
+		let a_contig = Mat::<f64>::from_fn(m_pad, 2, |i, j| lhs_full[(i, j)]);
+		let b_contig = Mat::<f64>::from_fn(2, 2, |i, j| rhs_full[(i, j)]);
+		matmul(
+			expected_pad.as_mut(),
+			Accum::Replace,
+			a_contig.as_ref(),
+			b_contig.as_ref(),
+			1.0,
+			Par::Seq,
+		);
+		for j in 0..2 {
+			for i in 0..m_pad {
+				assert_eq!(dst_full[(i, j)], expected_pad[(i, j)]);
+			}
+		}
+
 		// Multi-tile numerical check across all four dtypes (each `m` exceeds both
 		// `TALL_TINY_FUSED_MAX_BYTES` and at least one `tile_rows` strip, with non-aligned tail).
 		macro_rules! check_tiled_dtype {
