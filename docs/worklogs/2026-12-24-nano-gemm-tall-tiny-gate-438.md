@@ -191,6 +191,33 @@ Spot checks on `f64` `(3, 3)`, `f32`, `c64`, and `c32` on Apple M5 Max:
 - `f32 (4096, 2, 2)`: `317f20f7` 393 ns (0.096) -> **after 304 ns (0.074)**; `(30000, 2, 3)`: 7968 ns -> **6054 ns**.
 - Guard shapes (`f64` `(4,4,4)`, `(8,8,8)`, `(16,16,16)`, `(4,28,28)`, `(28,28,4)`) remain on `NanoGemm`.
 
+## Re-measurement at `3b350093` (x86_64 i9-13900HX)
+
+Release build (`--release`, `rustc 1.96.0`), `minisforum` (Intel Core i9-13900HX, `x86_64`,
+24 logical CPUs, single 36 MiB L3 domain, `powersave`, `no_turbo = 1`, reported CPU frequency up
+to 2200 MHz and `CPU(s) scaling MHz` 74%, pinned `taskset -c 0`, `Par::Seq`, `Accum::Replace`,
+`alpha = 1.0`, `f64`, column-major `Mat<f64>`, best of 7 timed loops). Before = `317f20f7`
+(volume-only gate), after = `3b350093` (branch head; release code same as `54ab1f08`).
+
+| shape `(m, k, n)` | before ns/call | ns/row | after ns/call | ns/row | before/after |
+|---|---:|---:|---:|---:|---:|
+| `(128, 2, 2)` | 151.71 | 1.1853 | 56.67 | 0.4428 | 2.68x |
+| `(1024, 2, 2)` | 1035.43 | 1.0112 | 261.72 | 0.2556 | 3.96x |
+| `(1025, 2, 2)` | 1526.96 | 1.4897 | 263.15 | 0.2567 | 5.80x |
+| `(4096, 2, 2)` | 6165.71 | 1.5053 | 2501.56 | 0.6107 | 2.46x |
+| `(30000, 2, 2)` | 42797.16 | 1.4266 | 19557.53 | 0.6519 | 2.19x |
+| `(682, 2, 3)` | 790.60 | 1.1592 | 273.43 | 0.4009 | 2.89x |
+| `(683, 2, 3)` | 1092.90 | 1.6001 | 273.41 | 0.4003 | 4.00x |
+| `(4096, 2, 3)` | 7761.35 | 1.8949 | 3659.78 | 0.8935 | 2.12x |
+| `(30000, 2, 3)` | 50520.74 | 1.6840 | 28850.71 | 0.9617 | 1.75x |
+| `(409, 5, 2)` (unchanged route) | 587.42 | 1.4362 | 589.30 | 1.4408 | 1.00x |
+| `(410, 5, 2)` (unchanged route) | 845.20 | 2.0615 | 814.23 | 1.9859 | 1.04x |
+| `(4, 4, 4)` guard | 47.93 | 11.9817 | 48.06 | 12.0154 | 1.00x |
+| `(8, 8, 8)` guard | 71.42 | 8.9277 | 72.08 | 9.0106 | 0.99x |
+| `(16, 16, 16)` guard | 327.91 | 20.4942 | 328.83 | 20.5519 | 1.00x |
+| `(4, 28, 28)` guard | 329.43 | 82.3580 | 328.55 | 82.1378 | 1.00x |
+| `(28, 28, 4)` guard | 259.97 | 9.2847 | 260.73 | 9.3118 | 1.00x |
+
 ## Verification conclusions and constraints
 
 - Verified locally on x86_64 and aarch64 (Apple M5 Max): route-level and end-to-end dispatch
@@ -206,8 +233,11 @@ Spot checks on `f64` `(3, 3)`, `f32`, `c64`, and `c32` on Apple M5 Max:
   `no_turbo = 1`, `powersave`, single L3 domain so no out-of-domain observer; `evo`: `boost = 1`,
   loadavg > 0). The earlier `minisforum` guard table is not a fresh 3% acceptance check
   (`(4, 4, 4)` was 45.7 vs 44.0 ns/call, +3.9%).
+- This test-only PR adds exact old-`16^3` boundary assertions for unaffected
+  contiguous shapes (`(409/410, 5, 2)`, `(409/410, 2, 5)`, `(273/274, 5, 3)`, `(163/164, 5, 5)`)
+  at both route-selector and public-`matmul` dispatch levels.
 - Quiet-host `faer-benchmark` campaign acceptance (x86-64 `evo2` and AArch64 Apple M-series,
   including affected guard cells) and adding the `m x 2 x 2` / `m x 2 x 3` (`m in
   {256, 1024, 1025, 4096}`) cells to `faer-benchmark` remain open with the bench lead; `#438`
-  stays open until campaign acceptance lands. Upstream faer was not measured separately
+  stays open until that campaign acceptance lands. Upstream faer was not measured separately
   (`NANO_GEMM_THRESHOLD = 16^3` is inherited from upstream).
