@@ -6437,11 +6437,22 @@ mod tests {
 					}
 					// Unaffected contiguous shapes keep the old volume gate at
 					// both sides of `16^3`.
-					assert_eq!(run(409, 5, 2, false), Some(expected_small));
-					assert_eq!(
-						run(410, 5, 2, false),
-						Some(NativeMatmulRoute::GeneralGemm),
-					);
+					for (m, n, k, expected) in [
+						(409, 5, 2, expected_small),
+						(410, 5, 2, NativeMatmulRoute::GeneralGemm),
+						(409, 2, 5, expected_small),
+						(410, 2, 5, NativeMatmulRoute::GeneralGemm),
+						(273, 5, 3, expected_small),
+						(274, 5, 3, NativeMatmulRoute::GeneralGemm),
+						(163, 5, 5, expected_small),
+						(164, 5, 5, NativeMatmulRoute::GeneralGemm),
+					] {
+						assert_eq!(
+							run(m, n, k, false),
+							Some(expected),
+							"shape=({m},{n},{k})"
+						);
+					}
 					assert_eq!(
 						run(32, 32, 32, false),
 						Some(NativeMatmulRoute::GeneralGemm),

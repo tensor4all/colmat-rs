@@ -191,7 +191,7 @@ Spot checks on `f64` `(3, 3)`, `f32`, `c64`, and `c32` on Apple M5 Max:
 - `f32 (4096, 2, 2)`: `317f20f7` 393 ns (0.096) -> **after 304 ns (0.074)**; `(30000, 2, 3)`: 7968 ns -> **6054 ns**.
 - Guard shapes (`f64` `(4,4,4)`, `(8,8,8)`, `(16,16,16)`, `(4,28,28)`, `(28,28,4)`) remain on `NanoGemm`.
 
-## Re-measurement at the closing head (`3b350093`, x86_64 i9-13900HX)
+## Re-measurement at `3b350093` (x86_64 i9-13900HX)
 
 Release build (`--release`, `rustc 1.96.0`), `minisforum` (Intel Core i9-13900HX, `x86_64`,
 24 logical CPUs, single 36 MiB L3 domain, `powersave`, `no_turbo = 1`, reported CPU frequency up
@@ -233,11 +233,11 @@ to 2200 MHz and `CPU(s) scaling MHz` 74%, pinned `taskset -c 0`, `Par::Seq`, `Ac
   `no_turbo = 1`, `powersave`, single L3 domain so no out-of-domain observer; `evo`: `boost = 1`,
   loadavg > 0). The earlier `minisforum` guard table is not a fresh 3% acceptance check
   (`(4, 4, 4)` was 45.7 vs 44.0 ns/call, +3.9%).
-- The closing test-only PR adds exact old-`16^3` boundary assertions for unaffected
+- This test-only PR adds exact old-`16^3` boundary assertions for unaffected
   contiguous shapes (`(409/410, 5, 2)`, `(409/410, 2, 5)`, `(273/274, 5, 3)`, `(163/164, 5, 5)`)
   at both route-selector and public-`matmul` dispatch levels.
 - Quiet-host `faer-benchmark` campaign acceptance (x86-64 `evo2` and AArch64 Apple M-series,
   including affected guard cells) and adding the `m x 2 x 2` / `m x 2 x 3` (`m in
-  {256, 1024, 1025, 4096}`) cells to `faer-benchmark` remain open with the bench lead, tracked
-  separately from the closed issue `#438`. Upstream faer was not measured separately
+  {256, 1024, 1025, 4096}`) cells to `faer-benchmark` remain open with the bench lead; `#438`
+  stays open until that campaign acceptance lands. Upstream faer was not measured separately
   (`NANO_GEMM_THRESHOLD = 16^3` is inherited from upstream).

@@ -34,8 +34,8 @@ upstream `faer`.
   `linalg::matmul::tests::tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`.
   [Record](docs/worklogs/2026-12-24-nano-gemm-tall-tiny-gate-438.md).
 - Certified quiet-host `faer-benchmark` x86-64 (`evo2`) and AArch64 (Apple M-series) campaign
-  acceptance (including affected guard cells) remains open with the bench lead, tracked separately
-  from the closed issue `#438`.
+  acceptance (including affected guard cells) remains open with the bench lead; `#438` stays open
+  until that campaign acceptance lands.
 
 ## Public secular equation roots (#461)
 
