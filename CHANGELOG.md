@@ -4,6 +4,19 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Performance
 
+- Native `matmul` now routes tall products with tiny `k, n` (`k, n` in `2..=4` and
+  `m * size_of::<T>() >= 256` bytes — i.e. `m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
+  `m >= 16` for `c64` — on contiguous column-major `dst`/`lhs` when running sequentially) to a
+  fused contiguous-column SIMD small-kernel instead of using the volume-only
+  `m * n * k <= 16^3` `nano_gemm` gate (#438). `NANO_GEMM_THRESHOLD` (`16^3`) is unchanged;
+  near-cubic, small-QR, wide, deep, non-contiguous, `allow_nano = false`, parallel team, and
+  split-complex calls keep their existing `nano_gemm` / general GEMM routes. Where the kernel
+  changes, floating-point results can differ in the last bits. No API change.
+  Local non-campaign x86_64 probes (`i9-13900HX` AVX2+FMA and `Ryzen AI 9 HX 470` AVX-512,
+  `Par::Seq`, `Accum::Replace`, `alpha = 1`) improve the measured tall-tiny cells across
+  `f64`/`f32`/`c64`/`c32` against both `nano_gemm` (`m * n * k <= 16^3`) and `private_gemm_x86`
+  (`m * n * k > 16^3`). Certified quiet-host `faer-benchmark` x86-64 and AArch64 campaign
+  acceptance remains pending.
 - The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
   It needs a basis of at least 1 MiB, a target with at least four rows per column, row tasks deep
   enough to hold the basis' triangular block, and a cost estimate that says the row split's three

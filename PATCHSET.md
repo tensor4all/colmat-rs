@@ -3,6 +3,34 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Pending: tall tiny-`k, n` matmul dispatch past the volume-only `nano_gemm` gate (#438)
+
+- **EXPERIMENT (local non-campaign scans on i9-13900HX AVX2 and Ryzen AI 9 HX 470 AVX-512; quiet-host campaign and aarch64 acceptance open)**:
+  `linalg::matmul::matmul_imp` replaces the volume-only `m * n * k <= 16^3` `nano_gemm` gate with
+  `select_native_matmul_route`, routing sequential contiguous-column tall products with `k, n` in
+  `2..=4` and `m * size_of::<T>() >= 256` (`m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
+  `m >= 16` for `c64`) to a zero-allocation `pulp::WithSimd` fused small-kernel (`tall_tiny`),
+  while keeping `NANO_GEMM_THRESHOLD = 16^3` unchanged and keeping near-cubic, small-QR, wide,
+  deep, non-contiguous, `allow_nano = false`, parallel team (`par_width >= 2`), and split-complex
+  calls on their existing `nano_gemm` / general GEMM paths
+  ([#438](https://github.com/tensor4all/colmat-rs/issues/438)). `tall_tiny` applies `alpha` after
+  dot-product accumulation and skips the trailing scaling multiply when `alpha == 1`. In local
+  non-campaign scans on x86_64 (`i9-13900HX` AVX2+FMA and `Ryzen AI 9 HX 470` AVX-512, `Par::Seq`,
+  `Accum::Replace`, `alpha = 1`), the measured tall-tiny cells across `f64`/`f32`/`c64`/`c32`
+  improve over `nano_gemm` inside `16^3` and over `private_gemm_x86` above `16^3` (on Zen 5
+  AVX-512: `f64` `(1024,2,2)` 3.55x vs `nano` and `(1025,2,2)` 1.86x vs `general`; `f64`
+  `(682,2,3)` 2.86x vs `nano` and `(683,2,3)` 1.68x vs `general`; `c64`/`c32` `(682,2,3)`
+  3.43-3.56x vs `nano` and `(683,2,3)` 1.60-1.61x vs `general`). Guarded by
+  `linalg::matmul::tests::tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`,
+  `linalg::matmul::tests::tall_tiny_gate_preserves_split_complex`,
+  `linalg::matmul::tests::tall_tiny_width_one_team_dispatches_to_small_kernel`,
+  `linalg::matmul::tests::tall_tiny_scales_after_dot_product`, and
+  `linalg::matmul::tests::tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`.
+  [Record](docs/worklogs/2026-12-24-nano-gemm-tall-tiny-gate-438.md).
+- Certified quiet-host `faer-benchmark` x86-64 (`evo2`) and AArch64 (Apple M-series) campaign
+  acceptance (including affected guard cells) remains open with the bench lead; `#438` stays open
+  until that campaign acceptance lands.
+
 ## Public secular equation roots (#461)
 
 - **API**: `linalg::evd::secular` exposes individual roots and ranges as

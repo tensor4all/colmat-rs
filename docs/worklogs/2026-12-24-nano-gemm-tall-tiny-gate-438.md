@@ -1,0 +1,175 @@
+# Tall tiny-`k, n` matmul dispatch past the volume-only `nano_gemm` gate (#438)
+
+Issue: [colmat-rs#438](https://github.com/tensor4all/colmat-rs/issues/438).
+
+## Decisions
+
+- **Why bypassing `nano_gemm` to the existing general kernel was rejected on x86_64:**
+  On aarch64 (the reporter's Apple M-series table), `gemm::gemm` (`t4a-gemm`) takes `gevv::gevv`
+  for `k <= 2` (`!conj_*`), so crossing `m * n * k = 4096` dropped `ns/row` by 2-3x for `k = 2,
+  n in 2..=3` while `k = n = 3, 4` stayed flat. On x86_64 AVX2+FMA (`i9-13900HX`), the general
+  route is `private_gemm_x86::gemm`, which has no `k <= 2` fast path and is *slower* than
+  `nano_gemm` for tall tiny `f64`/`f32` shapes (`f64` `1024 x 2 x 2`: `nano` 1.00 ns/row vs
+  `private_gemm_x86` 1.45 ns/row; `1025 x 2 x 2`: `colmat` jumped up from 1.01 to 1.58 ns/row).
+  Routing those shapes to `private_gemm_x86::gemm` would have regressed x86_64 by 1.4-2.2x.
+- **Chosen approach — aspect/row-aware gate (`select_native_matmul_route`) + zero-allocation
+  fused SIMD small-kernel (`tall_tiny`):**
+  - `matmul_imp` decides between `TallTinySmallKernel`, `NanoGemm`, and `GeneralGemm` via
+    `select_native_matmul_route(m, n, k, elem_size, allow_nano, split_complex_enabled,
+    dst_lhs_col_major, is_seq)`.
+  - Sequential (`Par::Seq`, or `Par::Team` whose `par_width <= 1`) column-major products
+    (`dst.row_stride() == 1 && lhs.row_stride() == 1`) with `allow_nano == true`,
+    `k in 2..=4`, `n in 2..=4`, and `m * size_of::<T>() >= 256` bytes (`m >= 64` for `f32`,
+    `m >= 32` for `f64`/`c32`, `m >= 16` for `c64`) take `tall_tiny::matmul`.
+  - The 256-byte column-height floor (8 AVX2 vectors / 16 NEON vectors) matches the measured
+    crossover in the local non-campaign scans: `f32` at `m = 32` (4 AVX2 vectors) was 3-9%
+    slower than `nano_gemm` on `(2, 3)` and `(3, 3)` on `i9-13900HX`, whereas at and above
+    `m * size_of::<T>() >= 256` every measured cell in the local `i9-13900HX` and Zen 5
+    (`Ryzen AI 9 HX 470`) probes below beats `nano_gemm` inside `16^3` and `private_gemm_x86`
+    above `16^3` (including all nine `(k, n)` pairs in `2..=4 x 2..=4` at `m = 256` across
+    `f64`/`f32`/`c64`/`c32` on Zen 5).
+  - `tall_tiny::matmul` loads each of the `k` source columns once per SIMD vector via `SimdCtx`,
+    accumulates all `n` destination columns in registers using fused `mul_add`, applies `alpha`
+    after dot-product accumulation (skipping the trailing multiply when `alpha == 1`), and adds
+    `dst` on `Accum::Add` (zero heap allocation, supports `no_std`, all `Conj` combinations,
+    and preserves LU/LLT bit-identity on x86_64). Real types skip dead conjugation loops via
+    `const { !T::IS_REAL }`. Skipping the redundant `alpha == 1` multiply is material on
+    complex types (`c64`/`c32`): on Zen 5 AVX-512, scaling unconditionally after accumulation
+    made `tall_tiny` (AVX2 `pulp`) 6-14% slower than AVX-512 `private_gemm_x86` at
+    `(683..4096, 2, 3)`. With the unit multiply skipped, the displayed Zen 5 `c64` cells
+    at `(683, 2, 3)` and `(4096, 2, 3)` show 1.60-1.74x speedups over `private_gemm_x86`.
+  - Near-cubic (`4^3..16^3`), small-QR (`4x28x28`, `28x28x4`, `28x4x28`), wide/deep tiny-`m`,
+    below-floor, and non-contiguous products that don't qualify for tall-tiny still use
+    `NanoGemm` within `16^3` when nano is allowed and split-complex is off. An effective
+    team width greater than one excludes the tall-tiny kernel but does not exclude `NanoGemm`.
+    When `allow_nano == false` (diagonal leaves of large triangular products) or split-complex
+    is enabled, the route is `GeneralGemm`.
+
+## Local measurements (x86_64 i9-13900HX, AVX2+FMA)
+
+Release build (`--release`), `minisforum` (Intel Core i9-13900HX, `no_turbo = 1`, `powersave`,
+pinned `taskset -c 0`, best of 7 timed loops, `Par::Seq`, `Accum::Replace`, `alpha = 1.0`,
+column-major `Mat<T>`):
+
+### Affected tall-tiny shapes (`f64`, ns/row)
+
+| shape `(m, k, n)` | before (`colmat`) | after (`colmat`) | ratio (before/after) |
+|---|---:|---:|---:|
+| `(31, 2, 2)` (below floor) | 1.96 | 1.96 | 1.00x (stays `nano`) |
+| `(32, 2, 2)` | 1.85 | 1.03 | 1.80x |
+| `(64, 2, 2)` | 1.36 | 0.63 | 2.17x |
+| `(128, 2, 2)` | 1.16 | 0.43 | 2.72x |
+| `(256, 2, 2)` | 1.06 | 0.33 | 3.24x |
+| `(640, 2, 2)` | 1.04 | 0.27 | 3.87x |
+| `(1024, 2, 2)` | 1.01 | 0.25 | 3.97x |
+| `(1025, 2, 2)` | 1.58 | 0.25 | 6.23x |
+| `(1638, 2, 2)` | 1.49 | 0.75 | 1.99x |
+| `(4096, 2, 2)` | 1.47 | 0.99 | 1.48x |
+| `(30000, 2, 2)` | 1.41 | 0.80 | 1.76x |
+| `(64, 2, 3)` | 1.49 | 0.93 | 1.60x |
+| `(128, 2, 3)` | 1.29 | 0.64 | 2.03x |
+| `(256, 2, 3)` | 1.20 | 0.49 | 2.46x |
+| `(682, 2, 3)` | 1.15 | 0.40 | 2.89x |
+| `(683, 2, 3)` | 1.59 | 0.40 | 4.00x |
+| `(1024, 2, 3)` | 1.53 | 0.38 | 4.05x |
+| `(30000, 2, 3)` | 1.68 | 1.17 | 1.44x |
+| `(455, 3, 3)` | 1.34 | 0.56 | 2.39x |
+| `(456, 3, 3)` | 1.77 | 0.55 | 3.21x |
+| `(256, 4, 4)` | 1.76 | 1.01 | 1.75x |
+| `(257, 4, 4)` | 2.29 | 1.03 | 2.22x |
+
+### Other scalar types (`f32`, `c64`, `c32`, ns/row)
+
+| dtype | shape `(m, k, n)` | before (`colmat`) | after (`colmat`) | ratio |
+|---|---|---:|---:|---:|
+| `f32` | `(64, 2, 2)` | 0.90 | 0.53 | 1.70x |
+| `f32` | `(1024, 2, 2)` | 0.52 | 0.14 | 3.75x |
+| `f32` | `(1025, 2, 2)` | 0.79 | 0.14 | 5.65x |
+| `f32` | `(682, 2, 3)` | 0.58 | 0.23 | 2.50x |
+| `f32` | `(683, 2, 3)` | 0.90 | 0.23 | 3.87x |
+| `c64` | `(16, 2, 2)` | 5.62 | 2.96 | 1.90x |
+| `c64` | `(256, 2, 2)` | 3.61 | 1.06 | 3.40x |
+| `c64` | `(1024, 2, 2)` | 3.49 | 1.94 | 1.80x |
+| `c64` | `(682, 2, 3)` | 5.61 | 2.22 | 2.52x |
+| `c64` | `(455, 3, 3)` | 6.45 | 2.23 | 2.89x |
+| `c32` | `(32, 2, 2)` | 2.77 | 1.48 | 1.87x |
+| `c32` | `(512, 2, 2)` | 1.74 | 0.53 | 3.30x |
+| `c32` | `(1025, 2, 2)` | 1.90 | 0.52 | 3.67x |
+| `c32` | `(682, 2, 3)` | 2.78 | 0.74 | 3.75x |
+| `c32` | `(455, 3, 3)` | 3.14 | 1.16 | 2.70x |
+
+### Well-behaved shapes (`f64`, ns/call, unchanged on `nano_gemm`)
+
+| shape `(m, k, n)` | before (`colmat`) | after (`colmat`) |
+|---|---:|---:|
+| `(4, 4, 4)` | 44.0 ns | 45.7 ns |
+| `(8, 8, 8)` | 68.4 ns | 68.5 ns |
+| `(16, 16, 16)` | 324.3 ns | 325.4 ns |
+| `(4, 28, 28)` | 326.4 ns | 327.0 ns |
+| `(28, 28, 4)` | 264.1 ns | 260.3 ns |
+| `(2, 2, 1024)` | 2827.5 ns | 2774.6 ns |
+| `(2, 1024, 2)` | 1930.6 ns | 1888.1 ns |
+
+## Local non-campaign measurements (x86_64 Zen 5, Ryzen AI 9 HX 470, AVX-512 `private_gemm_x86`)
+
+Release build (`--release`), shared worker host `evo` (AMD Ryzen AI 9 HX 470, `performance`
+governor, `boost = 1`, loadavg ~3.5, best of 7 timed loops, `Par::Seq`, `Accum::Replace`,
+`alpha = 1`, column-major `Mat<T>`). Separate-route local probe comparing `nano_gemm::planless`,
+`private_gemm_x86::gemm` (runtime AVX-512), and `colmat::linalg::matmul::matmul` (`tall_tiny`
+at/above the 256-byte floor via AVX2 `pulp`). All numbers below are local, non-campaign probes:
+
+| dtype | shape `(m, k, n)` | `nano` (ns/row) | `general` AVX-512 (ns/row) | `colmat` after (ns/row) | before route | before/after |
+|---|---|---:|---:|---:|---|---:|
+| `f64` | `(256, 2, 2)` | 0.632 | 0.524 | 0.229 | `nano` | 2.77x |
+| `f64` | `(1024, 2, 2)` | 0.606 | 0.319 | 0.171 | `nano` | 3.55x |
+| `f64` | `(1025, 2, 2)` | 0.611 | 0.329 | 0.177 | `general` | 1.86x |
+| `f64` | `(4096, 2, 2)` | 0.600 | 0.362 | 0.213 | `general` | 1.70x |
+| `f64` | `(256, 2, 3)` | 0.802 | 0.626 | 0.305 | `nano` | 2.63x |
+| `f64` | `(682, 2, 3)` | 0.782 | 0.469 | 0.274 | `nano` | 2.86x |
+| `f64` | `(683, 2, 3)` | 0.785 | 0.467 | 0.278 | `general` | 1.68x |
+| `f64` | `(1024, 2, 3)` | 0.783 | 0.433 | 0.255 | `general` | 1.70x |
+| `f64` | `(1025, 2, 3)` | 0.786 | 0.430 | 0.267 | `general` | 1.61x |
+| `f64` | `(4096, 2, 3)` | 0.757 | 0.453 | 0.247 | `general` | 1.84x |
+| `f32` | `(256, 2, 2)` | 0.340 | 0.394 | 0.200 | `nano` | 1.70x |
+| `f32` | `(1024, 2, 2)` | 0.323 | 0.197 | 0.106 | `nano` | 3.03x |
+| `f32` | `(1025, 2, 2)` | 0.318 | 0.203 | 0.108 | `general` | 1.87x |
+| `f32` | `(4096, 2, 2)` | 0.312 | 0.215 | 0.088 | `general` | 2.43x |
+| `f32` | `(682, 2, 3)` | 0.414 | 0.283 | 0.175 | `nano` | 2.36x |
+| `f32` | `(683, 2, 3)` | 0.413 | 0.282 | 0.174 | `general` | 1.62x |
+| `f32` | `(4096, 2, 3)` | 0.371 | 0.247 | 0.159 | `general` | 1.55x |
+| `c64` | `(256, 2, 2)` | 2.215 | 1.270 | 0.727 | `nano` | 3.05x |
+| `c64` | `(1024, 2, 2)` | 2.105 | 1.274 | 0.654 | `nano` | 3.22x |
+| `c64` | `(1025, 2, 2)` | 2.086 | 1.331 | 0.650 | `general` | 2.05x |
+| `c64` | `(4096, 2, 2)` | 2.063 | 1.139 | 0.621 | `general` | 1.83x |
+| `c64` | `(682, 2, 3)` | 3.487 | 1.584 | 0.980 | `nano` | 3.56x |
+| `c64` | `(683, 2, 3)` | 3.469 | 1.582 | 0.992 | `general` | 1.60x |
+| `c64` | `(4096, 2, 3)` | 3.477 | 1.606 | 0.922 | `general` | 1.74x |
+| `c32` | `(256, 2, 2)` | 1.081 | 0.779 | 0.427 | `nano` | 2.53x |
+| `c32` | `(1024, 2, 2)` | 1.023 | 0.569 | 0.334 | `nano` | 3.07x |
+| `c32` | `(1025, 2, 2)` | 1.019 | 0.572 | 0.349 | `general` | 1.64x |
+| `c32` | `(4096, 2, 2)` | 0.998 | 0.613 | 0.311 | `general` | 1.97x |
+| `c32` | `(682, 2, 3)` | 1.788 | 0.847 | 0.522 | `nano` | 3.43x |
+| `c32` | `(683, 2, 3)` | 1.783 | 0.844 | 0.526 | `general` | 1.61x |
+| `c32` | `(4096, 2, 3)` | 1.748 | 0.825 | 0.463 | `general` | 1.78x |
+
+At `m = 256`, all nine `(k, n)` pairs in `2..=4 x 2..=4` across all four dtypes beat `nano_gemm`
+in this local probe (`f64`: 1.56-2.77x; `f32`: 1.36-1.95x; `c64`: 1.82-3.36x; `c32`: 1.35-3.09x).
+
+## Verification conclusions and constraints
+
+- Verified locally on x86_64: route-level and end-to-end dispatch regression tests
+  (`tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano`,
+  `tall_tiny_gate_preserves_split_complex`,
+  `tall_tiny_width_one_team_dispatches_to_small_kernel`), post-accumulation scaling test
+  (`tall_tiny_scales_after_dot_product`), 4-dtype numerical & conjugation test
+  (`tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`), `linalg::matmul`,
+  `linalg::lu`, `no_step_alloc`, `no_std` build, and ISA gate (`scripts/check-isa-gate.sh`).
+- All timings in this record are local, non-campaign probes on shared worker hosts (`minisforum`:
+  `no_turbo = 1`, `powersave`, single L3 domain so no out-of-domain observer; `evo`: `boost = 1`,
+  loadavg > 0). The earlier `minisforum` guard table is not a fresh 3% acceptance check
+  (`(4, 4, 4)` was 45.7 vs 44.0 ns/call, +3.9%).
+- Quiet-host `faer-benchmark` campaign acceptance (x86-64 `evo2` and AArch64 Apple M-series,
+  including affected guard cells) and adding the `m x 2 x 2` / `m x 2 x 3` (`m in
+  {256, 1024, 1025, 4096}`) cells to `faer-benchmark` remain open with the bench lead; `#438`
+  stays open until campaign acceptance lands. Upstream faer was not measured separately
+  (`NANO_GEMM_THRESHOLD = 16^3` is inherited from upstream).
