@@ -6251,7 +6251,8 @@ mod tests {
 					}
 				}
 			}
-			// Wider `k` or `n` (`> 4`) keeps the existing volume gate.
+			// Wider `k` or `n` (`> 4`) keeps the existing volume gate, including
+			// the shapes just below and above the old `16^3` boundary.
 			assert_eq!(
 				select_native_matmul_route(
 					128, 5, 2, elem_size, true, false, true, true,
@@ -6264,6 +6265,27 @@ mod tests {
 				),
 				NativeMatmulRoute::NanoGemm
 			);
+			for (m, n, k, expected) in [
+				// m * 5 * 2 <= 4096 < (m + 1) * 5 * 2
+				(409, 5, 2, NativeMatmulRoute::NanoGemm),
+				(410, 5, 2, NativeMatmulRoute::GeneralGemm),
+				(409, 2, 5, NativeMatmulRoute::NanoGemm),
+				(410, 2, 5, NativeMatmulRoute::GeneralGemm),
+				// m * 5 * 3 <= 4096 < (m + 1) * 5 * 3
+				(273, 5, 3, NativeMatmulRoute::NanoGemm),
+				(274, 5, 3, NativeMatmulRoute::GeneralGemm),
+				// m * 5 * 5 <= 4096 < (m + 1) * 5 * 5
+				(163, 5, 5, NativeMatmulRoute::NanoGemm),
+				(164, 5, 5, NativeMatmulRoute::GeneralGemm),
+			] {
+				assert_eq!(
+					select_native_matmul_route(
+						m, n, k, elem_size, true, false, true, true,
+					),
+					expected,
+					"elem_size={elem_size} shape=({m},{n},{k})"
+				);
+			}
 			// `allow_nano == false` always keeps the general kernel (triangular leaves).
 			assert_eq!(
 				select_native_matmul_route(
@@ -6413,6 +6435,13 @@ mod tests {
 							"shape=({m},{n},{k}) row_major={row_major}"
 						);
 					}
+					// Unaffected contiguous shapes keep the old volume gate at
+					// both sides of `16^3`.
+					assert_eq!(run(409, 5, 2, false), Some(expected_small));
+					assert_eq!(
+						run(410, 5, 2, false),
+						Some(NativeMatmulRoute::GeneralGemm),
+					);
 					assert_eq!(
 						run(32, 32, 32, false),
 						Some(NativeMatmulRoute::GeneralGemm),
