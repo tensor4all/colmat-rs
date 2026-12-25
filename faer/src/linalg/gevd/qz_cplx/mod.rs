@@ -109,16 +109,15 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 							break 'goto50;
 						}
 						for j in (ilo..ilast).rev() {
-							let ilazro;
-							if j == ilo {
-								ilazro = true;
+							let ilazro = if j == ilo {
+								true
 							} else if subdiag_negligible(H.rb(), j, &atol, true)
 							{
 								H[(j, j - 1)] = zero();
-								ilazro = true;
+								true
 							} else {
-								ilazro = false;
-							}
+								false
+							};
 							if T[(j, j)].abs1() < btol {
 								T[(j, j)] = zero();
 								let mut ilazr2 = false;
@@ -567,15 +566,11 @@ fn multishift_sweep<T: ComplexField>(
 	let safmax = safmin.recip();
 	let nblock_desired = QC.ncols();
 	let n = A.nrows();
-	let istartm;
-	let istopm;
-	if eigvals_only {
-		istartm = ilo;
-		istopm = ihi;
+	let (istartm, istopm) = if eigvals_only {
+		(ilo, ihi)
 	} else {
-		istartm = 0;
-		istopm = n - 1;
-	}
+		(0, n - 1)
+	};
 	let nshifts = alpha.nrows();
 	let ns = nshifts;
 	let npos = Ord::max(nblock_desired - ns, 1);
@@ -1114,15 +1109,11 @@ fn aggressive_early_deflation<T: ComplexField>(
 			}
 		}
 	}
-	let istartm;
-	let istopm;
-	if !eigvals_only {
-		istartm = 0;
-		istopm = n - 1;
+	let (istartm, istopm) = if !eigvals_only {
+		(0, n - 1)
 	} else {
-		istartm = ilo;
-		istopm = ihi;
-	}
+		(ilo, ihi)
+	};
 	if istopm - ihi > 0 {
 		let (mut work, _) = unsafe {
 			linalg::temp_mat_uninit::<T, _, _>(jw, istopm - ihi, stack)

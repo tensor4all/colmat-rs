@@ -1665,8 +1665,8 @@ fn imaginary_parts_of_s_are_ignored() {
 	// the same singular values with a large imaginary part (no-op for real
 	// types)
 	let mut sd = diag_of(&f.s);
-	for i in 0..f.s.len() {
-		sd.column_vector_mut()[i] = cx(f.s[i], 100.0 * (i + 1) as Real);
+	for (i, &s) in f.s.iter().enumerate() {
+		sd.column_vector_mut()[i] = cx(s, 100.0 * (i + 1) as Real);
 	}
 	let mut x = nan_mat(n, 2);
 	let mut mem = MemBuffer::new(lstsq_from_svd_scratch::<Scalar>(

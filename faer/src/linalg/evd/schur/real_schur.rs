@@ -3075,15 +3075,11 @@ pub fn lahqr<T: RealField>(
 			}
 			break;
 		}
-		let istart_m;
-		let istop_m;
-		if !want_t {
-			istart_m = istart;
-			istop_m = istop;
+		let (istart_m, istop_m) = if !want_t {
+			(istart, istop)
 		} else {
-			istart_m = 0;
-			istop_m = n;
-		}
+			(0, n)
+		};
 		for i in (istart + 1..istop).rev() {
 			if a[(i, i - 1)].abs() < *small_num {
 				a[(i, i - 1)] = zero();

@@ -831,8 +831,6 @@ pub mod supernodal {
 		let SymbolicSupernodalLu {
 			supernode_ptr,
 			super_etree,
-			nrows: _,
-			ncols: _,
 			..
 		} = symbolic;
 

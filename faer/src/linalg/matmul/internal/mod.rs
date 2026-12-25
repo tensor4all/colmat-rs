@@ -2,6 +2,7 @@ use crate::internal_prelude::*;
 use crate::linalg::matmul::triangular::DiagonalKind;
 use crate::{MatRef, assert};
 use linalg::matmul::triangular::BlockStructure;
+#[allow(clippy::needless_bool, reason = "The early return is cfg-gated; other builds use the false fallback")]
 pub fn has_spicy_matmul<T: ComplexField>() -> bool {
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	if const {

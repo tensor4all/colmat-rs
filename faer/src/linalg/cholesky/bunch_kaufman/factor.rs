@@ -348,18 +348,11 @@ fn lblt_full_piv<T: ComplexField>(
 				max_s = s;
 			}
 		}
-		let npiv;
-		let i0;
-		let i1;
-		if max_diag >= &alpha * &max_offdiag {
-			npiv = 1;
-			i0 = max_s;
-			i1 = usize::MAX;
+		let (npiv, i0, i1) = if max_diag >= &alpha * &max_offdiag {
+			(1, max_s, usize::MAX)
 		} else {
-			npiv = 2;
-			i0 = max_j;
-			i1 = max_i;
-		}
+			(2, max_j, max_i)
+		};
 		let rem = n - npiv;
 		// One section per step (the rank-1 or rank-2 update fused with the pivot search);
 		// the unit is an element of the trailing block.

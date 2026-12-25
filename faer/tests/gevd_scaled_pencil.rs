@@ -273,10 +273,10 @@ fn compare(reference: &Gevd, scaled: &Gevd) -> Diff {
 		left: 0.0,
 		right: 0.0,
 	};
-	for j in 0..n {
+	for &lambda in &scaled.lambda[..n] {
 		let best = (0..n)
 			.map(|k| {
-				(reference.lambda[k] - scaled.lambda[j]).norm()
+				(reference.lambda[k] - lambda).norm()
 					/ reference.lambda[k].norm()
 			})
 			.fold(f64::INFINITY, f64::min);
