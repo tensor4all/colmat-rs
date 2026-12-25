@@ -1715,10 +1715,8 @@ mod tall_tiny {
 				assert!(T::SIMD_CAPABILITIES.is_simd());
 				const K: usize = $K;
 				const N: usize = $N;
-				let rhs_scaled: [[T; K]; N] = core::array::from_fn(|j| {
-					core::array::from_fn(|p| {
-						alpha * conj_rhs.apply_rt(&rhs[(p, j)])
-					})
+				let rhs = core::array::from_fn(|j| {
+					core::array::from_fn(|p| conj_rhs.apply_rt(&rhs[(p, j)]))
 				});
 				struct Impl<'a, 'M, T: ComplexField> {
 					dst: MatMut<'a, T, Dim<'M>, usize, ContiguousFwd>,
@@ -1726,6 +1724,7 @@ mod tall_tiny {
 					lhs: MatRef<'a, T, Dim<'M>, usize, ContiguousFwd>,
 					conj_lhs: Conj,
 					rhs: [[T; K]; N],
+					alpha: &'a T,
 				}
 				impl<'M, T: ComplexField> pulp::WithSimd for Impl<'_, 'M, T> {
 					type Output = ();
@@ -1738,9 +1737,11 @@ mod tall_tiny {
 							lhs,
 							conj_lhs,
 							rhs,
+							alpha,
 						} = self;
 						let m = dst.nrows();
 						let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), m);
+						let alpha = simd.splat(alpha);
 						let indices = simd.indices();
 						let lhs_cols: [ColRef<'_, T, Dim<'M>, ContiguousFwd>;
 							K] = core::array::from_fn(|p| lhs.col(p));
@@ -1774,16 +1775,17 @@ mod tall_tiny {
 										}
 									}
 									for j in 0..N {
+										let scaled = simd.mul(acc[j], alpha);
 										let out = if $add_dst {
 											simd.add(
 												simd.read(
 													dst_cols[j].rb(),
 													i,
 												),
-												acc[j],
+												scaled,
 											)
 										} else {
-											acc[j]
+											scaled
 										};
 										simd.write(
 											dst_cols[j].rb_mut(),
@@ -1819,7 +1821,8 @@ mod tall_tiny {
 						beta,
 						lhs,
 						conj_lhs,
-						rhs: rhs_scaled,
+						rhs,
+						alpha,
 					},
 					Impl,
 					T
@@ -6024,6 +6027,26 @@ mod tests {
 			);
 		});
 		assert_eq!(dst, Mat::from_fn(64, 2, |_, _| 12.0));
+	}
+
+	#[test]
+	fn tall_tiny_scales_after_dot_product() {
+		let lhs = Mat::from_fn(32, 2, |_, _| f64::MIN_POSITIVE);
+		let rhs = Mat::from_fn(2, 2, |_, _| f64::from_bits(0x7fd0_0000_0000_0000));
+		let mut dst = Mat::zeros(32, 2);
+		matmul(
+			dst.as_mut(),
+			Accum::Replace,
+			lhs.as_ref(),
+			rhs.as_ref(),
+			4.0,
+			Par::Seq,
+		);
+		assert_eq!(
+			LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
+			Some(NativeMatmulRoute::TallTinySmallKernel),
+		);
+		assert_eq!(dst, Mat::from_fn(32, 2, |_, _| 8.0));
 	}
 
 	/// Numerical contract of the tall-tiny small-kernel path across all four native scalar
