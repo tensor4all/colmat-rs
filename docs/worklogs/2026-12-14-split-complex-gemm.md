@@ -65,9 +65,10 @@ the timings are emulated, not a Cortex-A76 hardware measurement.
 - Emulated c64 timings (`Par::Seq`, 1 thread, `Accum::Replace`, three runs,
   median; routed = `colmat::matmul`, before = `gemm::gemm`, which is `scalar_cplx`
   on `cortex-a76`):
-  - n = 64: 5.32 ms/call routed vs 22.84 ms/call before (4.22x)
-  - n = 192: 139.3 ms/call routed vs 609.4 ms/call before (4.35x)
+  - n = 64: 5.32 ms/call routed vs 22.84 ms/call before (22.84 / 5.32 = 4.29x)
+  - n = 192: 139.3 ms/call routed vs 609.4 ms/call before (609.4 / 139.3 = 4.37x)
   - on `-cpu max` (FCMA) routed and before both take `neonfcma` (1.00x).
-- Correctness against the scalar oracle on `cortex-a76`: c64 maximum error
-  1.7e-13, c32 maximum error 8.6e-5 across the fixed shapes, including the
-  transposed-strided operand case.
+- Correctness against the scalar oracle on the fixed shapes, including the
+  transposed-strided operand case (largest deviation: 11x7x13): exact
+  evaluation gives <= 7.2e-7 for c32 (f32 components) and <= 1.4e-15 for c64
+  (f64 components), inside the 2.0e-5 and 1.0e-12 test tolerances.

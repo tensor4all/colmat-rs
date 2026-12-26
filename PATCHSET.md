@@ -112,7 +112,7 @@ upstream `faer`.
   Sequential and team-tiled calls share the dispatch; FCMA, x86 and no-std routes
   remain unchanged. Routed-entry and transposed-strided tests pass on x86_64 and
   under QEMU aarch64 (Cortex-A76 no-FCMA and FCMA); emulated c64 64^3/192^3
-  timings are 4.22x/4.35x faster than the scalar `gemm::gemm` route. Native
+  median timings are 4.29x/4.37x faster than the scalar `gemm::gemm` route. Native
   aarch64 hardware timing is still unmeasured.
   [Design and verification limits](docs/worklogs/2026-12-14-split-complex-gemm.md).
 
