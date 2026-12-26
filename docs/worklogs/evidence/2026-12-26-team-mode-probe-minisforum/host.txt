@@ -1,0 +1,11 @@
+host: minisforum (worker slot minisforum-w5)
+cpu: 13th Gen Intel(R) Core(TM) i9-13900HX, nproc=24, one NUMA node (0-23), one L3 domain (0-23)
+frequency: 800-2200 MHz, powersave governor (idle 800 MHz, max 2200 MHz)
+kernel: Linux 7.0.0-44-generic x86_64
+rustc: rustc 1.96.0 (ac68faa20 2026-05-25)
+measured set: taskset -c 0-15 (16 CPUs)
+load average before: 3.69 6.71 4.26 (3/1008)
+load average after: 6.64 7.21 4.46
+external load: one unrelated CPU-bound process from another worker slot running at 100% on one CPU
+probe: faer/examples/team_mode_probe.rs at fork main 8b04bff659eb62fd895f97126b6db6ca30f26ef3
+command per process: taskset -c 0-15 target/release/examples/team_mode_probe --placement <unpinned|pack> 16 512 20
