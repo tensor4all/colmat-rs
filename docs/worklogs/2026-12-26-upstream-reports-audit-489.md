@@ -1,6 +1,6 @@
 # Audit of the upstream-reports index (tensor4all/colmat-rs#489)
 
-Every correctness fix of the two months before 2026-12-26 is compared with `upstream-reports/`. 31 defects that reproduce on the published `faer` 0.24.4 were missing. They are now `faer-057` to `faer-087`.
+Every correctness fix of the two months before 2026-12-26 is compared with `upstream-reports/`. 31 defects that reproduce on the published upstream crates (`faer` 0.24.4, and `faer-traits` 0.24.0 for faer-087 under Miri) were missing. They are now `faer-057` to `faer-087`.
 
 ## Decisions
 
@@ -21,7 +21,7 @@ Every correctness fix of the two months before 2026-12-26 is compared with `upst
 
 ## Defects that were missing
 
-Ranked by severity: silent wrong results and memory safety first, then panics and hangs, then wrong diagnostics, and last the one defect without a visible symptom. Every program in this table exits 1 on 0.24.4 and on `0ecd846`, with the same output.
+Ranked by severity: silent wrong results and memory safety first, then panics and hangs, then wrong diagnostics, and last the one defect without a visible symptom. All programs except faer-087 exit 1 on 0.24.4 and on `0ecd846`, with the same output; faer-087 exits 1 under Miri on `faer-traits` 0.24.0 and on `0ecd846`.
 
 | Rank | Report | Defect | Kind | Fix |
 |---:|---|---|---|---|
@@ -55,7 +55,7 @@ Ranked by severity: silent wrong results and memory safety first, then panics an
 | 28 | [faer-063](../../upstream-reports/faer-063-lsmr-initial-convergence-residual/) | LSMR reports a zero residual when the initial guess already converges | wrong value | tensor4all/faer#249 (`106d870f`) |
 | 29 | [faer-085](../../upstream-reports/faer-085-cg-preconditioner-error-variant/) | Conjugate gradient blames the operator when the preconditioner is indefinite | wrong error | tensor4all/colmat-rs#376 (`cab88695`) |
 | 30 | [faer-086](../../upstream-reports/faer-086-full-piv-lu-accumulator-tie/) | Full pivoting LU keeps the larger row when equal entries fall into different accumulators | wrong tie-break | tensor4all/faer#342 (`828fd9e4`) |
-| 31 | [faer-087](../../upstream-reports/faer-087-complex-mask-load-address/) | The complex SIMD load forms an address outside the allocation for a short tail | undefined behaviour without a visible symptom | tensor4all/colmat-rs#250 (`3b52f381`) |
+| 31 | [faer-087](../../upstream-reports/faer-087-complex-mask-load-address/) | The complex SIMD load forms an address outside the allocation for a short tail | undefined behaviour (Miri) | tensor4all/colmat-rs#250 (`3b52f381`) |
 
 ## Fixes that were already covered
 
@@ -103,7 +103,7 @@ Matched by cause and affected path with the text of the entry. These programs we
 | `5ec74509` | fix(ldlt): count sign-corrected pivots in dynamic regularization (#421) (#422) | 054 |
 | `6a3d1a0b` | fix(sparse): report the Cholesky pivot index zero-based on the simplicial path (#452) (#453) | 055 |
 | `d2053f32` | fix(gevd): keep B's bulge entry in the real QZ chase (#477) (#482) | 056 (PR tensor4all/colmat-rs#488) |
-| `fd573f6c` | fix(deps): take t4a-gemm-common 0.20.4, which stops the per-call RHS packing allocations (#306) | gemm-001 |
+| `fd573f6c` | fix(deps): take t4a-gemm-common 0.20.4, which stops the per-call RHS packing allocations (tensor4all/faer#306) | gemm-001 |
 
 ## Fixes without an entry
 
@@ -146,8 +146,8 @@ Matched by cause and affected path with the text of the entry. These programs we
 
 ## Verification conclusions and constraints
 
-- **Environment.** x86_64 Linux, Intel i9-13900HX (AVX2 and FMA), rustc 1.96.0 (the pin of this repository) for the release and 1.100.0 for upstream `main`. The 31 programs were run with `cargo run --locked` in their directories on 2026-12-26, then with a path dependency on upstream `main` at `0ecd846dc223752fd41e3ea95253b52532156c01`, the head of that branch on that day. No other platform or release was run. faer-065 needs overflow checks and passes with `--release`. faer-087 shows only under Miri (nightly 2026-12-25), and was run with the portable 256-bit vector because Miri cannot run the inline assembly of the AVX2 one. faer-082, faer-083, faer-084 and faer-086 depend on rounding or on the SIMD width.
-- **Corrected entries.** faer-044 is fixed in the fork by #177. gemm-001 is partly fixed by #306. faer-043 describes the `_raw` hooks, and #173 was closed because the path the library uses converts correctly; the published `faer-traits` 0.24.0 has the same conversion in `simd_mask_load` (`src/lib.rs:1512`, read, not run). It stays in the index, marked as doubtful, to keep that reasoning.
+- **Environment.** x86_64 Linux, Intel i9-13900HX (AVX2 and FMA), rustc 1.96.0 (the pin of this repository) for the release and 1.100.0 for upstream `main`. The 30 programs other than faer-087 were run with `cargo run --locked` in their directories on 2026-12-26 against `faer` 0.24.4, then with a path dependency on upstream `main` at `0ecd846dc223752fd41e3ea95253b52532156c01`, the head of that branch on that day. faer-087 was run under nightly Miri (2026-12-25) against `faer-traits` 0.24.0 and the same upstream `main`, with the portable 256-bit vector because Miri cannot run the inline assembly of the AVX2 one. No other platform or release was run. faer-065 needs overflow checks and passes with `--release`. faer-082, faer-083, faer-084 and faer-086 depend on rounding or on the SIMD width.
+- **Corrected entries.** faer-044 is fixed in the fork by tensor4all/colmat-rs#177. gemm-001 is partly fixed by tensor4all/faer#306. faer-043 describes the `_raw` hooks, and tensor4all/colmat-rs#173 was closed because the path the library uses converts correctly; the published `faer-traits` 0.24.0 has the same conversion in `simd_mask_load` (`src/lib.rs:1512`, read, not run). It stays in the index, marked as doubtful, to keep that reasoning.
 - **Unresolved: `1162f658`** (a subnormal value put into the deflated-zero group of the SVD). The output of the public SVD was right on both upstream versions. It is not in the index.
 - **Not established.** The 196 source changes in the fourth class were sorted by title and body, not by reading every diff. Four merges of the range contain conflict resolutions in the library source (`e66047ef`, `e62f3e21`, `e0a362d0`, `a3994085`), which were not reviewed.
 - Nothing was reported to the upstream project.
