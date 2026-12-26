@@ -6,6 +6,30 @@ They supplement [AGENTS.md](../AGENTS.md), the shared
 and the [adoption protocol](adoption-protocol.md). The specific overrides below
 keep this fork aligned with faer and keep upstream rebases manageable.
 
+## Upstream defect checklist
+
+For each correctness defect in inherited code, include the upstream disposition
+in the audit result or fix review. Check the [defect index](../upstream-reports/README.md)
+by cause as well as symptom. Different bugs can affect the same routine.
+
+1. Isolate the defect and run a minimal reproducer against a pinned published
+   upstream crate and the current upstream main revision. Record the version,
+   commit, environment and results in [the work log](worklogs/README.md).
+   Source similarity alone does not establish that a release is affected.
+2. If a published release reproduces the defect, add or update its index row
+   and standalone directory before marking the audit complete. Follow the
+   existing format with a README, Cargo.toml, Cargo.lock and src/main.rs.
+   Run `cargo run --locked` in that directory and verify that it reports the
+   expected and observed results and exits 1 for the defect. Link the entry
+   in the audit or review. Record separately whether upstream main is fixed.
+3. For an existing entry, link it and correct stale evidence. For a fork-only
+   or main-only defect, explain the evidence in the work log and omit it from
+   the release index. If verification is blocked, state what remains unverified
+   and why, and leave the upstream check open.
+
+These are records in this fork. The [external feedback rule](../AGENTS.md)
+still applies.
+
 ## Follow faer's conventions
 
 - Match the naming, signatures, module boundaries, file layout, and formatting

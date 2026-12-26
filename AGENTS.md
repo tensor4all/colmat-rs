@@ -103,11 +103,14 @@ file-layout and test-placement overrides to the shared rules.
 * Every experiment carries one focused test. Run it locally; the fork CI gate is
   a build, not the full upstream suite (faer's test dependencies are heavy).
   The inherited upstream workflows still run their own heavier jobs.
-* Upstream feedback is **deferred at this stage**: do not prepare or open an
+* Before closing a correctness audit or reviewing a bug fix in inherited code,
+  apply the [upstream defect checklist](docs/review-rules.md#upstream-defect-checklist).
+  Record confirmed release defects in [upstream-reports](upstream-reports/README.md).
+* External upstream feedback is **deferred at this stage**: do not prepare or open an
   upstream issue or PR and do not write to an upstream tracker, even for a defect
   that is clearly upstream's. Measure it, record it in `docs/worklogs/` with the
   upstream revision that was measured, and leave the decision to the maintainer.
-  Explicit permission is required before anything more than a record here.
+  The local records above do not authorize external feedback.
 
 ## Working Memory In Parallel Code
 
