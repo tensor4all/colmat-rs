@@ -105,9 +105,18 @@ pub fn copy_l<T: ComplexField>(
 		.copy_from_triangular_lower(packed.get(.., ..k));
 	if positive {
 		for j in 0..k {
-			let phase = linalg::positive_phase(packed[(j, j)].clone()).conj();
+			let d = packed[(j, j)].clone();
+			let abs = d.abs();
+			let phase = linalg::positive_phase(d).conj();
 			for i in j..m {
 				out[(i, j)] *= &phase;
+			}
+			// The phase multiply rounds on the subnormal grid for a tiny
+			// rank-deficient diagonal, so its imaginary residue can be a whole
+			// minimum subnormal instead of `eps * |d|`; write the diagonal's
+			// magnitude directly to keep it real and nonnegative as documented.
+			if abs != zero() {
+				out[(j, j)] = from_real(&abs);
 			}
 		}
 	}
@@ -125,6 +134,24 @@ mod tests {
 	use crate::{Mat, c64};
 	use core::sync::atomic::Ordering::Relaxed;
 	use dyn_stack::MemBuffer;
+	/// A rank-deficient factorization can leave a subnormal diagonal residue.
+	/// Scaling it by the phase at that scale quantizes the imaginary part to a
+	/// minimum subnormal (colmat-rs#480); the positive gauge still writes the
+	/// diagonal as the real nonnegative magnitude.
+	#[test]
+	fn copy_l_positive_gauge_is_real_for_subnormal_diagonal() {
+		let d = crate::c32::new(1.84534e-40, -1.13041e-40);
+		let packed = Mat::from_fn(2, 2, |i, j| match (i, j) {
+			(0, 0) => d,
+			(1, 0) => crate::c32::new(3.0, 4.0),
+			_ => crate::c32::new(0.0, 0.0),
+		});
+		let mut out = Mat::<crate::c32>::zeros(2, 2);
+		copy_l(out.as_mut(), packed.as_ref(), true);
+		let got = out[(0, 0)];
+		crate::assert!(got.re == d.abs() && got.re > 0.0);
+		crate::assert!(got.im == 0.0, "imaginary residue {got:?}");
+	}
 	/// [`copy_l`] hands `MatMut::copy_from_triangular_lower` a row-major packed
 	/// matrix and a column-major destination, which is the tiled gate of
 	/// `copy_lower_across_layouts`, with the working set of the `m x k` factor.
