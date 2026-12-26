@@ -105,10 +105,14 @@ pub fn copy_l<T: ComplexField>(
 		.copy_from_triangular_lower(packed.get(.., ..k));
 	if positive {
 		for j in 0..k {
-			let phase = linalg::positive_phase(packed[(j, j)].clone()).conj();
+			let d = packed[(j, j)].clone();
+			let phase = linalg::positive_phase(d.clone()).conj();
 			for i in j..m {
 				out[(i, j)] *= &phase;
 			}
+			// The gauge's diagonal is |d|; write the magnitude directly so a
+			// subnormal entry does not pick up a rounding imaginary part.
+			out[(j, j)] = from_real(&d.abs());
 		}
 	}
 }
@@ -122,7 +126,7 @@ mod tests {
 	};
 	use crate::stats::prelude::*;
 	use crate::utils::approx::*;
-	use crate::{Mat, c64};
+	use crate::{Mat, c32, c64};
 	use core::sync::atomic::Ordering::Relaxed;
 	use dyn_stack::MemBuffer;
 	/// [`copy_l`] hands `MatMut::copy_from_triangular_lower` a row-major packed
@@ -174,6 +178,29 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// The positive gauge writes a subnormal diagonal as its real magnitude,
+	/// without the imaginary rounding of a subnormal complex product.
+	#[test]
+	fn copy_l_positive_gauge_keeps_subnormal_diagonal_real() {
+		let subnormal = c32::new(1.84534e-40, -1.13041e-40);
+		let normal = c32::new(-3.0, 4.0);
+		let packed = Mat::<c32>::from_fn(2, 2, |i, j| match (i, j) {
+			(0, 0) => subnormal,
+			(1, 0) => c32::new(1.0e10, -2.0e10),
+			(1, 1) => normal,
+			_ => c32::new(0.0, 0.0),
+		});
+		let mut out = Mat::<c32>::zeros(2, 2);
+		copy_l(out.as_mut(), packed.as_ref(), true);
+		for (j, d) in [(0, subnormal), (1, normal)] {
+			let got = out[(j, j)];
+			assert!(real(&got) >= 0.0, "{j}: real part");
+			assert_eq!(imag(&got), 0.0, "{j}: imaginary part");
+			assert_eq!(real(&got), d.abs(), "{j}: magnitude");
+		}
+		assert!(out[(1, 0)].is_finite());
 	}
 
 	/// `lq_in_place` factors each panel (a block of rows of `A`) in a

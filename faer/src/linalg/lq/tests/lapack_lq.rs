@@ -194,9 +194,8 @@ fn lq_case(
 						30.0,
 					);
 					if positive {
-						// the phase is exact, so the residue is the rounding of
-						// $d / |d|$ against the entry's own magnitude; a zero entry
-						// keeps the raw sign and is accepted as zero.
+						// the diagonal is written as $|d|$; a zero entry keeps the
+						// raw sign and is accepted as zero.
 						let mut worst = 0.0 as Real;
 						for j in 0..k {
 							let d = l_api[(j, j)];
