@@ -1,3 +1,16 @@
+# colmat 0.37.1
+
+Released 2026-12-26 (Asia/Tokyo). Changes since `colmat` 0.37.0 (tag `v0.37.0`). Numbers are
+tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
+
+## Fixed
+
+- `gevd_real` and the real QZ iteration could return `Ok` with wrong eigenvalues and a wrong
+  generalized Schur form on the blocked path (`n >= 75` by default): the bulge chase computed one
+  rotation from a wrong entry and then set the resulting nonzero entry of `B` to zero (#482).
+- `copy_l` in the positive gauge could leave a tiny imaginary residue on a subnormal diagonal of
+  `lq`/`qr` with no pivoting; the diagonal is now written as the real nonnegative magnitude (#483).
+
 # colmat 0.37.0 — threadteam 0.7 release chain
 
 - Breaking: Colmat's public API now exposes `threadteam` 0.7 types instead of 0.6 types.
