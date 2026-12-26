@@ -109,6 +109,61 @@ fn select_native_matmul_route(
 		NativeMatmulRoute::GeneralGemm
 	}
 }
+
+/// Adjusts a tall-tiny `route` for a host whose general kernel is AVX-512 `private_gemm_x86`
+/// (colmat-rs#438, measured on Zen 5); every other route passes through unchanged.
+///
+/// - Real types always take the fused kernel: above [`TALL_TINY_FUSED_MAX_BYTES`] the tiled kernel
+///   is up to 1.4x slower than the general kernel there, while the fused one stays ahead of both.
+/// - Complex types keep the fused kernel for `k = n = 2` and for every shape inside
+///   [`NANO_GEMM_THRESHOLD`] (where it replaces `nano_gemm`); beyond it the general kernel wins.
+#[cfg(any(test, all(target_arch = "x86_64", feature = "std")))]
+#[inline]
+fn adjust_tall_tiny_route_for_avx512(
+	route: NativeMatmulRoute,
+	m: usize,
+	n: usize,
+	k: usize,
+	is_real: bool,
+) -> NativeMatmulRoute {
+	match route {
+		NativeMatmulRoute::TallTinySmallKernel
+		| NativeMatmulRoute::TallTinyTiledKernel => {
+			let volume = m.saturating_mul(n).saturating_mul(k);
+			if is_real || (k, n) == (2, 2) || volume <= NANO_GEMM_THRESHOLD {
+				NativeMatmulRoute::TallTinySmallKernel
+			} else {
+				NativeMatmulRoute::GeneralGemm
+			}
+		},
+		route => route,
+	}
+}
+
+/// [`adjust_tall_tiny_route_for_avx512`] where the general kernel runs AVX-512, else `route`.
+/// The instruction set is probed for tall-tiny routes only.
+#[inline]
+fn adjust_tall_tiny_route_for_host(
+	route: NativeMatmulRoute,
+	m: usize,
+	n: usize,
+	k: usize,
+	is_real: bool,
+) -> NativeMatmulRoute {
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	if matches!(
+		route,
+		NativeMatmulRoute::TallTinySmallKernel
+			| NativeMatmulRoute::TallTinyTiledKernel
+	) && matches!(
+		crate::utils::x86_gemm_instr_probe(),
+		Some(private_gemm_x86::InstrSet::Avx512)
+	) {
+		return adjust_tall_tiny_route_for_avx512(route, m, n, k, is_real);
+	}
+	let _ = (m, n, k, is_real);
+	route
+}
 pub(crate) mod internal;
 pub(crate) mod split_complex;
 /// triangular matrix multiplication module, where some of the operands are
@@ -2452,6 +2507,13 @@ fn matmul_imp<'M, 'N, 'K, T: ComplexField>(
 						split_complex::enabled::<$ty>(),
 						dst_lhs_col_major,
 						is_seq,
+					);
+					let route = adjust_tall_tiny_route_for_host(
+						route,
+						*M,
+						*N,
+						*K,
+						<$ty as ComplexField>::IS_REAL,
 					);
 					#[cfg(all(test, feature = "std"))]
 					LAST_NATIVE_MATMUL_ROUTE
@@ -6202,6 +6264,50 @@ mod tests {
 		);
 	}
 
+	/// Regression test for colmat-rs#438: with an AVX-512 general kernel, tall products that ran on
+	/// it before the tall-tiny routes must not move to a slower small kernel.
+	#[test]
+	fn tall_tiny_avx512_routes_keep_the_faster_kernel() {
+		use NativeMatmulRoute::*;
+		for tall_tiny in [TallTinySmallKernel, TallTinyTiledKernel] {
+			// (m, n, k, route for real types, route for complex types)
+			for (m, n, k, real, complex) in [
+				(128, 2, 2, TallTinySmallKernel, TallTinySmallKernel),
+				(4096, 2, 2, TallTinySmallKernel, TallTinySmallKernel),
+				(30000, 2, 2, TallTinySmallKernel, TallTinySmallKernel),
+				(682, 3, 2, TallTinySmallKernel, TallTinySmallKernel),
+				(683, 3, 2, TallTinySmallKernel, GeneralGemm),
+				(682, 2, 3, TallTinySmallKernel, TallTinySmallKernel),
+				(683, 2, 3, TallTinySmallKernel, GeneralGemm),
+				(455, 3, 3, TallTinySmallKernel, TallTinySmallKernel),
+				(456, 3, 3, TallTinySmallKernel, GeneralGemm),
+				(256, 4, 4, TallTinySmallKernel, TallTinySmallKernel),
+				(257, 4, 4, TallTinySmallKernel, GeneralGemm),
+				(4096, 4, 4, TallTinySmallKernel, GeneralGemm),
+			] {
+				for (is_real, expected) in [(true, real), (false, complex)] {
+					assert_eq!(
+						adjust_tall_tiny_route_for_avx512(
+							tall_tiny, m, n, k, is_real,
+						),
+						expected,
+						"shape=({m},{n},{k}) is_real={is_real}"
+					);
+				}
+			}
+		}
+		for route in [NanoGemm, GeneralGemm] {
+			for is_real in [true, false] {
+				assert_eq!(
+					adjust_tall_tiny_route_for_avx512(
+						route, 1024, 2, 2, is_real,
+					),
+					route
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn tall_tiny_gate_routes_affected_shapes_to_small_kernel_and_keeps_cubic_on_nano()
 	{
@@ -6407,7 +6513,13 @@ mod tests {
 							Some(if split_complex::enabled::<$ty>() {
 								NativeMatmulRoute::GeneralGemm
 							} else {
-								expected_tall_tiny
+								adjust_tall_tiny_route_for_host(
+									expected_tall_tiny,
+									m,
+									n,
+									k,
+									<$ty as ComplexField>::IS_REAL,
+								)
 							}),
 							"shape=({m},{n},{k})"
 						);
@@ -6712,7 +6824,13 @@ mod tests {
 		#[cfg(feature = "std")]
 		assert_eq!(
 			LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
-			Some(NativeMatmulRoute::TallTinyTiledKernel),
+			Some(adjust_tall_tiny_route_for_host(
+				NativeMatmulRoute::TallTinyTiledKernel,
+				2053,
+				2,
+				2,
+				true,
+			)),
 		);
 		assert_eq!(dst_large, Mat::from_fn(2053, 2, |_, _| f64::MAX / 2.0));
 
@@ -6738,7 +6856,13 @@ mod tests {
 			#[cfg(feature = "std")]
 			assert_eq!(
 				LAST_NATIVE_MATMUL_ROUTE.with(|slot| slot.take()),
-				Some(NativeMatmulRoute::TallTinyTiledKernel),
+				Some(adjust_tall_tiny_route_for_host(
+				NativeMatmulRoute::TallTinyTiledKernel,
+				2053,
+				2,
+				2,
+				true,
+			)),
 			);
 		}
 		let mut expected_pad = Mat::<f64>::zeros(m_pad, 2);
