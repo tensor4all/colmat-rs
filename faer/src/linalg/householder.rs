@@ -2849,7 +2849,7 @@ mod gate_tests {
 		for j in 0..x.ncols() {
 			let mut dot = zero::<T>();
 			for i in 0..x.nrows() {
-				dot = dot + v(i).conj() * &x[(i, j)];
+				dot += v(i).conj() * &x[(i, j)];
 			}
 			let k = dot * &tau_inv;
 			for i in 0..x.nrows() {
