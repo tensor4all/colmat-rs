@@ -270,7 +270,9 @@ mod tests {
 			let mut r = Mat::<c64>::zeros(k, n);
 			factor::copy_r(r.as_mut(), packed.as_ref(), positive);
 			if positive {
-				// the phase is exact; the residue is the rounding of $d / |d|$.
+				// `copy_r` writes the diagonal magnitude directly (colmat-rs#480),
+				// so it is real and nonnegative; the phase only scales the row's
+				// off-diagonal entries.
 				for j in 0..k {
 					let d = r[(j, j)];
 					assert!(
