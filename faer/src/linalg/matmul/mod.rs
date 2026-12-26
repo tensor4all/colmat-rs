@@ -6759,6 +6759,204 @@ mod tests {
 		);
 	}
 
+	/// Calls the tiled tall-tiny kernel directly: on AVX-512 hosts the public route never picks it.
+	fn call_tall_tiny_tiled<T: ComplexField>(
+		dst: MatMut<'_, T>,
+		beta: Accum,
+		lhs: MatRef<'_, T>,
+		conj_lhs: Conj,
+		rhs: MatRef<'_, T>,
+		conj_rhs: Conj,
+		alpha: T,
+	) {
+		with_dim!(M, dst.nrows());
+		with_dim!(N, dst.ncols());
+		with_dim!(K, lhs.ncols());
+		tall_tiny::matmul_tiled(
+			dst.as_shape_mut(M, N).try_as_col_major_mut().unwrap(),
+			beta,
+			lhs.as_shape(M, K).try_as_col_major().unwrap(),
+			conj_lhs,
+			rhs.as_shape(K, N),
+			conj_rhs,
+			&alpha,
+		);
+	}
+
+	/// Regression test for colmat-rs#438: the `c64`/`c32` shapes that AVX-512 hosts send back from a
+	/// tall-tiny kernel (old route) to the general kernel (new route) change by at most `1.9 eps`,
+	/// relative to the modulus of the old entry.
+	///
+	/// Both kernels are called directly, so the comparison also runs on AVX2 hosts, where the general
+	/// kernel is the AVX2 one. The public result is compared as well, whatever its route.
+	#[test]
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	fn tall_tiny_rerouted_complex_products_stay_within_1_9_eps_of_old_route() {
+		if crate::utils::x86_gemm_instr_probe().is_none() {
+			return;
+		}
+		macro_rules! check {
+			($ty:ty, $real:ty) => {{
+				let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+				// Uniform in [0, 1), with a full mantissa so that the products round.
+				let mut uniform = || {
+					state ^= state << 13;
+					state ^= state >> 7;
+					state ^= state << 17;
+					(state >> 11) as f64 / (1u64 << 53) as f64
+				};
+				// The phases stay within about 0.25 rad of the real axis: the terms of an entry
+				// do not cancel, so its relative error is meaningful.
+				let mut entry = || {
+					<$ty>::new(
+						(0.5 + uniform()) as $real,
+						(0.25 * (uniform() - 0.5)) as $real,
+					)
+				};
+				let elem_size = core::mem::size_of::<$ty>();
+				let limit = 1.9 * <$real>::EPSILON as f64;
+				let mut differing = 0usize;
+				let mut seen = [false; 2];
+				for (m, n, k) in [
+					(683, 3, 2),
+					(683, 2, 3),
+					(456, 3, 3),
+					(257, 4, 4),
+					(1025, 4, 2),
+					(1025, 2, 4),
+					(1411, 3, 3),
+					(2755, 3, 4),
+					(4096, 4, 4),
+					(4099, 4, 3),
+				] {
+					let old_route = select_native_matmul_route(
+						m, n, k, elem_size, true, false, true, true,
+					);
+					assert_eq!(
+						adjust_tall_tiny_route_for_avx512(
+							old_route, m, n, k, false,
+						),
+						NativeMatmulRoute::GeneralGemm,
+						"m={m} n={n} k={k}: not a rerouted shape"
+					);
+					let a = Mat::<$ty>::from_fn(m, k, |_, _| entry());
+					let b = Mat::<$ty>::from_fn(k, n, |_, _| entry());
+					for conj_lhs in [Conj::No, Conj::Yes] {
+						for conj_rhs in [Conj::No, Conj::Yes] {
+							let nan = <$ty>::new(<$real>::NAN, <$real>::NAN);
+							let one = <$ty>::new(1.0, 0.0);
+							let mut old = Mat::from_fn(m, n, |_, _| nan);
+							let mut general = old.clone();
+							let mut public = old.clone();
+							match old_route {
+								NativeMatmulRoute::TallTinySmallKernel => {
+									seen[0] = true;
+									with_dim!(M, m);
+									with_dim!(N, n);
+									with_dim!(K, k);
+									tall_tiny::matmul(
+										old.as_mut()
+											.as_shape_mut(M, N)
+											.try_as_col_major_mut()
+											.unwrap(),
+										Accum::Replace,
+										a.as_ref()
+											.as_shape(M, K)
+											.try_as_col_major()
+											.unwrap(),
+										conj_lhs,
+										b.as_ref().as_shape(K, N),
+										conj_rhs,
+										&one,
+									);
+								},
+								NativeMatmulRoute::TallTinyTiledKernel => {
+									seen[1] = true;
+									call_tall_tiny_tiled(
+										old.as_mut(),
+										Accum::Replace,
+										a.as_ref(),
+										conj_lhs,
+										b.as_ref(),
+										conj_rhs,
+										one,
+									);
+								},
+								route => panic!("unexpected {route:?}"),
+							}
+							{
+								with_dim!(M, m);
+								with_dim!(N, n);
+								with_dim!(K, k);
+								LAST_NATIVE_MATMUL_ROUTE
+									.with(|slot| slot.take());
+								// `allow_nano == false` always runs the general kernel.
+								matmul_imp(
+									general
+										.as_mut()
+										.as_dyn_stride_mut()
+										.as_shape_mut(M, N),
+									Accum::Replace,
+									a.as_ref().as_dyn_stride().as_shape(M, K),
+									conj_lhs,
+									b.as_ref().as_dyn_stride().as_shape(K, N),
+									conj_rhs,
+									&one,
+									Par::Seq,
+									false,
+								);
+								assert_eq!(
+									LAST_NATIVE_MATMUL_ROUTE
+										.with(|slot| slot.take()),
+									Some(NativeMatmulRoute::GeneralGemm),
+								);
+							}
+							matmul_with_conj(
+								public.as_mut(),
+								Accum::Replace,
+								a.as_ref(),
+								conj_lhs,
+								b.as_ref(),
+								conj_rhs,
+								one,
+								Par::Seq,
+							);
+							for (name, new) in
+								[("general", &general), ("public", &public)]
+							{
+								for j in 0..n {
+									for i in 0..m {
+										let (x, y) = (new[(i, j)], old[(i, j)]);
+										let diff = f64::hypot(
+											x.re as f64 - y.re as f64,
+											x.im as f64 - y.im as f64,
+										);
+										let rel = diff
+											/ f64::hypot(
+												y.re as f64,
+												y.im as f64,
+											);
+										differing += usize::from(diff != 0.0);
+										assert!(
+											rel <= limit,
+											"{name} vs {old_route:?} m={m} n={n} k={k} conj=({conj_lhs:?},{conj_rhs:?}) at ({i},{j}): {} eps",
+											rel / <$real>::EPSILON as f64
+										);
+									}
+								}
+							}
+						}
+					}
+				}
+				// Both old kernels were compared, on inputs that tell the kernels apart.
+				assert_eq!(seen, [true; 2]);
+				assert!(differing > 0);
+			}};
+		}
+		check!(c64, f64);
+		check!(c32, f32);
+	}
+
 	/// Regression test for colmat-rs#438: pins the exact `TALL_TINY_FUSED_MAX_BYTES` (64 KiB)
 	/// routing boundary between `TallTinySmallKernel` (single-pass fused multi-column SIMD) and
 	/// `TallTinyTiledKernel` (L1-tiled single-destination-column SIMD), and verifies numerical
@@ -6833,6 +7031,17 @@ mod tests {
 			)),
 		);
 		assert_eq!(dst_large, Mat::from_fn(2053, 2, |_, _| f64::MAX / 2.0));
+		let mut dst_tiled = Mat::from_fn(2053, 2, |_, _| f64::NAN);
+		call_tall_tiny_tiled(
+			dst_tiled.as_mut(),
+			Accum::Replace,
+			lhs_small.as_ref(),
+			Conj::No,
+			rhs_large.as_ref(),
+			Conj::No,
+			4.0,
+		);
+		assert_eq!(dst_tiled, Mat::from_fn(2053, 2, |_, _| f64::MAX / 2.0));
 
 		// Padded column strides (`row_stride() == 1`, `col_stride() > m`) on `dst`/`lhs`
 		// still take the tiled route and read/write the correct elements.
@@ -6844,6 +7053,7 @@ mod tests {
 			((i * 5 + j * 11) % 13) as f64 * 0.25 - 1.0
 		});
 		let mut dst_full = Mat::<f64>::from_fn(m_pad + 7, 4, |_, _| f64::NAN);
+		let mut dst_full_tiled = dst_full.clone();
 		{
 			let lhs_pad = lhs_full.as_ref().subrows(0, m_pad).subcols(0, 2);
 			let rhs = rhs_full.as_ref().subcols(0, 2);
@@ -6865,6 +7075,22 @@ mod tests {
 			)),
 			);
 		}
+		{
+			let dst_pad = dst_full_tiled
+				.as_mut()
+				.subrows_mut(0, m_pad)
+				.subcols_mut(0, 2);
+			assert!(dst_pad.col_stride() > m_pad as isize);
+			call_tall_tiny_tiled(
+				dst_pad,
+				Accum::Replace,
+				lhs_full.as_ref().subrows(0, m_pad).subcols(0, 2),
+				Conj::No,
+				rhs_full.as_ref().subcols(0, 2),
+				Conj::No,
+				1.0,
+			);
+		}
 		let mut expected_pad = Mat::<f64>::zeros(m_pad, 2);
 		let a_contig = Mat::<f64>::from_fn(m_pad, 2, |i, j| lhs_full[(i, j)]);
 		let b_contig = Mat::<f64>::from_fn(2, 2, |i, j| rhs_full[(i, j)]);
@@ -6876,9 +7102,16 @@ mod tests {
 			1.0,
 			Par::Seq,
 		);
-		for j in 0..2 {
-			for i in 0..m_pad {
-				assert_eq!(dst_full[(i, j)], expected_pad[(i, j)]);
+		for dst_full in [&dst_full, &dst_full_tiled] {
+			for j in 0..4 {
+				for i in 0..m_pad + 7 {
+					if i < m_pad && j < 2 {
+						assert_eq!(dst_full[(i, j)], expected_pad[(i, j)]);
+					} else {
+						// The padding is not written.
+						assert!(dst_full[(i, j)].is_nan());
+					}
+				}
 			}
 		}
 
@@ -6969,27 +7202,15 @@ mod tests {
 										},
 										Accum::Add => init.clone(),
 									};
-									{
-										with_dim!(M, m);
-										with_dim!(N, n);
-										with_dim!(K, k);
-										tall_tiny::matmul_tiled(
-											tiled
-												.as_mut()
-												.as_shape_mut(M, N)
-												.try_as_col_major_mut()
-												.unwrap(),
-											beta,
-											a.as_ref()
-												.as_shape(M, K)
-												.try_as_col_major()
-												.unwrap(),
-											conj_lhs,
-											b.as_ref().as_shape(K, N),
-											conj_rhs,
-											&alpha,
-										);
-									}
+									call_tall_tiny_tiled(
+										tiled.as_mut(),
+										beta,
+										a.as_ref(),
+										conj_lhs,
+										b.as_ref(),
+										conj_rhs,
+										alpha,
+									);
 									for (name, out) in
 										[("public", &got), ("tiled", &tiled)]
 									{
