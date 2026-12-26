@@ -137,20 +137,90 @@ mod tests {
 	/// A rank-deficient factorization can leave a subnormal diagonal residue.
 	/// Scaling it by the phase at that scale quantizes the imaginary part to a
 	/// minimum subnormal (colmat-rs#480); the positive gauge still writes the
-	/// diagonal as the real nonnegative magnitude.
+	/// diagonal as the real nonnegative magnitude. The off-diagonal entries keep
+	/// the `conj(d) / |d|` phase in both memory orders and in a padded sub-view.
 	#[test]
 	fn copy_l_positive_gauge_is_real_for_subnormal_diagonal() {
 		let d = crate::c32::new(1.84534e-40, -1.13041e-40);
-		let packed = Mat::from_fn(2, 2, |i, j| match (i, j) {
+		let off = crate::c32::new(3.0, 4.0);
+		// independent f64 reference for the phase `conj(d) / |d|`
+		let abs = (d.re as f64).hypot(d.im as f64);
+		let phase = crate::c32::new(
+			(d.re as f64 / abs) as f32,
+			(-(d.im as f64) / abs) as f32,
+		);
+		let want_off = off * phase;
+		let entry = |i: usize, j: usize| match (i, j) {
 			(0, 0) => d,
-			(1, 0) => crate::c32::new(3.0, 4.0),
+			(1, 0) => off,
 			_ => crate::c32::new(0.0, 0.0),
-		});
-		let mut out = Mat::<crate::c32>::zeros(2, 2);
-		copy_l(out.as_mut(), packed.as_ref(), true);
-		let got = out[(0, 0)];
-		crate::assert!(got.re == d.abs() && got.re > 0.0);
-		crate::assert!(got.im == 0.0, "imaginary residue {got:?}");
+		};
+		let check = |packed: MatRef<'_, crate::c32>,
+		             mut out: MatMut<'_, crate::c32>| {
+			copy_l(out.rb_mut(), packed, true);
+			let got = out[(0, 0)];
+			crate::assert!(got.re == d.abs() && got.re > 0.0);
+			crate::assert!(got.im == 0.0, "imaginary residue {got:?}");
+			// Only the diagonal is written from its magnitude; the phase still
+			// scales the off-diagonal entries (colmat-rs#480).
+			let got_off = out[(1, 0)];
+			let tol = 8.0 * f32::EPSILON * off.abs();
+			crate::assert!(
+				(got_off - want_off).abs() <= tol,
+				"off-diagonal {got_off:?}, want {want_off:?}"
+			);
+			crate::assert!(out[(0, 1)] == crate::c32::new(0.0, 0.0));
+			crate::assert!(out[(1, 1)] == crate::c32::new(0.0, 0.0));
+		};
+		// source-major (column-major) and destination-major (row-major)
+		// combinations, unpadded.
+		let packed_col = Mat::<crate::c32>::from_fn(2, 2, entry);
+		let packed_row_col =
+			Mat::<crate::c32>::from_fn(2, 2, |j, i| entry(i, j));
+		let packed_row = packed_row_col.as_ref().transpose();
+		let mut out_col = Mat::<crate::c32>::zeros(2, 2);
+		check(packed_col.as_ref(), out_col.as_mut());
+		let mut out_col = Mat::<crate::c32>::zeros(2, 2);
+		check(packed_row, out_col.as_mut());
+		let mut out_col = Mat::<crate::c32>::zeros(2, 2);
+		check(packed_col.as_ref(), out_col.as_mut().transpose_mut());
+		let mut out_col = Mat::<crate::c32>::zeros(2, 2);
+		check(packed_row, out_col.as_mut().transpose_mut());
+		// padded (sub-view) input and destination, both memory orders.
+		let pad = crate::c32::new(-7.0, 9.0);
+		let src = Mat::<crate::c32>::from_fn(2, 2, entry);
+		let mut src_col = Mat::<crate::c32>::full(4, 5, pad);
+		src_col.as_mut().get_mut(1..3, 2..4).copy_from(src.as_ref());
+		let mut out_col = Mat::<crate::c32>::full(4, 5, pad);
+		check(
+			src_col.as_ref().get(1..3, 2..4),
+			out_col.as_mut().get_mut(1..3, 2..4),
+		);
+		for i in 0..4 {
+			for j in 0..5 {
+				if !(1..3).contains(&i) || !(2..4).contains(&j) {
+					crate::assert!(out_col[(i, j)] == pad);
+				}
+			}
+		}
+		let mut src_row_col = Mat::<crate::c32>::full(4, 5, pad);
+		src_row_col
+			.as_mut()
+			.transpose_mut()
+			.get_mut(1..3, 2..4)
+			.copy_from(src.as_ref());
+		let mut out_row_col = Mat::<crate::c32>::full(4, 5, pad);
+		check(
+			src_row_col.as_ref().transpose().get(1..3, 2..4),
+			out_row_col.as_mut().transpose_mut().get_mut(1..3, 2..4),
+		);
+		for i in 0..4 {
+			for j in 0..5 {
+				if !(2..4).contains(&i) || !(1..3).contains(&j) {
+					crate::assert!(out_row_col[(i, j)] == pad);
+				}
+			}
+		}
 	}
 	/// [`copy_l`] hands `MatMut::copy_from_triangular_lower` a row-major packed
 	/// matrix and a column-major destination, which is the tiled gate of
