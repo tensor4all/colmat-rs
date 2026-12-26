@@ -19,6 +19,10 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   `f64`/`f32`/`c64`/`c32` against both `nano_gemm` (`m * n * k <= 16^3`) and the general GEMM
   (`m * n * k > 16^3`). Certified quiet-host `faer-benchmark` x86-64 and AArch64 campaign
   acceptance remains pending.
+  Where the general GEMM runs AVX-512, the tall-tiny route is adjusted, because the tiled kernel
+  and the complex small-kernels were slower there than the general GEMM: `f64`/`f32` always take
+  the fused kernel, and `c64`/`c32` beyond `m * n * k = 16^3` go back to the general GEMM except
+  for `k = n = 2`. AVX2-only and aarch64 hosts keep the routes above.
 - The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
   It needs a basis of at least 1 MiB, a target with at least four rows per column, row tasks deep
   enough to hold the basis' triangular block, and a cost estimate that says the row split's three

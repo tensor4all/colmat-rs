@@ -6949,19 +6949,60 @@ mod tests {
 										Some(if split_complex::enabled::<$ty>() {
 											NativeMatmulRoute::GeneralGemm
 										} else {
-											NativeMatmulRoute::TallTinyTiledKernel
+											adjust_tall_tiny_route_for_host(
+												NativeMatmulRoute::TallTinyTiledKernel,
+												m,
+												n,
+												k,
+												<$ty as ComplexField>::IS_REAL,
+											)
 										}),
 										"m={m} n={n} k={k}"
 									);
-									for j in 0..n {
-										for i in 0..m {
-											let diff =
-												(got[(i, j)] - expected[(i, j)])
+									// The public route may be another kernel on this host, so
+									// the tiled kernel is also called directly.
+									let mut tiled = match beta {
+										Accum::Replace => {
+											Mat::<$ty>::from_fn(m, n, |_, _| {
+												$nan
+											})
+										},
+										Accum::Add => init.clone(),
+									};
+									{
+										with_dim!(M, m);
+										with_dim!(N, n);
+										with_dim!(K, k);
+										tall_tiny::matmul_tiled(
+											tiled
+												.as_mut()
+												.as_shape_mut(M, N)
+												.try_as_col_major_mut()
+												.unwrap(),
+											beta,
+											a.as_ref()
+												.as_shape(M, K)
+												.try_as_col_major()
+												.unwrap(),
+											conj_lhs,
+											b.as_ref().as_shape(K, N),
+											conj_rhs,
+											&alpha,
+										);
+									}
+									for (name, out) in
+										[("public", &got), ("tiled", &tiled)]
+									{
+										for j in 0..n {
+											for i in 0..m {
+												let diff = (out[(i, j)]
+													- expected[(i, j)])
 													.abs();
-											assert!(
-												diff <= $tol,
-												"m={m} n={n} k={k} beta={beta:?} conj=({conj_lhs:?},{conj_rhs:?}) at ({i},{j}): diff={diff}"
-											);
+												assert!(
+													diff <= $tol,
+													"{name} m={m} n={n} k={k} beta={beta:?} conj=({conj_lhs:?},{conj_rhs:?}) at ({i},{j}): diff={diff}"
+												);
+											}
 										}
 									}
 								}
