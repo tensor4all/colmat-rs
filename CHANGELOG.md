@@ -45,6 +45,13 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   observer CPUs share an L3 domain. These guard the timings that the packed-SYRK decision needs
   (#281; context `tensor4all/t4a-private-gemm-x86#60`). No library behaviour change.
 
+## Fixed
+
+- `gevd_real` and the real QZ iteration could return `Ok` with wrong eigenvalues and a wrong
+  generalized Schur form on the blocked path (`n >= 75` by default) (#477). The bulge chase
+  computed one rotation from a wrong entry and then set the resulting nonzero entry of `B` to
+  zero. The error was up to `1.2e-2` on the issue's matrices.
+
 ## Documentation
 
 - The README has a parallelism section again: a team of N participants is the calling thread and
