@@ -1177,10 +1177,7 @@ mod tests {
 		let pad = crate::c32::new(-7.0, 9.0);
 		let src = Mat::<crate::c32>::from_fn(2, 2, entry);
 		let mut src_col = Mat::<crate::c32>::full(4, 5, pad);
-		src_col
-			.as_mut()
-			.get_mut(1..3, 2..4)
-			.copy_from(src.as_ref());
+		src_col.as_mut().get_mut(1..3, 2..4).copy_from(src.as_ref());
 		let mut out_col = Mat::<crate::c32>::full(4, 5, pad);
 		check(
 			src_col.as_ref().get(1..3, 2..4),

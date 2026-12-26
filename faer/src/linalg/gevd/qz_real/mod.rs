@@ -3,6 +3,36 @@ use super::gen_hessenberg::{make_givens, rot};
 use crate::internal_prelude::*;
 use equator::assert;
 use linalg::matmul::matmul;
+
+/// Per-thread counters for the bulge-chase branches named in the review of
+/// #482. Only compiled for the unit tests.
+#[cfg(all(test, feature = "std"))]
+pub(super) mod branch_coverage {
+	use core::cell::Cell;
+	std::thread_local! {
+		static AED_RESTORE_CHASE: Cell<usize> = const { Cell::new(0) };
+		static INTRO_J0_CHASE: Cell<usize> = const { Cell::new(0) };
+		static DOUBLE_SHIFT_J0: Cell<usize> = const { Cell::new(0) };
+	}
+	pub fn add_aed_restore_chase() {
+		AED_RESTORE_CHASE.with(|c| c.set(c.get() + 1));
+	}
+	pub fn add_intro_j0_chase() {
+		INTRO_J0_CHASE.with(|c| c.set(c.get() + 1));
+	}
+	pub fn add_double_shift_j0() {
+		DOUBLE_SHIFT_J0.with(|c| c.set(c.get() + 1));
+	}
+	/// Returns `(aed_restore_chase, intro_j0_chase, double_shift_j0)` and resets
+	/// all three to zero.
+	pub fn take() -> (usize, usize, usize) {
+		(
+			AED_RESTORE_CHASE.with(|c| c.replace(0)),
+			INTRO_J0_CHASE.with(|c| c.replace(0)),
+			DOUBLE_SHIFT_J0.with(|c| c.replace(0)),
+		)
+	}
+}
 fn copy_sign<T: RealField>(a: T, b: T) -> T {
 	if b >= zero() { a } else { -a }
 }
@@ -1176,6 +1206,10 @@ fn double_shift_sweep<T: RealField>(
 	let mut u1;
 	let mut u2;
 	for j in istart..ilast - 1 {
+		#[cfg(all(test, feature = "std"))]
+		if j == 0 {
+			branch_coverage::add_double_shift_j0();
+		}
 		if j > istart {
 			v[0] = H[(j, j - 1)].copy();
 			v[1] = H[(j + 1, j - 1)].copy();
@@ -2420,6 +2454,8 @@ fn aggressive_early_deflation<T: RealField>(
 		while k > kwtop {
 			k -= 1;
 			if k > kwtop && A[(k + 1, k - 1)] != zero() {
+				#[cfg(all(test, feature = "std"))]
+				branch_coverage::add_aed_restore_chase();
 				for k2 in k - 1..kwbot - 1 {
 					chase_bulge_2x2(
 						k2,
@@ -3171,6 +3207,10 @@ fn multishift_sweep<T: RealField>(
 		rot_cols(c2.copy(), s2.copy(), qc.rb_mut(), 0, 1);
 		let i = i + 1;
 		for j in 0..ns - i - 1 {
+			#[cfg(all(test, feature = "std"))]
+			if j == 0 {
+				branch_coverage::add_intro_j0_chase();
+			}
 			chase_bulge_2x2(
 				j,
 				0,
@@ -3966,5 +4006,125 @@ mod tests {
 		]);
 		let mut mem = MemBuffer::new(req);
 		assert!(MemStack::new(&mut mem).can_hold(aed_branch));
+	}
+	/// The review of #482 asked for line/branch evidence for two bulge-chase
+	/// paths that the end-to-end tests only reached incidentally: the two-shift
+	/// restoration chase inside AED (`chase_bulge_2x2` called from
+	/// `aggressive_early_deflation`), and the `j = 0` introduction chase in
+	/// `multishift_sweep`'s introduction loop. The per-thread counters are
+	/// incremented at those branches; the fixed 18x18 Hessenberg pencil below
+	/// enters all three (AED restoration, multishift introduction, and the
+	/// unblocked double-shift introduction) and must still produce a valid
+	/// real QZ Schur form.
+	#[cfg(feature = "std")]
+	#[test]
+	fn aed_restoration_and_introduction_chases_produce_a_valid_schur_form() {
+		use super::branch_coverage;
+		fn sample(i: usize, j: usize) -> f64 {
+			let mut x = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+				^ (j as u64 + 3).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+			x ^= x >> 30;
+			x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+			x ^= x >> 27;
+			((x >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+		}
+		let n = 18;
+		let a0 = Mat::<f64>::from_fn(n, n, |i, j| {
+			if i == j {
+				1.0 + sample(i, j)
+			} else if i == j + 1 {
+				0.2 + 0.4 * sample(i, j)
+			} else if i < j {
+				0.2 * sample(i, j)
+			} else {
+				0.0
+			}
+		});
+		let b0 = Mat::<f64>::identity(n, n);
+		let (mut s, mut t) = (a0.clone(), b0.clone());
+		let mut q = Mat::<f64>::identity(n, n);
+		let mut z = Mat::<f64>::identity(n, n);
+		let mut ar = Col::<f64>::zeros(n);
+		let mut ai = Col::<f64>::zeros(n);
+		let mut be = Col::<f64>::zeros(n);
+		let mut params: GeneralizedSchurParams = auto!(f64);
+		params.blocking_threshold = 15;
+		params.deflation_window = Some(4);
+		params.shift_count = Some(4);
+		let req = hessenberg_to_qz_scratch::<f64>(n, ParShape::Seq, params);
+		let mut mem = MemBuffer::new(req);
+		branch_coverage::take();
+		hessenberg_to_qz(
+			s.as_mut(),
+			t.as_mut(),
+			Some(q.as_mut()),
+			Some(z.as_mut()),
+			ar.as_mut(),
+			ai.as_mut(),
+			be.as_mut(),
+			linalg::evd::ComputeEigenvectors::Yes,
+			Par::Seq,
+			params,
+			MemStack::new(&mut mem),
+		);
+		let (aed_restore, intro_j0, double_shift_j0) = branch_coverage::take();
+		crate::assert!(
+			aed_restore > 0,
+			"AED two-shift restoration chase was not entered"
+		);
+		crate::assert!(
+			intro_j0 > 0,
+			"multishift introduction j = 0 chase was not entered"
+		);
+		crate::assert!(
+			double_shift_j0 > 0,
+			"double-shift j = 0 introduction chase was not entered"
+		);
+
+		// T upper triangular, S upper quasi-triangular with no adjacent
+		// non-zero subdiagonal entries.
+		for j in 0..n {
+			for i in j + 1..n {
+				crate::assert!(t[(i, j)] == 0.0, "T({i},{j}) = {}", t[(i, j)]);
+			}
+			for i in j + 2..n {
+				crate::assert!(s[(i, j)] == 0.0, "S({i},{j}) = {}", s[(i, j)]);
+			}
+		}
+		let mut previous_bulge = false;
+		for j in 0..n.saturating_sub(1) {
+			let bulge = s[(j + 1, j)] != 0.0;
+			crate::assert!(!(bulge && previous_bulge));
+			previous_bulge = bulge;
+		}
+		let tol = 100.0 * n as f64 * f64::EPSILON;
+		crate::assert!(
+			(&q * &s * z.transpose() - &a0).norm_max() <= tol * a0.norm_max()
+		);
+		crate::assert!(
+			(&q * &t * z.transpose() - &b0).norm_max() <= tol * b0.norm_max()
+		);
+		crate::assert!(
+			(q.transpose() * &q - Mat::<f64>::identity(n, n)).norm_max() <= tol
+		);
+		crate::assert!(
+			(z.transpose() * &z - Mat::<f64>::identity(n, n)).norm_max() <= tol
+		);
+		for i in 0..n {
+			crate::assert!(be[i].is_finite() && be[i] != 0.0);
+		}
+		let want = a0.eigenvalues(Par::Seq).unwrap();
+		let got = (0..n)
+			.map(|i| (ar[i] / be[i], ai[i] / be[i]))
+			.collect::<alloc::vec::Vec<_>>();
+		let worst = want
+			.iter()
+			.map(|z| {
+				got.iter()
+					.map(|g| (g.0 - z.re).hypot(g.1 - z.im))
+					.fold(f64::INFINITY, f64::min)
+			})
+			.fold(0.0, f64::max);
+		crate::assert!(worst <= tol, "eigenvalue distance {worst:e} > {tol:e}");
 	}
 }
