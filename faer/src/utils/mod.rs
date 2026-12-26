@@ -16,6 +16,21 @@ pub mod team;
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[inline]
 pub(crate) fn x86_gemm_instr() -> Option<private_gemm_x86::InstrSet> {
+	let instr = x86_gemm_instr_probe();
+	#[cfg(feature = "bench-internals")]
+	if let Some(i) = instr {
+		crate::bench_internals::count_x86_gemm(matches!(
+			i,
+			private_gemm_x86::InstrSet::Avx512
+		));
+	}
+	instr
+}
+
+/// The answer of [`x86_gemm_instr`] without counting a dispatch, for a routing decision.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline]
+pub(crate) fn x86_gemm_instr_probe() -> Option<private_gemm_x86::InstrSet> {
 	use private_gemm_x86::InstrSet;
 	let avx2 = || {
 		std::arch::is_x86_feature_detected!("avx2")
@@ -23,21 +38,15 @@ pub(crate) fn x86_gemm_instr() -> Option<private_gemm_x86::InstrSet> {
 	};
 	#[cfg(feature = "bench-internals")]
 	if crate::bench_internals::x86_gemm_forced_avx2() && avx2() {
-		crate::bench_internals::count_x86_gemm(false);
 		return Some(InstrSet::Avx256);
 	}
-	let instr = if std::arch::is_x86_feature_detected!("avx512f") {
+	if std::arch::is_x86_feature_detected!("avx512f") {
 		Some(InstrSet::Avx512)
 	} else if avx2() {
 		Some(InstrSet::Avx256)
 	} else {
 		None
-	};
-	#[cfg(feature = "bench-internals")]
-	if let Some(i) = instr {
-		crate::bench_internals::count_x86_gemm(matches!(i, InstrSet::Avx512));
 	}
-	instr
 }
 #[doc(hidden)]
 pub mod thread {

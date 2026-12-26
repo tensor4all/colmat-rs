@@ -33,6 +33,13 @@ upstream `faer`.
   `linalg::matmul::tests::tall_tiny_scales_after_dot_product`, and
   `linalg::matmul::tests::tall_tiny_small_kernel_matches_fallback_across_dtypes_and_conj`.
   [Record](docs/worklogs/2026-12-24-nano-gemm-tall-tiny-gate-438.md).
+- **AVX-512 adjustment** (`adjust_tall_tiny_route_for_avx512`, local non-campaign scan on Ryzen AI 9
+  HX 470): the tiled kernel ran `f64`/`f32` at down to 0.72x, and the small kernels ran `c64`/`c32`
+  at down to 0.75x, of the speed of the AVX-512 `private_gemm_x86` route they had replaced. With an
+  AVX-512 general kernel, real types now always take `TallTinySmallKernel`; complex types take it
+  for `k = n = 2` or `m * n * k <= 16^3` and `GeneralGemm` otherwise. AVX2-only and aarch64 routes
+  are unchanged. Guarded by
+  `linalg::matmul::tests::tall_tiny_avx512_routes_keep_the_faster_kernel`.
 - Certified quiet-host `faer-benchmark` x86-64 (`evo2`) and AArch64 (Apple M-series) campaign
   acceptance (including affected guard cells) remains open with the bench lead; `#438` stays open
   until that campaign acceptance lands.
