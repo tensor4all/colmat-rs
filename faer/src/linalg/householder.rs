@@ -758,6 +758,141 @@ pub fn apply_block_householder_sequence_on_the_right_in_place_scratch<
 	let _ = householder_basis_nrows;
 	temp_mat_scratch::<T>(block_size, lhs_nrows)
 }
+/// the route the last block apply on this thread took, so a test can tell which one it was
+#[cfg(all(test, feature = "std"))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ApplyRoute {
+	/// one reflector, applied to the target's columns directly by `n_tasks` column tasks
+	RankOne { n_tasks: usize },
+	/// the compact-WY products
+	Generic,
+}
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+	static LAST_ROUTE: core::cell::Cell<Option<ApplyRoute>> = const { core::cell::Cell::new(None) };
+}
+/// The number of column tasks for one reflector on an `m x k` target (1: sequential), or `None`
+/// when the basis is large enough for the generic path's row split, whose tasks do not each read
+/// the whole reflector.
+fn rank_one_tasks<T: ComplexField>(
+	m: usize,
+	k: usize,
+	par: &Par,
+) -> Option<usize> {
+	use crate::utils::cost;
+	if par.degree() < 2 || k < 2 {
+		return Some(1);
+	}
+	// the kernel skips a target without tail rows; the generic path applies the `1 x 1` reflector
+	if m < 2 {
+		return None;
+	}
+	#[cfg(feature = "par-trace")]
+	cost::trace::shape("rank_one", m, 1, k);
+	let n_tasks = cost::par_width_items::<T>(
+		par,
+		m.saturating_mul(k),
+		cost::rate::householder_rank_one(),
+		k,
+	);
+	#[cfg(feature = "std")]
+	if should_split_rows::<T>(m, 1, k, n_tasks, par) {
+		return None;
+	}
+	Some(n_tasks)
+}
+/// `[rhs0; rhs] <- (I - v v^H / tau) [rhs0; rhs]` for one reflector `v = [1; essential]`
+/// (conjugated when `conj_lhs` is `Conj::Yes`): an inner product and an update per column. No
+/// column's result depends on the others, so any split of the columns gives the same bits.
+fn apply_rank_one<'TAIL, 'K, T: ComplexField>(
+	tau_inv: &T,
+	essential: ColRef<'_, T, Dim<'TAIL>, ContiguousFwd>,
+	conj_lhs: Conj,
+	rhs0: RowMut<'_, T, Dim<'K>>,
+	rhs: MatMut<'_, T, Dim<'TAIL>, Dim<'K>, ContiguousFwd>,
+) {
+	struct ApplyOnLeft<'a, 'TAIL, 'K, T: ComplexField, const CONJ: bool> {
+		tau_inv: &'a T,
+		essential: ColRef<'a, T, Dim<'TAIL>, ContiguousFwd>,
+		rhs0: RowMut<'a, T, Dim<'K>>,
+		rhs: MatMut<'a, T, Dim<'TAIL>, Dim<'K>, ContiguousFwd>,
+	}
+	impl<'TAIL, 'K, T: ComplexField, const CONJ: bool> pulp::WithSimd
+		for ApplyOnLeft<'_, 'TAIL, 'K, T, CONJ>
+	{
+		type Output = ();
+
+		#[inline(always)]
+		fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
+			let Self {
+				tau_inv,
+				essential,
+				mut rhs,
+				mut rhs0,
+			} = self;
+			if rhs.nrows().unbound() == 0 {
+				return;
+			}
+			let N = rhs.nrows();
+			let K = rhs.ncols();
+			let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), N);
+			let indices = simd.indices();
+			for idx in K.indices() {
+				let col0 = rhs0.rb_mut().at_mut(idx);
+				let mut col = rhs.rb_mut().col_mut(idx);
+				let dot = if const { CONJ } {
+					&*col0
+						+ dot::inner_prod_no_conj_simd(
+							simd,
+							essential.rb(),
+							col.rb(),
+						)
+				} else {
+					&*col0
+						+ dot::inner_prod_conj_lhs_simd(
+							simd,
+							essential.rb(),
+							col.rb(),
+						)
+				};
+				let k = &(-dot * tau_inv);
+				*col0 += k;
+				let k = simd.splat(k);
+
+				simd_iter!(for i in [indices] {
+					let mut a = simd.read(col.rb(), i);
+					let b = simd.read(essential.rb(), i);
+					if const { CONJ } {
+						a = simd.conj_mul_add(b, k, a);
+					} else {
+						a = simd.mul_add(b, k, a);
+					}
+					simd.write(col.rb_mut(), i, a);
+				});
+			}
+		}
+	}
+	macro_rules! run {
+		($conj:literal) => {{
+			type Apply<'a, 'TAIL, 'K, T> = ApplyOnLeft<'a, 'TAIL, 'K, T, $conj>;
+			dispatch!(
+				Apply {
+					tau_inv,
+					essential,
+					rhs,
+					rhs0,
+				},
+				Apply,
+				T
+			)
+		}};
+	}
+	if const { T::IS_REAL } || matches!(conj_lhs, Conj::No) {
+		run!(false)
+	} else {
+		run!(true)
+	}
+}
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 #[track_caller]
 fn apply_block_householder_on_the_left_in_place_generic<
@@ -810,141 +945,63 @@ fn apply_block_householder_on_the_left_in_place_generic<
 	}
 	make_guard!(TAIL);
 	let midpoint = M.head_partition(N, TAIL);
-	// The N == 1 kernel below is one sequential rank-one update per target column, and a panel of a
-	// tall blocked QR is made almost entirely of those. When the caller asks for parallelism and
-	// there is enough work to pay for its temporaries, the generic path below is the better one: it
-	// partitions the target's columns and threads its two matrix products, which this one cannot.
-	// "Enough work" is the cost rule: one section (the column split of the generic path), the
-	// unit an element of the target.
-	#[cfg(feature = "par-trace")]
-	crate::utils::cost::trace::shape(
-		"big_rank_one",
-		householder_basis.nrows().unbound(),
-		N.unbound(),
-		matrix.ncols().unbound(),
-	);
-	let big_rank_one = crate::utils::cost::par_width::<T>(
-		&par,
-		householder_basis
-			.nrows()
-			.unbound()
-			.saturating_mul(matrix.ncols().unbound()),
-		crate::utils::cost::rate::householder_rank_one(),
-		1,
-	) > 1;
-	let use_simd = N.unbound() == 1
-		&& T::SIMD_CAPABILITIES.is_simd()
-		&& !(crate::utils::thread::parallelism_degree(&par) > 1
-			&& big_rank_one);
-	if let (Some(householder_basis), Some(matrix), true) = (
+	// One reflector is a rank-one update of each target column on its own, so it needs neither the
+	// `V^H matrix` temporary nor the products and the triangular solve of the generic path.
+	let rank_one_tasks = if N.unbound() == 1 && T::SIMD_CAPABILITIES.is_simd() {
+		rank_one_tasks::<T>(M.unbound(), matrix.ncols().unbound(), &par)
+	} else {
+		None
+	};
+	if let (Some(householder_basis), Some(matrix), Some(n_tasks)) = (
 		householder_basis.try_as_col_major(),
 		matrix.rb_mut().try_as_col_major_mut(),
-		use_simd,
+		rank_one_tasks,
 	) {
-		struct ApplyOnLeft<'a, 'TAIL, 'K, T: ComplexField, const CONJ: bool> {
-			tau_inv: &'a T,
-			essential: ColRef<'a, T, Dim<'TAIL>, ContiguousFwd>,
-			rhs0: RowMut<'a, T, Dim<'K>>,
-			rhs: MatMut<'a, T, Dim<'TAIL>, Dim<'K>, ContiguousFwd>,
-		}
-		impl<'TAIL, 'K, T: ComplexField, const CONJ: bool> pulp::WithSimd
-			for ApplyOnLeft<'_, 'TAIL, 'K, T, CONJ>
-		{
-			type Output = ();
-
-			#[inline(always)]
-			fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
-				let Self {
-					tau_inv,
-					essential,
-					mut rhs,
-					mut rhs0,
-				} = self;
-				if rhs.nrows().unbound() == 0 {
-					return;
-				}
-				let N = rhs.nrows();
-				let K = rhs.ncols();
-				let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), N);
-				let indices = simd.indices();
-				for idx in K.indices() {
-					let col0 = rhs0.rb_mut().at_mut(idx);
-					let mut col = rhs.rb_mut().col_mut(idx);
-					let dot = if const { CONJ } {
-						&*col0
-							+ dot::inner_prod_no_conj_simd(
-								simd,
-								essential.rb(),
-								col.rb(),
-							)
-					} else {
-						&*col0
-							+ dot::inner_prod_conj_lhs_simd(
-								simd,
-								essential.rb(),
-								col.rb(),
-							)
-					};
-					let k = &(-dot * tau_inv);
-					*col0 += k;
-					let k = simd.splat(k);
-
-					simd_iter!(for i in [indices] {
-						let mut a = simd.read(col.rb(), i);
-						let b = simd.read(essential.rb(), i);
-						if const { CONJ } {
-							a = simd.conj_mul_add(b, k, a);
-						} else {
-							a = simd.mul_add(b, k, a);
-						}
-						simd.write(col.rb_mut(), i, a);
-					});
-				}
-			}
-		}
+		#[cfg(all(test, feature = "std"))]
+		LAST_ROUTE.with(|r| r.set(Some(ApplyRoute::RankOne { n_tasks })));
 		let N0 = N.check(0);
 		let essential = householder_basis.col(N0).split_rows_with(midpoint).1;
-		let (rhs0, rhs) = matrix.split_rows_with_mut(midpoint);
-		let rhs0 = rhs0.row_mut(N0);
 		let tau_inv: T = householder_factor[(N0, N0)].real().recip().to_cplx();
-		if const { T::IS_REAL } {
-			type Apply<'a, 'TAIL, 'K, T> = ApplyOnLeft<'a, 'TAIL, 'K, T, false>;
-			dispatch!(
-				Apply {
-					tau_inv: &tau_inv,
-					essential,
-					rhs,
-					rhs0,
-				},
-				Apply,
-				T
-			);
-		} else if matches!(conj_lhs, Conj::No) {
-			type Apply<'a, 'TAIL, 'K, T> = ApplyOnLeft<'a, 'TAIL, 'K, T, false>;
-			dispatch!(
-				Apply {
-					tau_inv: &tau_inv,
-					essential,
-					rhs,
-					rhs0,
-				},
-				Apply,
-				T
+		if n_tasks <= 1 {
+			let (rhs0, rhs) = matrix.split_rows_with_mut(midpoint);
+			apply_rank_one(
+				&tau_inv,
+				essential,
+				conj_lhs,
+				rhs0.row_mut(N0),
+				rhs,
 			);
 		} else {
-			type Apply<'a, 'TAIL, 'K, T> = ApplyOnLeft<'a, 'TAIL, 'K, T, true>;
-			dispatch!(
-				Apply {
-					tau_inv: &tau_inv,
-					essential,
-					rhs,
-					rhs0,
-				},
-				Apply,
-				T
-			);
+			#[cfg(feature = "rayon")]
+			{
+				use crate::utils::thread::{for_each, with_width};
+				with_width(par, n_tasks, |par| {
+					for_each(
+						par,
+						n_tasks,
+						matrix.par_col_partition_mut(n_tasks),
+						|part| {
+							with_dim!(K, part.ncols());
+							let (rhs0, rhs) = part
+								.as_col_shape_mut(K)
+								.split_rows_with_mut(midpoint);
+							apply_rank_one(
+								&tau_inv,
+								essential,
+								conj_lhs,
+								rhs0.row_mut(N0),
+								rhs.try_as_col_major_mut().unwrap(),
+							);
+						},
+					)
+				});
+			}
+			#[cfg(not(feature = "rayon"))]
+			unreachable!("no parallel route in this build")
 		}
 	} else {
+		#[cfg(all(test, feature = "std"))]
+		LAST_ROUTE.with(|r| r.set(Some(ApplyRoute::Generic)));
 		let (essentials_top, essentials_bot) =
 			householder_basis.split_rows_with(midpoint);
 		let M = matrix.nrows();
@@ -2780,6 +2837,303 @@ mod gate_tests {
 		});
 	}
 
+	/// `(I - v v^H / tau) x`, element by element: exact for the small integers and power-of-two
+	/// `tau` the tests below use, so they compare with `==`.
+	fn reflect<T: ComplexField>(
+		v: impl Fn(usize) -> T,
+		tau_inv: f64,
+		x: MatRef<'_, T>,
+	) -> Mat<T> {
+		let tau_inv = from_f64::<T>(tau_inv);
+		let mut out = x.to_owned();
+		for j in 0..x.ncols() {
+			let mut dot = zero::<T>();
+			for i in 0..x.nrows() {
+				dot = dot + v(i).conj() * &x[(i, j)];
+			}
+			let k = dot * &tau_inv;
+			for i in 0..x.nrows() {
+				out[(i, j)] = x[(i, j)].clone() - v(i) * &k;
+			}
+		}
+		out
+	}
+	/// One reflector with entries from `units` (each of modulus one, the head one), so
+	/// `tau = m / 2`, on an integer target: every entry point and conjugation gives the exact
+	/// product on the rank-one route, sequentially and on a team, whose task count is returned.
+	fn check_rank_one_exact<T: ComplexField>(
+		m: usize,
+		k: usize,
+		units: &[T],
+		mut par: Par<'_>,
+	) -> usize {
+		core::assert!(m.is_power_of_two());
+		let v = |i: usize| {
+			if i == 0 {
+				one::<T>()
+			} else {
+				units[(i * 7 + i / 5) % units.len()].clone()
+			}
+		};
+		// the implicit unit head is not read
+		let basis = Mat::from_fn(m, 1, |i, _| {
+			if i == 0 { from_f64::<T>(99.0) } else { v(i) }
+		});
+		let factor = Mat::from_fn(1, 1, |_, _| from_f64::<T>(m as f64 / 2.0));
+		let target = Mat::from_fn(m, k, |i, j| {
+			from_f64::<T>(((i * 5 + j * 11) % 9) as f64 - 4.0)
+				* &units[(i + j) % units.len()]
+		});
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_on_the_left_in_place_scratch::<T>(m, 1, k),
+		);
+		let mut tasks = 0;
+		for conj in [Conj::No, Conj::Yes] {
+			// a single reflector is self-adjoint, so its transpose is its conjugate
+			for transpose in [false, true] {
+				let conj_v = (conj == Conj::Yes) != transpose;
+				let want = reflect(
+					|i| if conj_v { v(i).conj() } else { v(i) },
+					2.0 / m as f64,
+					target.as_ref(),
+				);
+				let mut run = |par: Par| {
+					let mut out = target.clone();
+					let apply = if transpose {
+						apply_block_householder_transpose_on_the_left_in_place_with_conj::<T>
+					} else {
+						apply_block_householder_on_the_left_in_place_with_conj::<T>
+					};
+					apply(
+						basis.as_ref(),
+						factor.as_ref(),
+						conj,
+						out.as_mut(),
+						par,
+						MemStack::new(&mut mem),
+					);
+					core::assert!(out == want, "{m}x{k} {conj:?} {transpose}");
+					match LAST_ROUTE.with(|r| r.take()) {
+						Some(ApplyRoute::RankOne { n_tasks }) => n_tasks,
+						route => panic!("not the rank-one route: {route:?}"),
+					}
+				};
+				core::assert_eq!(run(Par::Seq), 1);
+				tasks = run(par.reborrow());
+			}
+		}
+		tasks
+	}
+	#[test]
+	fn rank_one_apply_is_exact_and_splits_columns() {
+		use crate::c32;
+		let i = c64::new(0.0, 1.0);
+		let units_c64 = [c64::new(1.0, 0.0), i, -i, c64::new(-1.0, 0.0)];
+		let units_c32 = units_c64.map(|z| c32::new(z.re as f32, z.im as f32));
+		crate::team::with_team(8, |mut par| {
+			// too small for a section
+			core::assert_eq!(
+				check_rank_one_exact(4, 3, &[1.0f64, -1.0], par.reborrow()),
+				1
+			);
+			core::assert_eq!(
+				check_rank_one_exact(4, 3, &units_c64, par.reborrow()),
+				1
+			);
+			check_rank_one_exact(4, 3, &[1.0f32, -1.0], par.reborrow());
+			check_rank_one_exact(4, 3, &units_c32, par.reborrow());
+			// the widest rank-one update of a 16-wide panel: more than four tasks
+			#[cfg(all(feature = "rayon", feature = "threadteam"))]
+			{
+				core::assert_eq!(
+					check_rank_one_exact(
+						4096,
+						15,
+						&[1.0f64, -1.0],
+						par.reborrow()
+					),
+					8
+				);
+				core::assert_eq!(
+					check_rank_one_exact(4096, 15, &units_c64, par.reborrow()),
+					8
+				);
+			}
+			check_rank_one_exact(4096, 15, &[1.0f32, -1.0], par.reborrow());
+			check_rank_one_exact(4096, 15, &units_c32, par.reborrow());
+			// one column cannot be split
+			core::assert_eq!(
+				check_rank_one_exact(16384, 1, &[1.0f64, -1.0], par),
+				1
+			);
+		});
+	}
+	/// Two reflectors, `v_0 = [1 1 1 1 0]` and `v_1 = [0 1 1 1 1]`, both with `tau = 2`, and
+	/// a single one on operands without contiguous columns, take the compact-WY products.
+	#[test]
+	fn block_and_strided_applies_keep_the_generic_route() {
+		let v0 = |i: usize| if i < 4 { 1.0f64 } else { 0.0 };
+		let v1 = |i: usize| if i > 0 { 1.0f64 } else { 0.0 };
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_on_the_left_in_place_scratch::<f64>(
+				2048, 2, 32,
+			),
+		);
+		let mut run = |v: MatRef<'_, f64>,
+		               factor: MatRef<'_, f64>,
+		               target: MatMut<'_, f64>,
+		               par: Par| {
+			apply_block_householder_on_the_left_in_place_with_conj(
+				v,
+				factor,
+				Conj::No,
+				target,
+				par,
+				MemStack::new(&mut mem),
+			);
+			core::assert_eq!(
+				LAST_ROUTE.with(|r| r.take()),
+				Some(ApplyRoute::Generic)
+			);
+		};
+		let basis =
+			Mat::from_fn(5, 2, |i, j| if j == 0 { v0(i) } else { v1(i) });
+		// `tau` on the diagonal, `v_0^H v_1 = 3` above it
+		let factor =
+			Mat::from_fn(2, 2, |i, j| [[2.0, 3.0], [0.0, 2.0]][i][j]);
+		let target = Mat::from_fn(5, 3, |i, j| ((i * 5 + j * 11) % 9) as f64);
+		let want = reflect(v1, 0.5, target.as_ref());
+		let want = reflect(v0, 0.5, want.as_ref());
+		let mut out = target.clone();
+		run(basis.as_ref(), factor.as_ref(), out.as_mut(), Par::Seq);
+		core::assert!(out == want);
+		// row-major target, one reflector
+		let want = reflect(v0, 0.5, target.as_ref());
+		let mut out = target.transpose().to_owned();
+		run(
+			basis.get(.., ..1),
+			factor.get(..1, ..1),
+			out.as_mut().transpose_mut(),
+			Par::Seq,
+		);
+		core::assert!(out.transpose() == want);
+		// large enough to split
+		let basis = fill::<f64>(2048, 2, 1);
+		let target = fill::<f64>(2048, 32, 3);
+		let mut seq = target.clone();
+		run(basis.as_ref(), factor.as_ref(), seq.as_mut(), Par::Seq);
+		let mut team = target.clone();
+		crate::team::with_team(8, |par| {
+			run(basis.as_ref(), factor.as_ref(), team.as_mut(), par)
+		});
+		close(seq.as_ref(), team.as_ref());
+	}
+	/// The panel the rank-one route is for: `b` columns reduced one reflector at a time, each
+	/// applied to the rest of the panel on the team, then the block to the trailing columns.
+	/// `A = Q R` and `Q^H Q = I`, and the panel's bits do not depend on the team's width.
+	fn check_level2_panels<T: ComplexField<Real = f64>>(
+		m: usize,
+		n: usize,
+		mixed: impl Fn(f64, f64) -> T,
+	) {
+		let b = 16;
+		let a = Mat::<T>::from_fn(m, n, |i, j| {
+			let h = |s: usize| {
+				let x = ((i * 8191 + j * 131 + s) as u64)
+					.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+				(x >> 40) as f64 / (1u64 << 23) as f64 - 1.0
+			};
+			mixed(h(1), h(77))
+		});
+		let factor = |mut par: Par, n: usize| {
+			let mut qr = a.get(.., ..n).to_owned();
+			let mut h = Mat::<T>::zeros(b, n);
+			let mut mem = dyn_stack::MemBuffer::new(
+				apply_block_householder_on_the_left_in_place_scratch::<T>(
+					m, b, n,
+				),
+			);
+			let stack = MemStack::new(&mut mem);
+			for start in (0..n).step_by(b) {
+				let end = Ord::min(start + b, n);
+				for j in start..end {
+					let (left, right) = qr.as_mut().split_at_col_mut(j + 1);
+					let mut v = left.get_mut(j.., j..);
+					let (mut head, tail) = v.rb_mut().split_at_row_mut(1);
+					let info = make_householder_in_place(
+						&mut head[(0, 0)],
+						tail.col_mut(0),
+					);
+					h[(j - start, j)] = info.tau.to_cplx();
+					apply_block_householder_transpose_on_the_left_in_place_with_conj(
+						v.rb(),
+						h.get(j - start..j - start + 1, j..j + 1),
+						Conj::Yes,
+						right.get_mut(j.., ..end - j - 1),
+						par.reborrow(),
+						stack,
+					);
+				}
+				let (left, right) = qr.as_mut().split_at_col_mut(end);
+				let v = left.rb().get(start.., start..end);
+				let mut t = h.get_mut(..end - start, start..end);
+				upgrade_householder_factor(
+					t.rb_mut(),
+					v,
+					end - start,
+					1,
+					par.reborrow(),
+				);
+				apply_block_householder_transpose_on_the_left_in_place_with_conj(
+					v,
+					t.rb(),
+					Conj::Yes,
+					right.get_mut(start.., ..),
+					par.reborrow(),
+					stack,
+				);
+			}
+			(qr, h)
+		};
+		let (qr, h) = crate::team::with_team(8, |par| factor(par, n));
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_sequence_on_the_left_in_place_scratch::<T>(
+				m, b, n,
+			),
+		);
+		let mut q_times = |mut x: Mat<T>| {
+			apply_block_householder_sequence_on_the_left_in_place_with_conj(
+				qr.as_ref(),
+				h.as_ref(),
+				Conj::No,
+				x.as_mut(),
+				Par::Seq,
+				MemStack::new(&mut mem),
+			);
+			x
+		};
+		let r = Mat::from_fn(m, n, |i, j| {
+			if i <= j { qr[(i, j)].clone() } else { zero() }
+		});
+		let q = q_times(Mat::from_fn(m, n, |i, j| {
+			if i == j { one() } else { zero() }
+		}));
+		let residual = (q_times(r) - &a).norm_l2() / a.norm_l2();
+		let orthogonality =
+			(q.adjoint() * &q - Mat::<T>::identity(n, n)).norm_l2();
+		core::assert!(residual <= 4e-15, "residual {residual:e}");
+		core::assert!(orthogonality <= 1e-13, "orthogonality {orthogonality:e}");
+
+		let (first, _) = factor(Par::Seq, b);
+		core::assert!(first == qr.get(.., ..b));
+	}
+	#[test]
+	fn level2_panels_on_a_team_are_backward_stable() {
+		check_level2_panels::<f64>(1024, 256, |re, _| re);
+		check_level2_panels::<c64>(1024, 256, c64::new);
+		check_level2_panels::<f64>(4096, 256, |re, _| re);
+		check_level2_panels::<c64>(4096, 256, c64::new);
+	}
 	#[test]
 	fn block_apply_gates_agree_with_serial() {
 		crate::team::with_team(4, |mut par| {

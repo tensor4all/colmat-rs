@@ -1096,6 +1096,76 @@ pub(crate) fn par_width_upto<T: crate::ComplexField>(
 	w
 }
 
+/// The width for one section over `items` equal, indivisible items (the columns of a rank-one
+/// update) that make up `units` of work at `rate`, or 1 when it does not pay.
+///
+/// Unlike [`par_width`], there is no per-task term: it prices the temporaries and product calls
+/// each task of a block apply sets up, and a task here only loops over its items. The largest
+/// share, not the average one, is what the section waits for, so a width that does not shrink
+/// it is not taken.
+#[cfg_attr(feature = "par-trace", track_caller)]
+pub(crate) fn par_width_items<T: crate::ComplexField>(
+	par: &crate::Par,
+	units: usize,
+	rate: Rate,
+	items: usize,
+) -> usize {
+	let cap = max_region_width(par.degree()).min(items);
+	if cap < 2 {
+		return 1;
+	}
+	let estimate = serial_time(units, rate.of::<T>());
+	let w = match par {
+		#[cfg(feature = "threadteam")]
+		crate::Par::Team(team) => {
+			if below_every_team_section_ns(estimate.as_nanos() as f64, 1) {
+				1
+			} else {
+				width_for_items(estimate, items, cap, |w| team.dispatch_cost(w))
+			}
+		},
+		_ => {
+			let _ = estimate;
+			1
+		},
+	};
+	#[cfg(feature = "par-trace")]
+	trace_decision(
+		par.shape(),
+		w,
+		units,
+		rate.of::<T>(),
+		1,
+		w > 1,
+		core::panic::Location::caller(),
+	);
+	w
+}
+
+/// The width in `2..=cap` that minimises `D(w) + estimate * ceil(items / w) / items` among those
+/// that [`pays_at`] `D(w)`, or 1 when none does. Ties go to the smaller width.
+#[cfg(feature = "threadteam")]
+fn width_for_items(
+	estimate: Duration,
+	items: usize,
+	cap: usize,
+	mut dispatch_cost: impl FnMut(NonZeroUsize) -> Duration,
+) -> usize {
+	let per_item = estimate.as_nanos() as f64 / items as f64;
+	let mut best = (1, f64::INFINITY);
+	for w in 2..=cap {
+		let d = dispatch_cost(NonZeroUsize::new(w).unwrap());
+		if !pays_at(estimate, 1, d) {
+			continue;
+		}
+		let time = d.as_nanos() as f64 + per_item * items.div_ceil(w) as f64;
+		if time < best.1 {
+			best = (w, time);
+		}
+	}
+	best.0
+}
+
 #[cfg(feature = "par-trace")]
 fn trace_decision(
 	shape: ParShape,
@@ -2190,6 +2260,35 @@ mod tests {
 		assert!(pays_at(us(5), 1, cost_fn(nz(6))));
 		let min_ns = costs.min_cost(DispatchKind::Team).as_nanos() as f64;
 		assert_eq!(par_width_by(us(5), 1, 6, min_ns, cost_fn), 6);
+	}
+
+	/// The `4096 x 15` rank-one update of a 16-wide QR panel uses all eight participants on both
+	/// x86-64 rows, and no width is wider than its largest share of the columns justifies.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn width_for_items_follows_the_largest_share() {
+		use threadteam::{DispatchCosts, DispatchKind, HostClass as Class};
+		let us = Duration::from_micros;
+		for (class, row) in [
+			(Class::X86_64Avx512, &Rates::X86_64_AVX512),
+			(Class::X86_64Avx2, &Rates::GENERIC),
+		] {
+			let costs = DispatchCosts::for_class(class);
+			let est =
+				serial_time(4096 * 15, row.householder_rank_one.of::<f64>());
+			let w = width_for_items(est, 15, 8, |w| {
+				costs.cost(DispatchKind::Team, w)
+			});
+			assert_eq!(w, 8, "{class:?}");
+		}
+		let flat = |_: NonZeroUsize| us(1);
+		// 15 items: widths 8..=14 all leave a share of two
+		assert_eq!(width_for_items(us(48), 15, 14, flat), 8);
+		assert_eq!(width_for_items(us(48), 15, 15, flat), 15);
+		assert_eq!(width_for_items(us(48), 4, 3, flat), 2);
+		// `PAYS` is unchanged: 3 us of work per 1 us section
+		assert_eq!(width_for_items(us(3), 4, 4, flat), 4);
+		assert_eq!(width_for_items(us(2), 4, 4, flat), 1);
 	}
 
 	#[test]
