@@ -6787,6 +6787,9 @@ mod tests {
 	/// tall-tiny kernel (old route) to the general kernel (new route) change by at most `1.9 eps`,
 	/// relative to the modulus of the old entry.
 	///
+	/// The limit is the one recorded for #438 and holds for the fixed inputs below; it is not a
+	/// worst-case bound (other random inputs of the same shapes reached 1.98 eps).
+	///
 	/// Both kernels are called directly, so the comparison also runs on AVX2 hosts, where the general
 	/// kernel is the AVX2 one. The public result is compared as well, whatever its route.
 	#[test]

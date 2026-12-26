@@ -303,6 +303,9 @@ of 15 loops, load average 4.9 falling to 2.5 with the CPU 94% idle at the start;
 Results: `f64` and `f32` outputs are bit-identical across the three builds on every cell compared.
 `c64`/`c32` cells that return to the general kernel differ from `bd9a9b2c` by at most 1.9 eps
 (relative, complex modulus) in about a third of the entries, and equal `317f20f7` bit for bit.
+The 1.9 eps is the largest value observed, not a worst-case bound: on an AVX2 host (i9-13900HX) the
+general kernel against the old small kernel gave up to 1.98 eps over 40 random input sets. The test
+`tall_tiny_rerouted_complex_products_stay_within_1_9_eps_of_old_route` checks 1.9 eps on fixed inputs.
 ## Verification conclusions and constraints
 
 - Verified locally on x86_64 and aarch64 (Apple M5 Max): route-level and end-to-end dispatch
