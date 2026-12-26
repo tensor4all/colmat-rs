@@ -1,6 +1,6 @@
 # Audit of the upstream-reports index (tensor4all/colmat-rs#489)
 
-Every correctness fix of the two months before 2026-12-26 is compared with `upstream-reports/`. 30 defects that reproduce on the published `faer` 0.24.4 were missing. They are now `faer-057` to `faer-086`.
+Every correctness fix of the two months before 2026-12-26 is compared with `upstream-reports/`. 31 defects that reproduce on the published `faer` 0.24.4 were missing. They are now `faer-057` to `faer-087`.
 
 ## Decisions
 
@@ -13,15 +13,15 @@ Every correctness fix of the two months before 2026-12-26 is compared with `upst
 | Class | Commits |
 |---|---:|
 | fix already covered by an entry, or by the open #488 | 41 |
-| fix of a defect that was missing (30 entries, 2 of them from commits in the row above) | 24 |
-| fork-only, not a wrong result, or unresolved | 35 |
+| fix of a defect that was missing (31 entries, 2 of them from commits in the row above) | 25 |
+| fork-only, not a wrong result, or unresolved | 34 |
 | library source changed, not a correctness fix of earlier code | 196 |
 | no library source changed (documentation, tests, CI, dependencies) | 244 |
 | total | 540 |
 
 ## Defects that were missing
 
-Ranked by severity: silent wrong results and memory safety first, then panics and hangs, then wrong diagnostics. Every program in this table exits 1 on 0.24.4 and on `0ecd846`, with the same output.
+Ranked by severity: silent wrong results and memory safety first, then panics and hangs, then wrong diagnostics, and last the one defect without a visible symptom. Every program in this table exits 1 on 0.24.4 and on `0ecd846`, with the same output.
 
 | Rank | Report | Defect | Kind | Fix |
 |---:|---|---|---|---|
@@ -55,6 +55,7 @@ Ranked by severity: silent wrong results and memory safety first, then panics an
 | 28 | [faer-063](../../upstream-reports/faer-063-lsmr-initial-convergence-residual/) | LSMR reports a zero residual when the initial guess already converges | wrong value | tensor4all/faer#249 (`106d870f`) |
 | 29 | [faer-085](../../upstream-reports/faer-085-cg-preconditioner-error-variant/) | Conjugate gradient blames the operator when the preconditioner is indefinite | wrong error | tensor4all/colmat-rs#376 (`cab88695`) |
 | 30 | [faer-086](../../upstream-reports/faer-086-full-piv-lu-accumulator-tie/) | Full pivoting LU keeps the larger row when equal entries fall into different accumulators | wrong tie-break | tensor4all/faer#342 (`828fd9e4`) |
+| 31 | [faer-087](../../upstream-reports/faer-087-complex-mask-load-address/) | The complex SIMD load forms an address outside the allocation for a short tail | undefined behaviour without a visible symptom | tensor4all/colmat-rs#250 (`3b52f381`) |
 
 ## Fixes that were already covered
 
@@ -126,7 +127,6 @@ Matched by cause and affected path with the text of the entry. These programs we
 | `4ac2663d` | Polar: refuse a non-representable P and state the finite-input failures (#226 review) | polar decomposition is fork code |
 | `912ab0c7` | Polar: guard QDWH against norm_l2 overflow on finite input (#60) | polar decomposition is fork code |
 | `b376b3ce` | Keep the positive QR/LQ gauge finite near underflow (#246) (#247) | positive gauge is a fork feature |
-| `3b52f381` | fix(traits): form the complex mask halves with wrapping addresses (#249) (#250) | **unresolved**, see below |
 | `77012641` | fix(svd): keep the exact 2x2 branch before the diagonal deflation (#209) (#220) | dqds route is fork code |
 | `93da6217` | fix(svd): dqds reports a squared-factor range failure instead of an inaccurate success (#209) (#218) | dqds route is fork code |
 | `e7047603` | fix(par): run a team of one participant sequentially (#168) (#178) | thread team is fork code |
@@ -146,9 +146,8 @@ Matched by cause and affected path with the text of the entry. These programs we
 
 ## Verification conclusions and constraints
 
-- **Environment.** x86_64 Linux, Intel i9-13900HX (AVX2 and FMA), rustc 1.100.0. The 30 programs were run with `cargo run --locked` in their directories on 2026-12-26, then with a path dependency on upstream `main` at `0ecd846dc223752fd41e3ea95253b52532156c01`, the head of that branch on that day. No other platform or release was run. faer-065 needs overflow checks and passes with `--release`. faer-082, faer-083, faer-084 and faer-086 depend on rounding or on the SIMD width.
-- **Corrected entries.** faer-044 is fixed in the fork by #177. gemm-001 is partly fixed by #306. faer-043 describes the `_raw` hooks, and #173 was closed because the path the library uses converts correctly; the published `faer-traits` 0.24.0 has the same conversion in `simd_mask_load` (`src/lib.rs:1512`, read, not run). The maintainer should decide whether to withdraw it.
-- **Unresolved: `3b52f381`** (complex SIMD mask formed with out-of-bounds pointer arithmetic, #249). It is undefined behaviour without a visible symptom, so it needs Miri, and Miri is not installed on the audit host. It is not in the index.
+- **Environment.** x86_64 Linux, Intel i9-13900HX (AVX2 and FMA), rustc 1.96.0 (the pin of this repository) for the release and 1.100.0 for upstream `main`. The 31 programs were run with `cargo run --locked` in their directories on 2026-12-26, then with a path dependency on upstream `main` at `0ecd846dc223752fd41e3ea95253b52532156c01`, the head of that branch on that day. No other platform or release was run. faer-065 needs overflow checks and passes with `--release`. faer-087 shows only under Miri (nightly 2026-12-25), and was run with the portable 256-bit vector because Miri cannot run the inline assembly of the AVX2 one. faer-082, faer-083, faer-084 and faer-086 depend on rounding or on the SIMD width.
+- **Corrected entries.** faer-044 is fixed in the fork by #177. gemm-001 is partly fixed by #306. faer-043 describes the `_raw` hooks, and #173 was closed because the path the library uses converts correctly; the published `faer-traits` 0.24.0 has the same conversion in `simd_mask_load` (`src/lib.rs:1512`, read, not run). It stays in the index, marked as doubtful, to keep that reasoning.
 - **Unresolved: `1162f658`** (a subnormal value put into the deflated-zero group of the SVD). The output of the public SVD was right on both upstream versions. It is not in the index.
 - **Not established.** The 196 source changes in the fourth class were sorted by title and body, not by reading every diff. Four merges of the range contain conflict resolutions in the library source (`e66047ef`, `e62f3e21`, `e0a362d0`, `a3994085`), which were not reviewed.
 - Nothing was reported to the upstream project.

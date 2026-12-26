@@ -30,7 +30,9 @@ Not checked: which high-level routines reach these hooks with `fx128`. In the sa
 
 ## How the fork fixed it
 
-**Correction (2026-12-26):** tensor4all/colmat-rs#173 was closed as not reproduced on the path the library uses. This program calls the `_raw` hooks, which move memory unconverted by contract. `simd_load` and `simd_mask_load`, which `SimdCtx::read` calls, deinterleave after the raw load, and the stores interleave again. tensor4all/colmat-rs#177 added the test `faer/tests/fx128_simd_hooks.rs` for that path. Whether this entry stays in the list is for the maintainer to decide.
+**Correction (2026-12-26):** tensor4all/colmat-rs#173 was closed as not reproduced on the path the library uses. This program calls the `_raw` hooks, which move memory unconverted by contract. `simd_load` and `simd_mask_load`, which `SimdCtx::read` calls, deinterleave after the raw load, and the stores interleave again. tensor4all/colmat-rs#177 added the test `faer/tests/fx128_simd_hooks.rs` for that path.
+
+**Status: doubtful.** #173 was closed because the path the library uses converts correctly, so this entry records a doubt, not a live defect. It is kept for that reasoning.
 
 Earlier text, kept for the record: the plan, recorded in tensor4all/colmat-rs#171, keeps the storage AoS and makes the conversion part of the hook contract. A load deinterleaves (NEON `vld2q_f64`, or x86 loads plus `unpacklo/hi_pd`), a store interleaves, and the hooks take an element pointer instead of `*const SimdVec`.
 
