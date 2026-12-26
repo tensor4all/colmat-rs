@@ -75,8 +75,9 @@ cells on a measurement host (boost off, idle machine) and any target with 32 reg
 maintainers have offered to run it on evo2; there is no result yet. The change is an EXPERIMENT until
 then, and #469 stays open for it.
 
-`main` (`64de0de3`) against the code of commit `3afe58dd`; later commits of the branch change only
-documents. Calls interleaved in one process, medians in ms and speedup; 4 and 8 threads share the four
+`main` (`64de0de3`) against the code of commit `3afe58dd`. The branch was rebased onto `main` at
+`9ed2c94a` afterwards; `factor.rs` is the same file as in `3afe58dd`, and the timings were not taken
+again on the new base. Calls interleaved in one process, medians in ms and speedup; 4 and 8 threads share the four
 cores (eight hardware threads) reserved for measurements. Every timed output was compared bit for bit
 with the first call of its configuration, and the residual of the last one was computed. Input `rand`:
 
