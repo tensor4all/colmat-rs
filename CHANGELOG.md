@@ -45,18 +45,25 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   observer CPUs share an L3 domain. These guard the timings that the packed-SYRK decision needs
   (#281; context `tensor4all/t4a-private-gemm-x86#60`). No library behaviour change.
 
-## Fixed
-
-- `gevd_real` and the real QZ iteration could return `Ok` with wrong eigenvalues and a wrong
-  generalized Schur form on the blocked path (`n >= 75` by default) (#477). The bulge chase
-  computed one rotation from a wrong entry and then set the resulting nonzero entry of `B` to
-  zero. The error was up to `1.2e-2` on the issue's matrices.
-
 ## Documentation
 
 - The README has a parallelism section again: a team of N participants is the calling thread and
   N-1 reserved workers, `team::with_team` is for a one-off call, and repeated work should own a
   `threadteam::Pool` and `Team`, with an example (#73). No behaviour change.
+
+# colmat 0.37.1
+
+Released 2026-12-26 (Asia/Tokyo). Changes since `colmat` 0.37.0 (tag `v0.37.0`). Numbers are
+tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
+
+## Fixed
+
+- `gevd_real` and the real QZ iteration could return `Ok` with wrong eigenvalues and a wrong
+  generalized Schur form on the blocked path (`n >= 75` by default): the bulge chase computed one
+  rotation from a wrong entry and then set the resulting nonzero entry of `B` to zero (#482).
+- `copy_l` and `copy_r` in the positive gauge could leave a tiny imaginary residue on a subnormal
+  diagonal of `lq`/`qr` with no pivoting; the diagonal is now written as the real nonnegative
+  magnitude (#483).
 
 # colmat 0.37.0 — threadteam 0.7 release chain
 
