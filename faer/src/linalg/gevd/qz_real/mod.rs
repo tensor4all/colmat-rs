@@ -2116,7 +2116,7 @@ fn chase_bulge_2x2<T: RealField>(
 		let (c1, s1, temp) = make_givens(h[(0, 0)].copy(), h[(1, 0)].copy());
 		h[(0, 0)] = temp;
 		h[(1, 0)] = zero();
-		rot_rows(c1, s1, h.rb_mut(), 0, 1);
+		rot_rows(c1, s1, h.rb_mut().get_mut(.., 1..), 0, 1);
 		let (c1, s1, _) = make_givens(h[(1, 2)].copy(), h[(1, 1)].copy());
 		rot_cols(c1.copy(), s1.copy(), h.rb_mut().get_mut(..1, ..), 2, 1);
 		let (c2, s2, _) = make_givens(h[(0, 1)].copy(), h[(0, 0)].copy());
@@ -3515,6 +3515,66 @@ mod tests {
 			(&q * &b * z.adjoint() - &original.1).norm_l2()
 				<= tolerance * original.1.norm_l2()
 		);
+	}
+	/// One bulge-chase step is an orthogonal equivalence, so `Q` and `Z` must
+	/// reconstruct the pencil. The step sets `B[(k + 1.., k)]` to zero instead
+	/// of rotating it there, so an inexact `Z` rotation shows up in `B`
+	/// (colmat-rs#477). Every bulge entry is `O(1)` here; in a sweep
+	/// `B[(k + 2, k)]` starts at rounding level and has to grow first.
+	fn check_chase_bulge_2x2<T: RealField>() {
+		let n = 6;
+		let ihi = n - 1;
+		// k = 1: interior step; k = 3: the bulge leaves at the bottom.
+		for k in [1, 3] {
+			let entry = |i: usize, j: usize| {
+				from_f64::<T>(((7 * i + 3 * j + i * j) % 11) as f64 / 4.0 - 0.6)
+			};
+			let bulge = |i: usize, j: usize, last: usize| {
+				j >= k && j < k + 2 && i <= last
+			};
+			let a = Mat::<T>::from_fn(n, n, |i, j| {
+				if i <= j + 1 || bulge(i, j, Ord::min(k + 3, ihi)) {
+					entry(i, j)
+				} else {
+					zero()
+				}
+			});
+			let b = Mat::<T>::from_fn(n, n, |i, j| {
+				if i == j {
+					from_f64::<T>(2.0)
+				} else if i < j || bulge(i, j, k + 2) {
+					entry(i, j)
+				} else {
+					zero()
+				}
+			});
+			crate::assert!(b[(k + 2, k)].abs() > from_f64::<T>(0.1));
+			let (mut s, mut t) = (a.clone(), b.clone());
+			let mut q = Mat::<T>::identity(n, n);
+			let mut z = Mat::<T>::identity(n, n);
+			chase_bulge_2x2(
+				k,
+				0,
+				n - 1,
+				ihi,
+				s.as_mut(),
+				t.as_mut(),
+				0,
+				Some(q.as_mut()),
+				0,
+				Some(z.as_mut()),
+			);
+			let tolerance = from_f64::<T>(20.0 * n as f64) * eps::<T>();
+			for (new, old) in [(&s, &a), (&t, &b)] {
+				let error = (&q * new * z.transpose() - old).norm_max();
+				crate::assert!(error <= tolerance, "k = {k}: {error:?}");
+			}
+		}
+	}
+	#[test]
+	fn chase_bulge_2x2_reconstructs_the_pencil() {
+		check_chase_bulge_2x2::<f32>();
+		check_chase_bulge_2x2::<f64>();
 	}
 	fn make_pair(rng: &mut dyn RngCore, ns: &[usize]) -> (Mat<f64>, Mat<f64>) {
 		let dist = StandardNormal;
