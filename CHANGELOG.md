@@ -4,6 +4,11 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Performance
 
+- Applying a single Householder reflector (`N == 1`) to a column-major target on a team now splits
+  the target's columns and updates each directly, without the block apply's temporary, products and
+  triangular solve per task (tlinalg-rs#143). The result now has the bits of the sequential apply
+  at every thread count; it differs from the previous team result by rounding. No API change, no
+  timing claimed.
 - Native `matmul` now routes tall products with tiny `k, n` (`k, n` in `2..=4` and
   `m * size_of::<T>() >= 256` bytes — i.e. `m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
   `m >= 16` for `c64` — on contiguous column-major `dst`/`lhs` when running sequentially) to
