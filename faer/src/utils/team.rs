@@ -279,6 +279,21 @@ pub(crate) fn run(
 	}
 }
 
+/// Runs `f` on every participant at once and hands it the section's
+/// [`threadteam::Participant`], which can wait for all participants at a barrier inside the same
+/// section. One dispatch instead of one per phase.
+pub(crate) fn run_with_barrier(
+	team: TeamExec<'_>,
+	f: &(dyn Fn(usize, usize, &threadteam::Participant<'_>) + Sync),
+) {
+	let size = team.size().get();
+	stats::hist(&stats::RUN, size);
+	team.run_with(|p| {
+		f(p.index(), p.size(), p);
+		end_of_job();
+	});
+}
+
 /// Called by every participant at the end of its job in a team region (#238): clears the upper
 /// halves of the vector registers ([`clear_upper_vector_state`](crate::utils::simd)). The
 /// `t4a-private-gemm-x86` kernels are assembly that return without `vzeroupper`; a member that

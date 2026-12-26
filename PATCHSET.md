@@ -78,6 +78,14 @@ upstream `faer`.
   and `sparse_sparse_matmul_numeric` combines the `#367` width-sized per-worker-zeroed accumulator
   with direct per-worker writes on `Accum::Replace` instead of sequential `dst` pre-zeroing.
   [Decisions and limits](docs/worklogs/2026-12-21-full-width-gates-44-43.md).
+- **Tridiagonal step in one section (#43 follow-up)**: `tridiag_in_place` runs the fused
+  column-block update and its row-slice partial reduction in one `TeamExec::run_with` section with
+  an in-section barrier (`utils::team::run_with_barrier`), instead of opening a second team section
+  per parallel step. The partition, zero skipping, SIMD batching, `0..nthreads` summation order and
+  gate's two-cost charge are unchanged, so results stay bitwise repeatable at a pinned width and the
+  API is unchanged. Local paired scan on `evo-w8` (shared 8-CPU slot): `f64 n = 256..512` 4T/8T
+  improve 1.07-1.12x, `c64 n = 256` 1.08-1.10x, `f64 n = 1024` 8T 1.10x; quiet-host 64T
+  acceptance remains open. [Record](docs/worklogs/2026-12-26-tridiag-single-section-43.md).
 
 ## Pending: short-destination GEMM tile route (#166)
 
