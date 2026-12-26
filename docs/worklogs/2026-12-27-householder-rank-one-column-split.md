@@ -33,5 +33,6 @@
 - **No timing is claimed.** Open: panel and whole call of tensor4all/tlinalg-rs#143 against
   the parent revision, on a quiet host. Upstream was not measured.
 - The rank-one kernel returns early when the target has no rows below the head, so a `1 x 1`
-  reflector with a finite `tau` is not applied sequentially. The QR codes never form one (`tau` is
-  infinite for an empty tail). This is inherited and unchanged here.
+  reflector with a finite `tau` is not applied sequentially, while the generic path applies it. The
+  QR codes never form one (`tau` is infinite for an empty tail). Same gate as before for `m < 2`: a
+  team takes the generic path only where `par_width` pays for the update at the rank-one rate.

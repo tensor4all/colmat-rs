@@ -783,14 +783,21 @@ fn rank_one_tasks<T: ComplexField>(
 	if par.degree() < 2 || k < 2 {
 		return Some(1);
 	}
-	// Only a team that the whole apply can pay for, with `k >= 2`, gets here: it leaves a target
-	// without tail rows to the generic path, which applies the `1 x 1` reflector. The sequential
-	// kernel, which every other caller got above, skips such a target.
-	if m < 2 {
-		return None;
-	}
 	#[cfg(feature = "par-trace")]
 	cost::trace::shape("rank_one", m, 1, k);
+	// Only a team that the whole apply can pay for, with `k >= 2`, gets here. A target without
+	// tail rows keeps the gate it had before the column split: the sequential kernel, which skips
+	// such a target, unless the update pays for the generic path, which applies the `1 x 1`
+	// reflector.
+	if m < 2 {
+		let generic = cost::par_width::<T>(
+			par,
+			m.saturating_mul(k),
+			cost::rate::householder_rank_one(),
+			1,
+		) > 1;
+		return if generic { None } else { Some(1) };
+	}
 	let n_tasks = cost::par_width_items::<T>(
 		par,
 		m.saturating_mul(k),
@@ -3025,6 +3032,82 @@ mod gate_tests {
 		crate::team::with_team(8, |par| {
 			core::assert_eq!(run(par), (Some(ApplyRoute::Generic), 1));
 		});
+	}
+	/// A `1 x 1` reflector with a finite `tau` on a `1 x k` target: the sequential kernel leaves
+	/// the target alone and the generic path applies the reflector, so the values tell which one
+	/// ran. A team takes the generic path only once the update pays at the rank-one rate, as
+	/// before the column split, and not as soon as the whole block apply does.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn one_row_reflector_keeps_the_rank_one_gate() {
+		use crate::utils::cost;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+
+		fn check<T: ComplexField<Real = f64>>(par: &mut Par<'_>, d: Duration) {
+			// the first `k` that pays for one section of cost `d`
+			let floor = cost::PAYS * d.as_nanos() as f64
+				/ cost::rate::householder_rank_one().of::<T>();
+			let basis = Mat::from_fn(1, 1, |_, _| one::<T>());
+			// `I - v v^H / tau = 1 / 2`
+			let factor = Mat::from_fn(1, 1, |_, _| from_f64::<T>(2.0));
+			for (k, applied) in [
+				((floor * 0.99) as usize, false),
+				((floor * 1.01) as usize, true),
+			] {
+				// the whole apply pays on both sides, so the team reaches the gate
+				core::assert!(cost::par_can_pay_time(
+					par,
+					cost::block_apply_estimate::<T>(1, 1, k),
+					1,
+				));
+				let target =
+					Mat::from_fn(1, k, |_, j| from_f64::<T>((j % 9 + 1) as f64));
+				let half = Mat::from_fn(1, k, |_, j| {
+					from_f64::<T>((j % 9 + 1) as f64 / 2.0)
+				});
+				let mut mem = dyn_stack::MemBuffer::new(
+					apply_block_householder_on_the_left_in_place_scratch::<T>(
+						1, 1, k,
+					),
+				);
+				let mut run = |par: Par| {
+					let mut out = target.clone();
+					apply_block_householder_on_the_left_in_place_with_conj(
+						basis.as_ref(),
+						factor.as_ref(),
+						Conj::No,
+						out.as_mut(),
+						par,
+						MemStack::new(&mut mem),
+					);
+					out
+				};
+				core::assert!(run(Par::Seq) == target, "sequential, k = {k}");
+				let want = if applied { &half } else { &target };
+				core::assert!(run(par.reborrow()) == *want, "team, k = {k}");
+			}
+		}
+
+		let _turn = crate::utils::team::team_turn();
+		let d = Duration::from_micros(4);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(4)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(4)
+			.expect("an idle pool");
+		let mut exec = team.exec(4);
+		exec.team(|team| {
+			let mut par = Par::Team(team);
+			check::<f64>(&mut par, d);
+			check::<c64>(&mut par, d);
+		})
+		.expect("a team token");
 	}
 	/// Two reflectors, `v_0 = [1 1 1 1 0]` and `v_1 = [0 1 1 1 1]`, both with `tau = 2`, and
 	/// a single one on operands without contiguous columns, take the compact-WY products.
