@@ -282,6 +282,22 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn dispatch_matches_runtime_features() {
+		#[cfg(all(target_arch = "aarch64", feature = "std"))]
+		{
+			let neon = std::arch::is_aarch64_feature_detected!("neon");
+			let fcma = std::arch::is_aarch64_feature_detected!("fcma");
+			assert_eq!(enabled::<Complex<f32>>(), neon && !fcma);
+			assert_eq!(enabled::<Complex<f64>>(), neon && !fcma);
+		}
+		#[cfg(not(all(target_arch = "aarch64", feature = "std")))]
+		{
+			assert!(!enabled::<Complex<f32>>());
+			assert!(!enabled::<Complex<f64>>());
+		}
+	}
+
 	macro_rules! check {
 		($name:ident, $real:ty, $kernel:ident, $tol:expr) => {
 			#[test]
@@ -403,6 +419,72 @@ mod tests {
 						}
 					}
 				}
+				// Strided transposed operands: lhs row-major (`m x k`) and rhs
+				// row-major (`k x n`), both padded with NaN, and a padded
+				// row-major destination. Only the logical elements may be read.
+				let (m, n, k) = (11usize, 7usize, 13usize);
+				let (mld, nld) = (k + 2, n + 2);
+				let mut a = vec![z(<$real>::NAN, <$real>::NAN); m * mld];
+				for i in 0..m {
+					for p in 0..k {
+						a[i * mld + p] = z(
+							((i * 5 + p) % 9) as $real / 9.0 - 0.4,
+							((i + p * 3) % 17) as $real / 17.0,
+						);
+					}
+				}
+				let mut b = vec![z(<$real>::NAN, <$real>::NAN); k * nld];
+				for p in 0..k {
+					for j in 0..n {
+						b[p * nld + j] = z(
+							((p + 2 * j) % 6) as $real / 6.0,
+							((p * 2 + j) % 15) as $real / 15.0 - 0.1,
+						);
+					}
+				}
+				let dld = n + 3;
+				for cl in [false, true] {
+					for cr in [false, true] {
+						let mut d =
+							vec![z(<$real>::NAN, <$real>::NAN); m * dld];
+						unsafe {
+							$kernel(
+								m,
+								n,
+								k,
+								d.as_mut_ptr(),
+								1,
+								dld as isize,
+								false,
+								a.as_ptr(),
+								1,
+								mld as isize,
+								b.as_ptr(),
+								1,
+								nld as isize,
+								z(0.0, 0.0),
+								z(1.0, 0.0),
+								cl,
+								cr,
+							);
+						}
+						for j in 0..n {
+							for i in 0..m {
+								let mut sum = z(0.0, 0.0);
+								for p in 0..k {
+									let av = a[i * mld + p];
+									let bv = b[p * nld + j];
+									sum += (if cl { av.conj() } else { av })
+										* (if cr { bv.conj() } else { bv });
+								}
+								assert!(
+									(d[i * dld + j] - sum).norm() <= $tol,
+									"{m} {n} {k} {i} {j}"
+								);
+							}
+						}
+					}
+				}
 				// Arbitrary singleton strides must not overflow during
 				// conversion.
 				let a = z(1.0, 2.0);
@@ -469,4 +551,146 @@ mod tests {
 		gemm_c64,
 		1.0e-12
 	);
+
+	macro_rules! check_routed {
+		($name:ident, $real:ty, $tol:expr) => {
+			#[test]
+			fn $name() {
+				let z = Complex::<$real>::new;
+				for (m, n, k) in [
+					(7usize, 5usize, 3usize),
+					(13, 9, 17),
+					(35, 33, 7),
+					(1, 1, 1),
+				] {
+					let a = |i: usize, p: usize| {
+						z(
+							((i * 3 + p) % 7) as $real / 4.0,
+							((i + 2 * p) % 5) as $real / 8.0 - 0.25,
+						)
+					};
+					let b = |p: usize, j: usize| {
+						z(
+							((2 * p + j) % 3) as $real / 2.0 - 0.5,
+							((p + j) % 11) as $real / 8.0,
+						)
+					};
+					let scalar = |cl: bool, cr: bool, i: usize, j: usize| {
+						let mut sum = z(0.0, 0.0);
+						for p in 0..k {
+							let av = a(i, p);
+							let bv = b(p, j);
+							sum += (if cl { av.conj() } else { av })
+								* (if cr { bv.conj() } else { bv });
+						}
+						sum
+					};
+					// Packed column-major operands and destination.
+					let mut ac = vec![z(0.0, 0.0); m * k];
+					for p in 0..k {
+						for i in 0..m {
+							ac[i + p * m] = a(i, p);
+						}
+					}
+					let mut bc = vec![z(0.0, 0.0); k * n];
+					for j in 0..n {
+						for p in 0..k {
+							bc[p + j * k] = b(p, j);
+						}
+					}
+					for cl in [false, true] {
+						for cr in [false, true] {
+							let mut d =
+								vec![z(<$real>::NAN, <$real>::NAN); m * n];
+							unsafe {
+								super::gemm::<Complex<$real>>(
+									m,
+									n,
+									k,
+									d.as_mut_ptr(),
+									m as isize,
+									1,
+									false,
+									ac.as_ptr(),
+									m as isize,
+									1,
+									bc.as_ptr(),
+									k as isize,
+									1,
+									z(0.0, 0.0),
+									z(1.0, 0.0),
+									cl,
+									cr,
+								);
+							}
+							for j in 0..n {
+								for i in 0..m {
+									assert!(
+										(d[i + j * m] - scalar(cl, cr, i, j))
+											.norm() <= $tol,
+										"{m} {n} {k} {i} {j}"
+									);
+								}
+							}
+						}
+					}
+					// Strided transposed operands: lhs row-major (`m x k`) and
+					// rhs row-major (`k x n`), both padded with NaN, with a
+					// padded row-major destination.
+					let (mld, nld) = (k + 2, n + 2);
+					let mut at = vec![z(<$real>::NAN, <$real>::NAN); m * mld];
+					for i in 0..m {
+						for p in 0..k {
+							at[i * mld + p] = a(i, p);
+						}
+					}
+					let mut bt = vec![z(<$real>::NAN, <$real>::NAN); k * nld];
+					for p in 0..k {
+						for j in 0..n {
+							bt[p * nld + j] = b(p, j);
+						}
+					}
+					let dld = n + 3;
+					for cl in [false, true] {
+						for cr in [false, true] {
+							let mut d =
+								vec![z(<$real>::NAN, <$real>::NAN); m * dld];
+							unsafe {
+								super::gemm::<Complex<$real>>(
+									m,
+									n,
+									k,
+									d.as_mut_ptr(),
+									1,
+									dld as isize,
+									false,
+									at.as_ptr(),
+									1,
+									mld as isize,
+									bt.as_ptr(),
+									1,
+									nld as isize,
+									z(0.0, 0.0),
+									z(1.0, 0.0),
+									cl,
+									cr,
+								);
+							}
+							for j in 0..n {
+								for i in 0..m {
+									assert!(
+										(d[i * dld + j] - scalar(cl, cr, i, j))
+											.norm() <= $tol,
+										"{m} {n} {k} {i} {j}"
+									);
+								}
+							}
+						}
+					}
+				}
+			}
+		};
+	}
+	check_routed!(routed_c32_matches_fixed_scalar_products, f32, 2.0e-5);
+	check_routed!(routed_c64_matches_fixed_scalar_products, f64, 1.0e-12);
 }

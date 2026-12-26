@@ -106,10 +106,14 @@ upstream `faer`.
 
 ## Pending: split-complex GEMM without FCMA
 
-- **EXPERIMENT (not measured)**: native `c32`/`c64` GEMM on std AArch64 with
-  NEON but without FCMA uses four real GEMMs and bounded stack output tiles
-  ([#260](https://github.com/tensor4all/colmat-rs/issues/260)). Sequential and
-  team-tiled calls share the dispatch; FCMA, x86 and no-std routes remain unchanged.
+- **EXPERIMENT (QEMU-verified, hardware timing pending)**: native `c32`/`c64` GEMM
+  on std AArch64 with NEON but without FCMA uses four real GEMMs and bounded stack
+  output tiles ([#260](https://github.com/tensor4all/colmat-rs/issues/260)).
+  Sequential and team-tiled calls share the dispatch; FCMA, x86 and no-std routes
+  remain unchanged. Routed-entry and transposed-strided tests pass on x86_64 and
+  under QEMU aarch64 (Cortex-A76 no-FCMA and FCMA); emulated c64 64^3/192^3
+  timings are 4.22x/4.35x faster than the scalar `gemm::gemm` route. Native
+  aarch64 hardware timing is still unmeasured.
   [Design and verification limits](docs/worklogs/2026-12-14-split-complex-gemm.md).
 
 ## Non-Apple aarch64 cost row (#261)
