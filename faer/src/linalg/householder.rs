@@ -2989,7 +2989,7 @@ mod gate_tests {
 			m * core::mem::size_of::<f64>(),
 			ROW_SPLIT_MIN_BASIS_BYTES
 		);
-		let v = |i: usize| if i % 3 == 0 { 1.0f64 } else { -1.0 };
+		let v = |i: usize| if i.is_multiple_of(3) { 1.0f64 } else { -1.0 };
 		let basis = Mat::from_fn(m, 1, |i, _| v(i));
 		let factor = Mat::from_fn(1, 1, |_, _| m as f64 / 2.0);
 		let target =
