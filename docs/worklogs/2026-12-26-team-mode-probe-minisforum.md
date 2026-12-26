@@ -34,14 +34,16 @@
   slices.
 - Pack arm, 20 processes with `.places(&[Places::Threads])` and
   `.proc_bind(&[ProcBind::Close])`: 16/16 distinct CPUs and 0/20 slow at the
-  1-thread time. 12/20 ran at 2.93-2.96 ms; 8/20 ran at 5.76-5.92 ms from the
-  external host process sharing one pinned CPU (involuntary switches 1-37, zero
-  park events in every process).
+  1-thread time. 10/20 ran at 2.931-2.954 ms (processes 2, 3, 5, 7, 8, 9, 14,
+  15, 19, 20); 10/20 ran at 5.757-5.920 ms (processes 1, 4, 6, 10, 11, 12, 13,
+  16, 17, 18) from the external host process sharing one pinned CPU
+  (involuntary switches 1-37, zero park events in every process).
 - Diagnosis: not work stealing or a per-process thread-count decision (the same
   static 51 publishes / 186 shares / 15 members and full-width splits appear in
   every fast and slow process; no fallback to `Par::Seq`), and not parking (the
-  pack arm has 0 park events; only a few unpinned repetitions have 1-4 parks,
-  not every repetition). It is CPU placement: unpinned spinning members stack,
+  pack arm has 0 park events; 69/400 unpinned repetitions across 18/20 processes
+  have 1-8 parks, while 331/400 slow unpinned repetitions and processes 13 and
+  19 have 0 parks). It is CPU placement: unpinned spinning members stack,
   and explicit one-CPU-per-participant placement removes the stack. The
   remaining 5.77 ms pack processes are external host contention on one pinned
   CPU, which the library cannot fix safely.
