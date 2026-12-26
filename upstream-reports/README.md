@@ -1,6 +1,6 @@
 # Upstream reports
 
-This list is updated over time. Last updated: 2026-12-22.
+This list is updated over time. Last updated: 2026-12-26.
 
 This directory lists defects that we found while working on a port of `faer` and that also occur in the published upstream crates.
 Each entry was reproduced by running its program against the upstream release named in the table.
@@ -70,6 +70,7 @@ The program prints the expected and the actual value, and exits with status 1 wh
 | [faer-053](faer-053-llt-dynamic-regularization/) | LLT dynamic regularization counts a regularized pivot but leaves it out of the factor | `faer` 0.24.4 | wrong value, NaN | tensor4all/colmat-rs#333 (`55bf149f`) | not yet | 2026-12-14 |
 | [faer-054](faer-054-ldlt-dynamic-regularization-count/) | The LDL^T dynamic regularization count misses sign-corrected pivots | `faer` 0.24.4 | wrong value | tensor4all/colmat-rs#422 (`5ec74509`) | not yet | 2026-12-21 |
 | [faer-055](faer-055-sparse-cholesky-pivot-index/) | Sparse Cholesky reports the pivot index with a different base on its two backends | `faer` 0.24.4 | inconsistent error index | tensor4all/colmat-rs#452 | not yet | 2026-12-22 |
+| [faer-056](faer-056-gevd-real-qz-bulge/) | Real QZ returns success with wrong eigenvalues even for an identity second matrix | `faer` 0.24.4 | inaccurate value | [tensor4all/colmat-rs#482](https://github.com/tensor4all/colmat-rs/pull/482) (`d2053f32`) | not yet | 2026-12-26 |
 | [gemm-001](gemm-001-per-call-allocation/) | Every matrix product allocates on the heap | `gemm` 0.19.0 | heap allocation per call | not fixed (tensor4all/faer#56 planned) | not yet | 2026-10-30 |
 | [gemm-x86-001](gemm-x86-001-diag-negative-stride/) | A product with a diagonal gives a wrong value when the left matrix is stored backwards | `private-gemm-x86` 0.1.22 | wrong value | tensor4all/t4a-private-gemm-x86#5 (`84ca6db`) | not yet | 2026-10-29 |
 
@@ -89,6 +90,7 @@ The three entries added on 2026-11-30 (`faer-050` to `faer-052`) were run from t
 The entry added on 2026-12-14 (`faer-053`) was run from its own directory on 2026-12-14, `cd upstream-reports/faer-053-* && cargo run`, which exits 1 with the three rows in its table. It was then run as the same program against `faer`'s `main` at `0ecd846` as a path dependency, where it exits 1 with the same output; that `main`'s `src/linalg/cholesky/ldlt/factor.rs` is byte-identical to the 0.24.4 release, so it has no fix behind this entry. It was run on the aarch64 macOS host only.
 The entry added on 2026-12-21 (`faer-054`) was run from its own directory on 2026-12-21, `cd upstream-reports/faer-054-* && cargo run --locked`, which exits 1 with the four rows in its table. It was then run as the same program against `faer`'s `main` at `0ecd846` (the archive of that commit) as a path dependency, where it exits 1 with the same output; that `main`'s `faer/src/linalg/cholesky/ldlt/factor.rs` is byte-identical to the 0.24.4 release, and the upstream fix (Codeberg PR #344) is not in any release. It was run on the aarch64 macOS host only.
 The entry added on 2026-12-22 (`faer-055`) was run from its own directory on 2026-12-22, `cd upstream-reports/faer-055-* && cargo run --locked`, which exits 1 with the four rows in its table. It was then run as the same program against `faer`'s `main` at `0ecd846` (the archive of that commit) as a path dependency, where it exits 1 with the same output. It was run on x86_64 Linux only.
+The 2026-12-26 check of [faer-056](faer-056-gevd-real-qz-bulge/) on macOS aarch64 gave the same maximum distance of `6.896e-3` and exit status 1 on both `faer` 0.24.4 and Codeberg `main` at `0ecd846`. Applying just the fork's one-line QZ change to the latter reduced the distance to `9.093e-14` and gave exit status 0.
 
 Each README states, in its first three lines, what goes wrong, for which input and in which version.
 It then gives the command, a table of expected and actual output, the cause with file and line in the upstream source, and how this fork fixed it.
