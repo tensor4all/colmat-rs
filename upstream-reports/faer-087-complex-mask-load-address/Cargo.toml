@@ -1,0 +1,13 @@
+[package]
+name = "faer-087-complex-mask-load-address"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not part of the colmat workspace: this reproduces the published crate on its own.
+[workspace]
+
+[dependencies]
+faer-traits = { version = "=0.24.0", default-features = false, features = ["std"] }
+num-complex = "0.4"
+pulp = { version = "=0.22.3", default-features = false, features = ["std"] }
