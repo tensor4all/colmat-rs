@@ -144,7 +144,7 @@ mod tests {
 			let mut l = Mat::<c64>::zeros(m, k);
 			factor::copy_l(l.as_mut(), packed.as_ref(), positive);
 			if positive {
-				// the phase is exact; the residue is the rounding of $d / |d|$.
+				// the diagonal is written as $|d|$.
 				for j in 0..k {
 					let d = l[(j, j)];
 					assert!(

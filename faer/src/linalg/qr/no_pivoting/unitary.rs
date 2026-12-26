@@ -270,7 +270,7 @@ mod tests {
 			let mut r = Mat::<c64>::zeros(k, n);
 			factor::copy_r(r.as_mut(), packed.as_ref(), positive);
 			if positive {
-				// the phase is exact; the residue is the rounding of $d / |d|$.
+				// the diagonal is written as $|d|$.
 				for j in 0..k {
 					let d = r[(j, j)];
 					assert!(

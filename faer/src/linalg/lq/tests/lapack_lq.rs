@@ -194,8 +194,7 @@ fn lq_case(
 						30.0,
 					);
 					if positive {
-						// the diagonal is written as $|d|$; a zero entry keeps the
-						// raw sign and is accepted as zero.
+						// the diagonal is written as $|d|$.
 						let mut worst = 0.0 as Real;
 						for j in 0..k {
 							let d = l_api[(j, j)];
