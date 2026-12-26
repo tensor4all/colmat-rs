@@ -213,6 +213,19 @@ pub mod thread {
 			Par::Team(team) => super::team::for_each(team, n_jobs, iter, f),
 		}
 	}
+	/// Runs `f` on every participant of `par` at once with the section's
+	/// [`threadteam::Participant`], so phases separated by a barrier share one dispatch.
+	#[cfg(all(feature = "rayon", feature = "threadteam"))]
+	pub(crate) fn run_with_barrier(
+		par: Par,
+		f: &(dyn Fn(usize, usize, &threadteam::Participant<'_>) + Sync),
+	) {
+		match par {
+			Par::Team(team) => super::team::run_with_barrier(team, f),
+			Par::Seq => unreachable!("a barrier section needs a team"),
+		}
+	}
+
 	/// `for_each` whose closure also receives the parallelism of its job: the share of `par`
 	/// that one of `n_jobs` concurrent jobs may use (sequential below two threads)
 	#[cfg(feature = "rayon")]

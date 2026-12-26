@@ -265,6 +265,12 @@ fn add_assign_cols<T: ComplexField>(
 		z!(dst.rb_mut(), src).for_each(|uz!(y, z)| *y += z);
 	}
 }
+/// Test-only bitmask of the participants that executed a non-empty reduction slice, so a
+/// regression that moved the reduction onto one participant fails the dispatch test.
+#[cfg(test)]
+static REDUCTION_PARTICIPANTS: core::sync::atomic::AtomicU64 =
+	core::sync::atomic::AtomicU64::new(0);
+
 /// Equal-active-work row boundary for the tridiagonal partial reduction.
 ///
 /// Column `col` of `z2` is only active from row `first(col) = (1 - sqrt(1 - col/p)) * n2`,
@@ -468,9 +474,11 @@ pub fn tridiag_in_place<T: ComplexField>(
 				break;
 			}
 			let rem = n - k - 1;
-			// Two sections per step when parallel: the symmetric fused update over column
-			// blocks and the parallel reduction of its partials over row slices; the unit is
-			// an element of the triangle. The step runs at the widest width that pays.
+			// One section per step when parallel: the symmetric fused update over column
+			// blocks and, after an in-section barrier, the reduction of its partials over row
+			// slices; the unit is an element of the triangle. The gate still charges two
+			// dispatch costs (the section and the barrier's wait). The step runs at the widest
+			// width that pays.
 			let width = params.par_threshold.region_width::<T>(
 				&par,
 				rem * rem / 2,
@@ -527,15 +535,13 @@ pub fn tridiag_in_place<T: ComplexField>(
 								|uz!(y, z): Zip!(&mut T, &T)| *y += z,
 							);
 						},
-						#[cfg(feature = "rayon")]
+						#[cfg(all(feature = "rayon", feature = "threadteam"))]
 						_ => {
-							let mut par = par;
 							let nthreads =
 								core::num::NonZeroUsize::new(par.degree())
-									.unwrap();
-							use rayon::prelude::*;
-							let nthreads = nthreads.get();
-							let mut z2 = z2.rb_mut().subcols_mut(0, nthreads);
+									.unwrap()
+									.get();
+							let z2 = z2.rb_mut().subcols_mut(0, nthreads);
 							let n2 = A22.ncols();
 							assert!((n2 as u64) < (1u64 << 50));
 							let idx_to_col_start = |idx: usize| {
@@ -545,71 +551,17 @@ pub fn tridiag_in_place<T: ComplexField>(
 									- libm::sqrt(1.0f64 - idx_as_percent);
 								(col_start_percent * n2 as f64) as usize
 							};
-							{
-								let A22 = A22.rb();
-								let y2 = y2.rb();
-								let f = &tau_inv.to_cplx::<T>();
-								crate::utils::thread::for_each(
-									par.reborrow(),
-									nthreads,
-									z2.rb_mut().par_col_iter_mut().enumerate(),
-									|(idx, mut z2)| {
-										let first = idx_to_col_start(idx);
-										let last_col =
-											idx_to_col_start(idx + 1);
-										let nrows = n2 - first;
-										let ncols = last_col - first;
-										if ncols == 0 {
-											return;
-										}
-										let mut A = unsafe {
-											A22.rb()
-												.subcols(first, ncols)
-												.subrows(first, nrows)
-												.const_cast()
-										};
-										{
-											let y2 = unsafe {
-												y2.subrows(first, ncols)
-													.const_cast()
-											};
-											let mut z2 = z2
-												.rb_mut()
-												.subrows_mut(first, nrows);
-											let ry2 =
-												w2.rb().subrows(first, ncols);
-											let rz2 =
-												w2.rb().subrows(first, nrows);
-											let u0 = u2.subrows(first, nrows);
-											let u1 = u2.subrows(first, ncols);
-											let u2 =
-												x2.rb().subrows(first, ncols);
-											let v2 =
-												x2.rb().subrows(first, nrows);
-											tridiag_fused_op(
-												A.rb_mut(),
-												y2,
-												z2.rb_mut(),
-												ry2,
-												rz2,
-												u0,
-												u1,
-												u2,
-												v2,
-												f.copy(),
-												n.next_power_of_two()
-													- (k1 + 1) - first,
-											);
-										}
-									},
-								);
-							}
-							if n2 > 0 {
-								let red = nthreads.min(n2).max(1);
-								let z2_ref = z2.rb();
-								let y2_ref = y2.rb();
-								let elem_size = core::mem::size_of::<T>();
-								let (cl_elems, align_off) = if elem_size > 0
+							let A22_ref = A22.rb();
+							let y2_ref = y2.rb();
+							let z2_ref = z2.rb();
+							let w2_ref = w2.rb();
+							let u2_ref = u2.rb();
+							let x2_ref = x2.rb();
+							let f_val = tau_inv.to_cplx::<T>();
+							let red = nthreads.min(n2).max(1);
+							let elem_size = core::mem::size_of::<T>();
+							let (cl_elems, align_off) =
+								if elem_size > 0
 									&& 64 % elem_size == 0
 									&& y2_ref.row_stride() == 1
 								{
@@ -621,96 +573,165 @@ pub fn tridiag_in_place<T: ComplexField>(
 								} else {
 									(1, 0)
 								};
-								crate::utils::thread::for_each(
-									par,
-									red,
-									(0..red).into_par_iter(),
-									|tid| {
-										let row_lo =
-											tridiag_reduction_row_bound(
-												tid, red, n2, cl_elems,
-												align_off,
-											);
-										let row_hi =
-											tridiag_reduction_row_bound(
-												tid + 1, red, n2, cl_elems,
-												align_off,
-											);
-										if row_lo >= row_hi {
-											return;
-										}
-										let slice_len = row_hi - row_lo;
-										// SAFETY: `tridiag_reduction_row_bound` is non-decreasing
-										// in `tid` from 0 to `n2`, and `for_each` visits each
-										// `tid` in `0..red` once, so each slice is disjoint.
-										let mut y_slice = unsafe {
-											y2_ref
-												.subrows(row_lo, slice_len)
+							// SAFETY: `run_with_barrier` gives each participant one `tid` in
+							// `0..nthreads`, so the `A22` column block `[first, last_col)`, the
+							// `y2` entries `[first, last_col)` and the `z2` column `tid` written
+							// below are disjoint across participants. The barrier orders those
+							// writes before any participant reads another participant's column,
+							// and the reduction row slices `[row_lo, row_hi)` are disjoint by
+							// `tridiag_reduction_row_bound`.
+							crate::utils::thread::run_with_barrier(
+								par,
+								&|tid, size, participant| {
+									debug_assert_eq!(size, nthreads);
+									let first = idx_to_col_start(tid);
+									let last_col = idx_to_col_start(tid + 1);
+									let nrows = n2 - first;
+									let ncols = last_col - first;
+									if ncols > 0 {
+										let mut A = unsafe {
+											A22_ref
+												.subcols(first, ncols)
+												.subrows(first, nrows)
 												.const_cast()
 										};
-										let mut batch = [z2_ref
-											.col(0)
-											.subrows(row_lo, slice_len);
-											4];
-										let mut batch_len = 0usize;
-										let mut first = 0usize;
-										for col in 0..nthreads {
-											if first >= row_hi {
-												break;
-											}
-											let last_col =
-												idx_to_col_start(col + 1);
-											if last_col > first {
-												if first <= row_lo {
-													batch[batch_len] = z2_ref
-														.col(col)
-														.subrows(
-															row_lo, slice_len,
-														);
-													batch_len += 1;
-													if batch_len == 4 {
-														add_assign_cols(
-															y_slice.rb_mut(),
-															&batch,
-														);
-														batch_len = 0;
-													}
-												} else {
-													if batch_len > 0 {
-														add_assign_cols(
-															y_slice.rb_mut(),
-															&batch[..batch_len],
-														);
-														batch_len = 0;
-													}
-													let off = first - row_lo;
-													let len = row_hi - first;
+										let y2 = unsafe {
+											y2_ref
+												.subrows(first, ncols)
+												.const_cast()
+										};
+										let mut z2 = unsafe {
+											z2_ref
+												.col(tid)
+												.subrows(first, nrows)
+												.const_cast()
+										};
+										let ry2 = w2_ref.subrows(first, ncols);
+										let rz2 = w2_ref.subrows(first, nrows);
+										let u0 = u2_ref.subrows(first, nrows);
+										let u1 = u2_ref.subrows(first, ncols);
+										let u2 = x2_ref.subrows(first, ncols);
+										let v2 = x2_ref.subrows(first, nrows);
+										tridiag_fused_op(
+											A.rb_mut(),
+											y2,
+											z2.rb_mut(),
+											ry2,
+											rz2,
+											u0,
+											u1,
+											u2,
+											v2,
+											f_val.copy(),
+											n.next_power_of_two()
+												- (k1 + 1) - first,
+										);
+									}
+									if n2 == 0 {
+										return;
+									}
+									if participant.barrier().is_err() {
+										return;
+									}
+									if tid >= red {
+										return;
+									}
+									let row_lo =
+										tridiag_reduction_row_bound(
+											tid, red, n2, cl_elems,
+											align_off,
+										);
+									let row_hi =
+										tridiag_reduction_row_bound(
+											tid + 1, red, n2, cl_elems,
+											align_off,
+										);
+									if row_lo >= row_hi {
+										return;
+									}
+									#[cfg(test)]
+									REDUCTION_PARTICIPANTS.fetch_or(
+										1u64 << tid,
+										core::sync::atomic::Ordering::Relaxed,
+									);
+									let slice_len = row_hi - row_lo;
+									// SAFETY: `tridiag_reduction_row_bound` is
+									// non-decreasing in `tid` from 0 to `n2`, and
+									// `run_with_barrier` visits each `tid` in
+									// `0..nthreads` once, so each slice is disjoint.
+									let mut y_slice = unsafe {
+										y2_ref
+											.subrows(row_lo, slice_len)
+											.const_cast()
+									};
+									let mut batch = [z2_ref
+										.col(0)
+										.subrows(row_lo, slice_len);
+										4];
+									let mut batch_len = 0usize;
+									let mut first = 0usize;
+									for col in 0..nthreads {
+										if first >= row_hi {
+											break;
+										}
+										let last_col =
+											idx_to_col_start(col + 1);
+										if last_col > first {
+											if first <= row_lo {
+												batch[batch_len] =
+													z2_ref.col(col).subrows(
+														row_lo,
+														slice_len,
+													);
+												batch_len += 1;
+												if batch_len == 4 {
 													add_assign_cols(
 														y_slice
-															.rb_mut()
-															.subrows_mut(
-																off, len,
-															),
-														&[z2_ref
-															.col(col)
-															.subrows(
-																first, len,
-															)],
+															.rb_mut(),
+														&batch,
 													);
+													batch_len = 0;
 												}
+											} else {
+												if batch_len > 0 {
+													add_assign_cols(
+														y_slice
+															.rb_mut(),
+														&batch[..batch_len],
+													);
+													batch_len = 0;
+												}
+												let off = first - row_lo;
+												let len = row_hi - first;
+												add_assign_cols(
+													y_slice
+														.rb_mut()
+														.subrows_mut(
+															off,
+															len,
+														),
+													&[z2_ref
+														.col(col)
+														.subrows(
+															first,
+															len,
+														)],
+												);
 											}
-											first = last_col;
 										}
-										if batch_len > 0 {
-											add_assign_cols(
-												y_slice.rb_mut(),
-												&batch[..batch_len],
-											);
-										}
-									},
-								);
-							}
+										first = last_col;
+									}
+									if batch_len > 0 {
+										add_assign_cols(
+											y_slice.rb_mut(),
+											&batch[..batch_len],
+										);
+									}
+								},
+							);
 						},
+						#[cfg(all(feature = "rayon", not(feature = "threadteam")))]
+						_ => unreachable!("a parallel token needs the threadteam feature"),
 					});
 				} else {
 					with_width(par.reborrow(), width, |par| {
@@ -932,8 +953,8 @@ mod tests {
 		}
 	}
 	/// The parallel tridiagonal reduction splits the trailing columns and reduces its partials
-	/// over row slices; it must agree with the sequential call and actually dispatch on a team
-	/// (colmat-rs#43).
+	/// over row slices inside the same section; it must agree with the sequential call and
+	/// actually dispatch on a team (colmat-rs#43).
 	#[cfg(feature = "threadteam")]
 	#[test]
 	fn tridiag_parallel_reduction_matches_sequential() {
@@ -993,11 +1014,11 @@ mod tests {
 				stats::enable(false);
 				(got, stats::take(), par_steps, par_reductions)
 			});
-		let split_sections = st.split.iter().skip(2).sum::<usize>();
+		let run_sections = st.run.iter().skip(2).sum::<usize>();
 		assert!(par_reductions > 0, "expected parallel reduction steps");
-		assert!(
-			split_sections >= par_steps + par_reductions,
-			"expected both fused update ({par_steps}) and parallel reduction ({par_reductions}) to dispatch: {st:?}"
+		assert_eq!(
+			run_sections, par_steps,
+			"expected one combined section per parallel step ({par_steps}, with {par_reductions} reductions): {st:?}"
 		);
 		for j in 0..n {
 			for i in 0..n {
@@ -1025,12 +1046,11 @@ mod tests {
 		}
 	}
 
-	/// Exact section-count check isolating the tridiagonal partial reduction: with `b = 1`
+	/// Exact section-count check for the combined tridiagonal step: with `b = 1`
 	/// (`upgrade_householder_factor` opens no sections) and `n = 16` (the `k == 0` triangular
-	/// matvecs stay sequential) under `ParThreshold::Fixed(1)`, steps `k = 1..=13` run the fused
-	/// update at width 4 (13 `for_each` splits) and the reduction at width `min(4, n2)` (10 at
-	/// width 4, 1 at width 3, 1 at width 2, and 1 inline). Reverting only the reduction to serial
-	/// drops `st.split[4]` from 23 to 13 and zeroes `st.split[3]` and `st.split[2]`.
+	/// matvecs stay sequential) under `ParThreshold::Fixed(1)`, steps `k = 1..=13` each open one
+	/// width-4 section (`run[4] == 13`) with the fused update and the reduction (`min(4, n2)`
+	/// row slices) separated by the in-section barrier, and no split.
 	#[cfg(feature = "threadteam")]
 	#[test]
 	fn tridiag_parallel_reduction_itself_dispatches() {
@@ -1068,6 +1088,7 @@ mod tests {
 			(V, H)
 		};
 		let (want_v, _want_h) = run(Par::Seq);
+		REDUCTION_PARTICIPANTS.store(0, core::sync::atomic::Ordering::Relaxed);
 		let ((got_v, _got_h), st) = crate::team::with_team(4, |mut par| {
 			stats::enable(true);
 			let _ = stats::take();
@@ -1075,10 +1096,15 @@ mod tests {
 			stats::enable(false);
 			(got, stats::take())
 		});
-		assert_eq!(st.split[4], 13 + 10, "{st:?}");
-		assert_eq!(st.split[3], 1, "{st:?}");
-		assert_eq!(st.split[2], 1, "{st:?}");
-		assert_eq!(st.split.iter().skip(2).sum::<usize>(), 13 + 12, "{st:?}");
+		assert_eq!(st.run[4], 13, "{st:?}");
+		assert_eq!(st.run.iter().skip(2).sum::<usize>(), 13, "{st:?}");
+		assert_eq!(st.split.iter().skip(2).sum::<usize>(), 0, "{st:?}");
+		assert_eq!(
+			REDUCTION_PARTICIPANTS.load(core::sync::atomic::Ordering::Relaxed)
+				.count_ones(),
+			4,
+			"the reduction slices must run on all four participants"
+		);
 		for j in 0..n {
 			for i in 0..n {
 				assert!(
