@@ -218,6 +218,91 @@ to 2200 MHz and `CPU(s) scaling MHz` 74%, pinned `taskset -c 0`, `Par::Seq`, `Ac
 | `(4, 28, 28)` guard | 329.43 | 82.3580 | 328.55 | 82.1378 | 1.00x |
 | `(28, 28, 4)` guard | 259.97 | 9.2847 | 260.73 | 9.3118 | 1.00x |
 
+## AVX-512 adjustment: the controls above 64 KiB (Zen 5, Ryzen AI 9 HX 470)
+
+The x86_64 tables above have no `k = n = 3, 4` cell beyond 64 KiB, and the Zen 5 table predates the
+tiled route. Re-measuring those controls showed that the tall-tiny routes had slowed them down.
+Local non-campaign scan on the shared host `evo` (`performance` governor, boost **on**, one pinned
+core, load average about 2, best of 9 loops, `Par::Seq`, `Accum::Replace`, `alpha = 1`): all nine
+`(k, n)` pairs, four dtypes, footprints `m * (k + n) * size_of::<T>()` from 48 KiB to 1600 KiB.
+The routes were compared as whole builds through the public `matmul`: `317f20f7` (`nano_gemm` up to
+`16^3`, then AVX-512 `private_gemm_x86`), `0730beee` (fused at every size), `bd9a9b2c` (fused, then
+tiled). Ratios are `317f20f7` time over the other build's time, so below 1 is a regression:
+
+| cells | tiled (`bd9a9b2c`) | fused (`0730beee`) |
+|---|---|---|
+| `f64`/`f32`, above 64 KiB | 0.72-1.69 | 1.17-2.11 |
+| `c64`/`c32`, `k = n = 2`, above 64 KiB | 0.89-1.15 | 0.97-1.24 |
+| `c64`/`c32`, other `(k, n)`, `m * n * k > 16^3` | 0.75-1.04 | 0.72-1.06 |
+
+Rule chosen from it (`adjust_tall_tiny_route_for_avx512`, applied to tall-tiny routes only):
+
+- `f64`/`f32`: always the fused kernel. It won every cell, so the 64 KiB bound has no use here.
+- `c64`/`c32`: the fused kernel for `k = n = 2` or `m * n * k <= 16^3` (there it replaces the much
+  slower `nano_gemm`), the general kernel otherwise.
+
+The condition is "the general kernel runs AVX-512", the instruction set `private_gemm_x86` itself
+is given. Zen 5 is the only AVX-512 host measured; Intel AVX-512 is not. AVX2-only hosts keep the
+tiled route: on the i9-13900HX `(4096, 2, 2)` went from 0.99 (fused) to 0.61 ns/row (tiled). aarch64
+is untouched. The Zen 5 `c64` `(683, 2, 3)` general figure in the older table (1.58 ns/row, called
+directly) is not reproduced through the public `matmul` of `317f20f7` (1.03 ns/row at `m = 816`);
+the difference was not investigated. The `x86-v4` feature build was not measured.
+
+After the change, against `317f20f7`, best of two alternating passes, footprints 48 KiB to 40 MB:
+
+| dtype | geometric mean per footprint | slowest cell |
+|---|---|---|
+| `f64` | 1.25-1.70 | 1.12 |
+| `f32` | 1.25-1.71 | 1.12 |
+| `c64` | 1.00-1.33 | 0.92 (`(512000, 3, 2)`, same general route in both builds) |
+| `c32` | 0.99-1.01 | 0.95 (`(1536, 2, 2)`, 0.348 -> 0.367 ns/row) |
+
+`f64` cells of the issue, controls and guards at `d2ba3898` (ns/row; best of two alternating passes
+of 15 loops, load average 4.9 falling to 2.5 with the CPU 94% idle at the start; before #438 =
+`317f20f7`, `main` = `bd9a9b2c`):
+
+| `(m, k, n)` | before #438 | `main` | this PR | before/PR | main/PR |
+|---|---:|---:|---:|---:|---:|
+| `(128, 2, 2)` | 0.481 | 0.191 | 0.188 | 2.56x | 1.01x |
+| `(256, 2, 2)` | 0.442 | 0.142 | 0.141 | 3.14x | 1.01x |
+| `(512, 2, 2)` | 0.429 | 0.123 | 0.123 | 3.49x | 1.00x |
+| `(1024, 2, 2)` | 0.406 | 0.115 | 0.112 | 3.64x | 1.03x |
+| `(1025, 2, 2)` | 0.220 | 0.115 | 0.112 | 1.96x | 1.02x |
+| `(1638, 2, 2)` | 0.234 | 0.139 | 0.141 | 1.67x | 0.99x |
+| `(4096, 2, 2)` | 0.248 | 0.186 | 0.137 | 1.82x | 1.36x |
+| `(128, 2, 3)` | 0.600 | 0.236 | 0.234 | 2.56x | 1.01x |
+| `(256, 2, 3)` | 0.547 | 0.195 | 0.194 | 2.82x | 1.00x |
+| `(512, 2, 3)` | 0.525 | 0.173 | 0.172 | 3.05x | 1.00x |
+| `(1024, 2, 3)` | 0.288 | 0.164 | 0.162 | 1.77x | 1.01x |
+| `(1025, 2, 3)` | 0.288 | 0.171 | 0.168 | 1.71x | 1.02x |
+| `(1638, 2, 3)` | 0.281 | 0.185 | 0.184 | 1.53x | 1.00x |
+| `(4096, 2, 3)` | 0.301 | 0.272 | 0.169 | 1.79x | 1.61x |
+| `(128, 3, 3)` | 0.639 | 0.309 | 0.306 | 2.09x | 1.01x |
+| `(256, 3, 3)` | 0.597 | 0.266 | 0.264 | 2.26x | 1.01x |
+| `(512, 3, 3)` | 0.401 | 0.247 | 0.246 | 1.63x | 1.00x |
+| `(1024, 3, 3)` | 0.356 | 0.240 | 0.239 | 1.49x | 1.00x |
+| `(1025, 3, 3)` | 0.359 | 0.252 | 0.253 | 1.42x | 0.99x |
+| `(1638, 3, 3)` | 0.350 | 0.344 | 0.243 | 1.44x | 1.41x |
+| `(4096, 3, 3)` | 0.385 | 0.421 | 0.230 | 1.68x | 1.83x |
+| `(128, 4, 4)` | 0.816 | 0.533 | 0.514 | 1.59x | 1.04x |
+| `(256, 4, 4)` | 0.752 | 0.472 | 0.457 | 1.64x | 1.03x |
+| `(512, 4, 4)` | 0.591 | 0.459 | 0.430 | 1.37x | 1.07x |
+| `(1024, 4, 4)` | 0.548 | 0.457 | 0.420 | 1.31x | 1.09x |
+| `(1025, 4, 4)` | 0.555 | 0.482 | 0.436 | 1.27x | 1.11x |
+| `(1638, 4, 4)` | 0.532 | 0.730 | 0.424 | 1.26x | 1.72x |
+| `(4096, 4, 4)` | 0.555 | 0.656 | 0.405 | 1.37x | 1.62x |
+| `(4, 4, 4)` | 5.264 | 5.435 | 5.409 | 0.97x | 1.00x |
+| `(8, 8, 8)` | 3.950 | 4.019 | 3.985 | 0.99x | 1.01x |
+| `(16, 16, 16)` | 8.860 | 8.973 | 8.935 | 0.99x | 1.00x |
+| `(4, 28, 28)` | 37.582 | 37.957 | 37.735 | 1.00x | 1.01x |
+| `(28, 28, 4)` | 4.284 | 4.325 | 4.314 | 0.99x | 1.00x |
+| `(28, 4, 28)` | 5.033 | 5.053 | 5.093 | 0.99x | 0.99x |
+| `(409, 5, 2)` | 0.635 | 0.653 | 0.644 | 0.99x | 1.01x |
+| `(410, 5, 2)` | 0.436 | 0.435 | 0.434 | 1.00x | 1.00x |
+
+Results: `f64` and `f32` outputs are bit-identical across the three builds on every cell compared.
+`c64`/`c32` cells that return to the general kernel differ from `bd9a9b2c` by at most 1.9 eps
+(relative, complex modulus) in about a third of the entries, and equal `317f20f7` bit for bit.
 ## Verification conclusions and constraints
 
 - Verified locally on x86_64 and aarch64 (Apple M5 Max): route-level and end-to-end dispatch
