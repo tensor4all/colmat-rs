@@ -2291,6 +2291,53 @@ mod tests {
 		assert_eq!(width_for_items(us(2), 4, 4, flat), 1);
 	}
 
+	/// `par_width_items` never exceeds `max_region_width` or the number of items, and is 1 when
+	/// either leaves fewer than two participants or the work does not pay.
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_width_items_is_capped_by_region_width_and_items() {
+		use threadteam::{DispatchCosts, DispatchKind, WidthCosts};
+		// wider than `max_region_width` on every class but `x86_64-avx2`
+		const DEGREE: usize = 20;
+		let us = Duration::from_micros;
+		let rate = r(1.0, 1.0);
+		// 1 ms of work against a flat 1 us section
+		let units = 1_000_000;
+		assert_eq!(
+			par_width_items::<f64>(&crate::Par::Seq, units, rate, 64),
+			1
+		);
+		let _turn = crate::utils::team::team_turn();
+		let flat = DispatchCosts::for_class(threadteam::HostClass::Generic).with(
+			DispatchKind::Team,
+			WidthCosts::from_anchors(&[(2, us(1)), (DEGREE, us(1))]).unwrap(),
+		);
+		let team = threadteam::Pool::builder()
+			.threads(DEGREE)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(flat)
+			.build()
+			.unwrap()
+			.into_team(DEGREE)
+			.expect("an idle pool");
+		let mut exec = team.exec(DEGREE);
+		exec.team(|t| {
+			let par = crate::Par::Team(t);
+			let width =
+				|units, items| par_width_items::<f64>(&par, units, rate, items);
+			// two items per participant at the cap, so every narrower width has a larger share
+			let cap = max_region_width(DEGREE);
+			assert_eq!(width(units, 2 * cap), cap);
+			assert_eq!(width(units, 3), 3);
+			// `cap < 2`
+			assert_eq!(width(units, 1), 1);
+			assert_eq!(width(units, 0), 1);
+			// 2 us does not pay for a 1 us section
+			assert_eq!(width(2_000, 4), 1);
+		})
+		.expect("team token");
+	}
+
 	#[test]
 	fn rates_are_per_dtype() {
 		let r = rate::bidiag();

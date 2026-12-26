@@ -783,7 +783,9 @@ fn rank_one_tasks<T: ComplexField>(
 	if par.degree() < 2 || k < 2 {
 		return Some(1);
 	}
-	// the kernel skips a target without tail rows; the generic path applies the `1 x 1` reflector
+	// Only a team that the whole apply can pay for, with `k >= 2`, gets here: it leaves a target
+	// without tail rows to the generic path, which applies the `1 x 1` reflector. The sequential
+	// kernel, which every other caller got above, skips such a target.
 	if m < 2 {
 		return None;
 	}
@@ -990,7 +992,7 @@ fn apply_block_householder_on_the_left_in_place_generic<
 								essential,
 								conj_lhs,
 								rhs0.row_mut(N0),
-								rhs.try_as_col_major_mut().unwrap(),
+								rhs,
 							);
 						},
 					)
@@ -2945,27 +2947,83 @@ mod gate_tests {
 			// the widest rank-one update of a 16-wide panel: more than four tasks
 			#[cfg(all(feature = "rayon", feature = "threadteam"))]
 			{
-				core::assert_eq!(
-					check_rank_one_exact(
-						4096,
-						15,
-						&[1.0f64, -1.0],
-						par.reborrow()
-					),
-					8
+				// 5 or 8 by the host's cost table; `utils::cost` pins 8 on the x86-64 rows
+				let n_tasks = check_rank_one_exact(
+					4096,
+					15,
+					&[1.0f64, -1.0],
+					par.reborrow(),
 				);
+				core::assert!(n_tasks >= 5, "{n_tasks}");
 				core::assert_eq!(
 					check_rank_one_exact(4096, 15, &units_c64, par.reborrow()),
 					8
 				);
+				// `f32` has half the work of `f64`: 4096 rows do not pay on the generic table
+				check_rank_one_exact(4096, 15, &[1.0f32, -1.0], par.reborrow());
+				let n_tasks = check_rank_one_exact(
+					8192,
+					15,
+					&[1.0f32, -1.0],
+					par.reborrow(),
+				);
+				core::assert!(n_tasks > 1, "{n_tasks}");
+				let n_tasks =
+					check_rank_one_exact(4096, 15, &units_c32, par.reborrow());
+				core::assert!(n_tasks > 1, "{n_tasks}");
 			}
-			check_rank_one_exact(4096, 15, &[1.0f32, -1.0], par.reborrow());
-			check_rank_one_exact(4096, 15, &units_c32, par.reborrow());
 			// one column cannot be split
 			core::assert_eq!(
 				check_rank_one_exact(16384, 1, &[1.0f64, -1.0], par),
 				1
 			);
+		});
+	}
+	/// One reflector whose basis reaches `ROW_SPLIT_MIN_BASIS_BYTES` leaves the rank-one route for
+	/// the generic path's row split on a team, and still gives the exact product.
+	#[test]
+	#[cfg(all(feature = "rayon", feature = "threadteam"))]
+	fn rank_one_apply_of_a_large_basis_splits_rows() {
+		let (m, k) = (131_072usize, 2usize);
+		core::assert_eq!(
+			m * core::mem::size_of::<f64>(),
+			ROW_SPLIT_MIN_BASIS_BYTES
+		);
+		let v = |i: usize| if i % 3 == 0 { 1.0f64 } else { -1.0 };
+		let basis = Mat::from_fn(m, 1, |i, _| v(i));
+		let factor = Mat::from_fn(1, 1, |_, _| m as f64 / 2.0);
+		let target =
+			Mat::from_fn(m, k, |i, j| ((i * 5 + j * 11) % 9) as f64 - 4.0);
+		let want = reflect(v, 2.0 / m as f64, target.as_ref());
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_on_the_left_in_place_scratch::<f64>(
+				m, 1, k,
+			),
+		);
+		// the route taken and the number of row splits
+		let mut run = |par: Par| {
+			let mut out = target.clone();
+			let before = ROW_SPLITS.with(|count| count.get());
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				out.as_mut(),
+				par,
+				MemStack::new(&mut mem),
+			);
+			core::assert!(out == want);
+			(
+				LAST_ROUTE.with(|r| r.take()),
+				ROW_SPLITS.with(|count| count.get()) - before,
+			)
+		};
+		core::assert_eq!(
+			run(Par::Seq),
+			(Some(ApplyRoute::RankOne { n_tasks: 1 }), 0)
+		);
+		crate::team::with_team(8, |par| {
+			core::assert_eq!(run(par), (Some(ApplyRoute::Generic), 1));
 		});
 	}
 	/// Two reflectors, `v_0 = [1 1 1 1 0]` and `v_1 = [0 1 1 1 1]`, both with `tau = 2`, and
