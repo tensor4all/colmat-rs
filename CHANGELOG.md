@@ -8,8 +8,9 @@ tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
 - `gevd_real` and the real QZ iteration could return `Ok` with wrong eigenvalues and a wrong
   generalized Schur form on the blocked path (`n >= 75` by default): the bulge chase computed one
   rotation from a wrong entry and then set the resulting nonzero entry of `B` to zero (#482).
-- `copy_l` in the positive gauge could leave a tiny imaginary residue on a subnormal diagonal of
-  `lq`/`qr` with no pivoting; the diagonal is now written as the real nonnegative magnitude (#483).
+- `copy_l` and `copy_r` in the positive gauge could leave a tiny imaginary residue on a subnormal
+  diagonal of `lq`/`qr` with no pivoting; the diagonal is now written as the real nonnegative
+  magnitude (#483).
 
 # colmat 0.37.0 — threadteam 0.7 release chain
 
