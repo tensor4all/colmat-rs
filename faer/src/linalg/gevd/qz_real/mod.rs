@@ -4127,4 +4127,84 @@ mod tests {
 			.fold(0.0, f64::max);
 		crate::assert!(worst <= tol, "eigenvalue distance {worst:e} > {tol:e}");
 	}
+	/// Regression for #477's real QZ bulge-chase repair (#482) on the
+	/// `gevd_real` path. The #477 pencil is where `B[(k + 2, k)]` grows large
+	/// during the sweep, so reverting the repair makes `gevd_real` return
+	/// eigenvalues off by ~5.7e-3 at n = 200 (LAPACK gives ~2.3e-14).
+	#[cfg(all(test, feature = "std"))]
+	#[test]
+	fn gevd_real_matches_the_standard_eigenvalues_for_the_477_pencil() {
+		use crate::diag::Diag;
+		use crate::linalg::evd::ComputeEigenvectors::No;
+		use crate::linalg::gevd::{gevd_real, gevd_scratch};
+		fn issue_matrix(n: usize) -> Mat<f64> {
+			Mat::from_fn(n, n, |i, j| {
+				let t = if i + 1 == j {
+					if j == n - 1 { 1.0 } else { 0.5 }
+				} else if j + 1 == i {
+					0.5
+				} else {
+					0.0
+				};
+				let k = (n - 1 - i) as f64;
+				if j == 0 {
+					t - 0.5 * (k * k * 0.7).cos()
+				} else {
+					t
+				}
+			})
+		}
+		for n in [200, 180] {
+			let a = issue_matrix(n);
+			let want = a.eigenvalues(Par::Seq).unwrap();
+			let (mut x, mut y) = (a.clone(), Mat::<f64>::identity(n, n));
+			let mut re = Diag::<f64>::zeros(n);
+			let mut im = Diag::<f64>::zeros(n);
+			let mut beta = Diag::<f64>::zeros(n);
+			let mut mem = MemBuffer::new(gevd_scratch::<f64>(
+				n,
+				No,
+				No,
+				ParShape::Seq,
+				Default::default(),
+			));
+			gevd_real(
+				x.as_mut(),
+				y.as_mut(),
+				re.as_mut(),
+				im.as_mut(),
+				beta.as_mut(),
+				None,
+				None,
+				Par::Seq,
+				MemStack::new(&mut mem),
+				Default::default(),
+			)
+			.unwrap();
+			let got = (0..n)
+				.map(|i| {
+					let b = beta.column_vector()[i];
+					let z =
+						(re.column_vector()[i] / b, im.column_vector()[i] / b);
+					crate::assert!(
+						z.0.is_finite() && z.1.is_finite(),
+						"n = {n}: {z:?}"
+					);
+					z
+				})
+				.collect::<alloc::vec::Vec<_>>();
+			let worst = want
+				.iter()
+				.map(|z| {
+					got.iter()
+						.map(|g| (g.0 - z.re).hypot(g.1 - z.im))
+						.fold(f64::INFINITY, f64::min)
+				})
+				.fold(0.0, f64::max);
+			crate::assert!(
+				worst <= 1e-10,
+				"n = {n}: eigenvalue distance {worst:e} > 1e-10"
+			);
+		}
+	}
 }
