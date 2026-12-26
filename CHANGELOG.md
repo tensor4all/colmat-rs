@@ -17,12 +17,12 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   bits. No API change. Local non-campaign probes on x86_64 (`i9-13900HX` AVX2+FMA and `Ryzen AI
   9 HX 470` AVX-512) and aarch64 (Apple M5 Max) improve the measured tall-tiny cells across
   `f64`/`f32`/`c64`/`c32` against both `nano_gemm` (`m * n * k <= 16^3`) and the general GEMM
-  (`m * n * k > 16^3`). Certified quiet-host `faer-benchmark` x86-64 and AArch64 campaign
-  acceptance remains pending.
+  (`m * n * k > 16^3`).
   Where the general GEMM runs AVX-512, the tall-tiny route is adjusted, because the tiled kernel
   and the complex small-kernels were slower there than the general GEMM: `f64`/`f32` always take
   the fused kernel, and `c64`/`c32` beyond `m * n * k = 16^3` go back to the general GEMM except
   for `k = n = 2`. AVX2-only and aarch64 hosts keep the routes above.
+  Certified `evo2` x86-64 separate-kernel timings (`colmat-benchmark` `data/probes/p281.2-colmat438/`, 1T, `f64`/`c64`, `k, n` in `2..=4`, `m = 64..4096`) confirm `nano_gemm::planless` is 1.26–2.11x (`f64`, `m >= 256`) and 1.36–3.42x (`c64`, `m >= 64`) slower than `private_gemm_x86::gemm`; certified AArch64 timings and full-suite 3% acceptance remain pending (#438).
 - The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
   It needs multiple tasks (`n_tasks > 1`), a basis of at least 1 MiB, a target with at least four
   rows per column, and a cost estimate that says the row split's three sections pay; otherwise the
