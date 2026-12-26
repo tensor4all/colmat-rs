@@ -35,11 +35,11 @@ if const {
 
 `cfg!(test)` is true only while `faer`'s own unit tests are compiled, so the in-tree `fx128` product tests take the `else` branch and pass, and no test exercises what a user runs. `fx128` is a supported, exported scalar (`faer::fx128`), and the product dispatches to these kernels for it.
 
-Removing the gate alone would not be enough: the kernels would then run `fx128` through the SIMD hooks of faer-043, which mix the parts of different elements.
+An earlier version of this section said that the kernels would then mix the parts of different elements (faer-043). That does not apply: the hooks that `SimdCtx` calls convert the layout.
 
 ## How the fork fixed it
 
-Not fixed yet: tensor4all/colmat-rs#174. It is to be fixed together with tensor4all/colmat-rs#173 (faer-043). For the longer term, tensor4all/colmat-rs#171 plans a level-3 kernel for double-double scalars that packs its panels into separate high and low parts.
+Fixed by tensor4all/colmat-rs#177 (`9f874b4c`). The gate now rejects only scalars without SIMD support, and the kernels read through the hooks that deinterleave (`faer/tests/fx128_matmul.rs`). For the longer term, tensor4all/colmat-rs#171 plans a level-3 kernel for double-double scalars that packs its panels into separate high and low parts.
 
 ## Affected versions
 
