@@ -651,7 +651,8 @@ const GEVD_IN_PLACE_MIN_N_5T_AND_UP: usize = 1024;
 ///
 /// Chosen by the maintainer in tensor4all/colmat-rs#464 from
 /// tensor4all/colmat-benchmark#396, #400 and #410 (EVO-X2, width 64, new over
-/// old whole solve, two runs per cell):
+/// old whole solve; two runs per cell for n = 384 to 768, one per type for
+/// n = 256, 1024 and 2048):
 ///
 /// | n | 1T | 4T | 8T |
 /// |---:|---:|---:|---:|

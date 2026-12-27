@@ -69,8 +69,9 @@ upstream `faer`.
   `self_adjoint_gevd_reduce` uses the in-place reduction for `n` at or above 384 on one thread,
   512 on two to four threads, and 1024 on more than four threads, keeping the two-solve reduction
   below. The thresholds are documented in `faer/src/linalg/solvers.rs` with the table from
-  tensor4all/colmat-benchmark#396, #400 and #410 (new over old whole solve, width 64, two runs per
-  cell). Results differ above the threshold by rounding. No public API change
+  tensor4all/colmat-benchmark#396, #400 and #410 (new over old whole solve, width 64; two runs
+  per cell for n = 384 to 768, one per type for n = 256, 1024 and 2048). Results differ at or
+  above the threshold by rounding. No public API change
   ([#464](https://github.com/tensor4all/colmat-rs/issues/464)).
   [Record](docs/worklogs/2026-12-27-gevd-reduce-switch-464.md).
 
