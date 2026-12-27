@@ -3,21 +3,6 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
-## Pending: direct column split for a one-reflector Householder apply (tlinalg-rs#143)
-
-- **EXPERIMENT (no timing yet; quiet-host acceptance open)**: on a team, the block Householder
-  apply with `N == 1` on column-major operands splits the target's columns and runs the sequential
-  SIMD rank-one kernel in each task, instead of the compact-WY temporary, products and triangular
-  solve per task. `cost::par_width_items` picks the width from the rank-one rate and the largest
-  share of the columns, without the block apply's per-task term. `N > 1`, strided operands and
-  the row split of a basis of 1 MiB or more are unchanged. Serves
-  [tlinalg-rs#143](https://github.com/tensor4all/tlinalg-rs/issues/143). Guarded by
-  `linalg::householder::gate_tests::rank_one_apply_is_exact_and_splits_columns`,
-  `linalg::householder::gate_tests::block_and_strided_applies_keep_the_generic_route`,
-  `linalg::householder::gate_tests::level2_panels_on_a_team_are_backward_stable` and
-  `utils::cost::tests::width_for_items_follows_the_largest_share`.
-  [Record](docs/worklogs/2026-12-27-householder-rank-one-column-split.md).
-
 ## Pending: tall tiny-`k, n` matmul dispatch past the volume-only `nano_gemm` gate (#438)
 
 - **EXPERIMENT (local non-campaign scans on i9-13900HX AVX2, Ryzen AI 9 HX 470 AVX-512, and Apple M5 Max aarch64; quiet-host campaign acceptance open)**:
