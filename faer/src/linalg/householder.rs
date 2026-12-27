@@ -1123,6 +1123,20 @@ fn apply_block_householder_on_the_left_in_place_generic<
 		);
 		#[cfg(not(feature = "std"))]
 		let split_rows = false;
+		#[cfg(feature = "std")]
+		let grid_split = if split_rows {
+			None
+		} else {
+			should_split_grid::<T>(
+				M.unbound(),
+				N.unbound(),
+				K.unbound(),
+				n_tasks,
+				&par,
+			)
+		};
+		#[cfg(not(feature = "std"))]
+		let grid_split: Option<(usize, usize)> = None;
 		if n_tasks <= 1 {
 			func((tmp.as_dyn_cols_mut(), matrix.as_dyn_cols_mut()), par);
 		} else if split_rows {
@@ -1142,6 +1156,27 @@ fn apply_block_householder_on_the_left_in_place_generic<
 			);
 			#[cfg(not(all(feature = "rayon", feature = "std")))]
 			unreachable!("no parallel route in this build")
+		} else if let Some((row_blocks, col_blocks)) = grid_split {
+			#[cfg(all(feature = "rayon", feature = "std"))]
+			apply_block_split(
+				essentials_top.as_dyn_rows().as_dyn_cols(),
+				essentials_bot.as_dyn_rows().as_dyn_cols(),
+				householder_factor.as_dyn_rows().as_dyn_cols(),
+				conj_lhs,
+				forward,
+				row_major_tmp,
+				tmp.as_dyn_rows_mut().as_dyn_cols_mut(),
+				matrix.as_dyn_rows_mut().as_dyn_cols_mut(),
+				row_blocks,
+				col_blocks,
+				split_width,
+				par,
+			);
+			#[cfg(not(all(feature = "rayon", feature = "std")))]
+			{
+				let _ = (row_blocks, col_blocks);
+				unreachable!("no parallel route in this build")
+			}
 		} else {
 			#[cfg(feature = "rayon")]
 			{
@@ -1208,12 +1243,82 @@ fn should_split_rows<T: ComplexField>(
 			n_tasks,
 		) > 1
 }
+/// The number of target column blocks of the two-dimensional split for an `m x k` target: one
+/// for a deep target (`m >= ROW_SPLIT_MIN_DEPTH * k`, the row split), otherwise the smallest
+/// number of blocks whose width is at most `m / ROW_SPLIT_MIN_DEPTH`, capped at `k`. Each block
+/// therefore satisfies the row split's depth condition on its own, and `V` is read once per
+/// column block in each product whatever the task count.
+#[cfg(feature = "std")]
+fn split_column_blocks(m: usize, k: usize) -> usize {
+	if k <= 1 || m >= ROW_SPLIT_MIN_DEPTH.saturating_mul(k) {
+		return 1;
+	}
+	let c = k
+		.saturating_mul(ROW_SPLIT_MIN_DEPTH)
+		.div_ceil(m.max(1));
+	c.clamp(2, k)
+}
+/// The row and column block counts of the two-dimensional block apply for an `m x k` target
+/// with `tasks` tasks, or `None` when the column split is kept (a deep target, or at most one
+/// row block). With `(r, c)`, each task reads `m / r` rows of `V` in each product and the basis
+/// is read `c` times per call, independent of the task count.
+#[cfg(feature = "std")]
+fn grid_split_shape(m: usize, k: usize, tasks: usize) -> Option<(usize, usize)> {
+	let c = split_column_blocks(m, k);
+	if c <= 1 || tasks <= c {
+		return None;
+	}
+	let r = tasks.div_ceil(c);
+	(r > 1).then_some((r, c))
+}
+/// The block that owns column `idx` of `0..n` split by `par_split_indices` into `blocks`
+/// contiguous blocks (`blocks <= n`).
+#[cfg(all(feature = "rayon", feature = "std"))]
+fn split_block_of(n: usize, blocks: usize, idx: usize) -> usize {
+	let chunk = n / blocks;
+	let rem = n % blocks;
+	let split = rem * (chunk + 1);
+	if idx < split {
+		idx / (chunk + 1)
+	} else {
+		rem + (idx - split) / chunk
+	}
+}
+/// Whether the block apply splits the target into row and column blocks for an `m x n` basis
+/// on an `m x k` target with `tasks` tasks. The basis-size floor and the three-section cost gate
+/// are the row split's; the column blocks come from [`grid_split_shape`].
+#[cfg(feature = "std")]
+fn should_split_grid<T: ComplexField>(
+	m: usize,
+	n: usize,
+	k: usize,
+	tasks: usize,
+	par: &Par,
+) -> Option<(usize, usize)> {
+	if tasks <= 1
+		|| m.saturating_mul(n)
+			.saturating_mul(core::mem::size_of::<T>())
+			< ROW_SPLIT_MIN_BASIS_BYTES
+	{
+		return None;
+	}
+	let (rows, cols) = grid_split_shape(m, k, tasks)?;
+	(crate::utils::cost::par_width_time_upto(
+		par,
+		crate::utils::cost::block_apply_estimate::<T>(m, n, k),
+		3,
+		tasks,
+	) > 1)
+		.then_some((rows, cols))
+}
 #[cfg(all(test, feature = "rayon", feature = "std"))]
 std::thread_local! {
 	/// row-split applies started by this thread, so a test can tell which route it took
 	static ROW_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+	/// two-dimensional (row and column) split applies started by this thread
+	static GRID_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
-/// the row-split form of the block apply:`tmp = V^H matrix` as one partial per row task, then
+/// the row-split form of the block apply: `tmp = V^H matrix` as one partial per row task, then
 /// the partials summed and solved against the factor over `tmp`'s columns, then
 /// `matrix -= V tmp` by the same row tasks. Every element of `V` (including the unit-triangular
 /// top `N` rows) is read by one task in each of the two products, so the basis traffic does not
@@ -1238,44 +1343,102 @@ fn apply_row_split<T: ComplexField>(
 	split_width: usize,
 	par: Par,
 ) {
+	apply_block_split(
+		essentials_top,
+		essentials_bot,
+		householder_factor,
+		conj_lhs,
+		forward,
+		row_major_tmp,
+		tmp,
+		matrix,
+		n_tasks,
+		1,
+		split_width,
+		par,
+	);
+}
+/// the two-dimensional form of the row-split block apply: `row_blocks x col_blocks` tasks
+/// partition the target into row blocks and column blocks. Each task computes its
+/// `N x (K / c)` contribution to `V^H matrix` for one `(row block, column block)` pair into its
+/// own partial; the partials are summed over the row blocks and solved column by column; then
+/// each task updates its target block with `V_i tmp_j`. Every element of `V` is read once per
+/// column block in each product (`col_blocks` times per call), independent of the task count.
+///
+/// `tmp` is the `N x K` temporary (which may come from `temp_mat_uninit` and is initialized in
+/// full before being read), and `row_major_tmp` states its layout, which the partials share.
+/// They live in the calling thread's reusable panel, so a warm call allocates nothing.
+/// The caller guarantees `col_blocks <= K`, `row_blocks <= M`, and `M >= N`.
+/// With `col_blocks == 1` the products, reduction order and writes are those of the row split.
+#[cfg(all(feature = "rayon", feature = "std"))]
+#[allow(clippy::too_many_arguments)] // the kernel's operands, as its caller holds them
+fn apply_block_split<T: ComplexField>(
+	essentials_top: MatRef<'_, T>,
+	essentials_bot: MatRef<'_, T>,
+	householder_factor: MatRef<'_, T>,
+	conj_lhs: Conj,
+	forward: bool,
+	row_major_tmp: bool,
+	tmp: MatMut<'_, T>,
+	matrix: MatMut<'_, T>,
+	row_blocks: usize,
+	col_blocks: usize,
+	split_width: usize,
+	par: Par,
+) {
 	use crate::utils::thread::{
 		for_each_with_par, par_split_indices, with_width,
 	};
 	use rayon::prelude::*;
 	#[cfg(test)]
-	ROW_SPLITS.with(|count| count.set(count.get() + 1));
+	if col_blocks > 1 {
+		GRID_SPLITS.with(|count| count.set(count.get() + 1));
+	} else {
+		ROW_SPLITS.with(|count| count.set(count.get() + 1));
+	}
 	let mut tmp = tmp;
-	let mut matrix = matrix;
 	let m = matrix.nrows();
 	let n = tmp.nrows();
 	let k = tmp.ncols();
-	let (rows, cols) = if row_major_tmp { (k, n) } else { (n, k) };
-	let req = temp_mat_scratch::<T>(rows, cols * n_tasks);
+	let logical_tasks = row_blocks * col_blocks;
+	let block_cols = k.div_ceil(col_blocks);
+	let (rows, cols) = if row_major_tmp {
+		(block_cols, n)
+	} else {
+		(n, block_cols)
+	};
+	let req = temp_mat_scratch::<T>(rows, cols * logical_tasks);
 	crate::linalg::matmul::with_thread_panel(req, |mem| {
 		let stack = MemStack::new(mem);
 		let (mut partials, _) =
-			temp_mat_zeroed::<T, _, _>(rows, cols * n_tasks, stack);
+			temp_mat_zeroed::<T, _, _>(rows, cols * logical_tasks, stack);
 		let mut partials = partials.as_mat_mut();
 		with_width(par, split_width, |mut par| {
-			// `partial_i = V_i^H matrix_i`
+			// `partial_{i,j} = V_i^H matrix_{i,j}`
 			let source = matrix.rb();
 			for_each_with_par(
 				par.reborrow(),
-				n_tasks,
-				partials.rb_mut().par_col_partition_mut(n_tasks).enumerate(),
+				logical_tasks,
+				partials.rb_mut().par_col_partition_mut(logical_tasks).enumerate(),
 				|(index, part), mut inner| {
-					let (lo, len) = par_split_indices(m, index, n_tasks);
+					let row_index = index / col_blocks;
+					let col_index = index % col_blocks;
+					let (lo, len) = par_split_indices(m, row_index, row_blocks);
+					let (col_lo, col_len) =
+						par_split_indices(k, col_index, col_blocks);
 					let hi = lo + len;
 					let mut part = if row_major_tmp {
 						part.transpose_mut()
 					} else {
 						part
 					};
+					let mut out =
+						part.rb_mut().submatrix_mut(0, 0, n, col_len);
 					let conj = Conj::Yes.compose(conj_lhs);
-					let block = source.subrows(lo, len);
+					let block = source.submatrix(lo, col_lo, len, col_len);
 					if lo >= n {
 						matmul_with_conj(
-							part,
+							out,
 							Accum::Replace,
 							essentials_bot.subrows(lo - n, len).transpose(),
 							conj,
@@ -1291,7 +1454,7 @@ fn apply_row_split<T: ComplexField>(
 						let (top, bot) = block.split_at_row(top_len);
 						if lo > 0 {
 							matmul_with_conj(
-								part.rb_mut().subrows_mut(0, lo),
+								out.rb_mut().subrows_mut(0, lo),
 								Accum::Replace,
 								essentials_top
 									.submatrix(lo, 0, top_len, lo)
@@ -1304,7 +1467,7 @@ fn apply_row_split<T: ComplexField>(
 							);
 						}
 						triangular::matmul_with_conj(
-							part.rb_mut().subrows_mut(lo, top_len),
+							out.rb_mut().subrows_mut(lo, top_len),
 							BlockStructure::Rectangular,
 							Accum::Replace,
 							essentials_top
@@ -1321,7 +1484,7 @@ fn apply_row_split<T: ComplexField>(
 						// Rows `top_end..n` remain zero from `temp_mat_zeroed`.
 						if bot_len > 0 {
 							matmul_with_conj(
-								part,
+								out,
 								Accum::Add,
 								essentials_bot.subrows(0, bot_len).transpose(),
 								conj,
@@ -1334,25 +1497,48 @@ fn apply_row_split<T: ComplexField>(
 					}
 				},
 			);
-			// `tmp = T^-1 sum_i partial_i`, column by column
+			// `tmp = T^-1 sum_i partial_{i,j}`, column by column
 			let partials = partials.rb();
+			let reduce_tasks = Ord::min(logical_tasks, k).max(1);
 			for_each_with_par(
 				par.reborrow(),
-				n_tasks,
-				tmp.rb_mut().par_col_partition_mut(n_tasks).enumerate(),
+				reduce_tasks,
+				tmp.rb_mut().par_col_partition_mut(reduce_tasks).enumerate(),
 				|(index, mut out), inner| {
-					let (lo, _) = par_split_indices(k, index, n_tasks);
-					for j in 0..out.ncols() {
+					let (col_start, col_len) =
+						par_split_indices(k, index, reduce_tasks);
+					for j in 0..col_len {
+						let col = col_start + j;
+						let col_index = split_block_of(k, col_blocks, col);
+						let (block_col_lo, _) =
+							par_split_indices(k, col_index, col_blocks);
+						let local_col = col - block_col_lo;
 						for i in 0..n {
-							let (row, col) = if row_major_tmp {
-								(lo + j, i)
+							let mut sum = if row_major_tmp {
+								partials[(local_col, col_index * n + i)].clone()
 							} else {
-								(i, lo + j)
+								partials[(
+									i,
+									col_index * block_cols + local_col,
+								)]
+								.clone()
 							};
-							let mut sum = partials[(row, col)].clone();
-							for task in 1..n_tasks {
-								sum +=
-									partials[(row, task * cols + col)].clone();
+							for task in 1..row_blocks {
+								let partial_index =
+									task * col_blocks + col_index;
+								sum += if row_major_tmp {
+									partials[(
+										local_col,
+										partial_index * n + i,
+									)]
+									.clone()
+								} else {
+									partials[(
+										i,
+										partial_index * block_cols + local_col,
+									)]
+									.clone()
+								};
 							}
 							if const { core::mem::needs_drop::<T>() } {
 								out[(i, j)] = sum;
@@ -1387,15 +1573,40 @@ fn apply_row_split<T: ComplexField>(
 					}
 				},
 			);
-			// `matrix_i -= V_i tmp`
+			// `matrix_{i,j} -= V_i tmp_j`
 			let tmp = tmp.rb();
+			let row_stride = matrix.row_stride();
+			let col_stride = matrix.col_stride();
+			let matrix_ptr = crate::utils::thread::Ptr(matrix.as_ptr_mut());
+			let matrix_ptr = &matrix_ptr;
 			for_each_with_par(
 				par,
-				n_tasks,
-				matrix.rb_mut().par_row_partition_mut(n_tasks).enumerate(),
-				|(index, block), mut inner| {
-					let (lo, len) = par_split_indices(m, index, n_tasks);
+				logical_tasks,
+				(0..logical_tasks).into_par_iter(),
+				|index, mut inner| {
+					let row_index = index / col_blocks;
+					let col_index = index % col_blocks;
+					let (lo, len) = par_split_indices(m, row_index, row_blocks);
+					let (col_lo, col_len) =
+						par_split_indices(k, col_index, col_blocks);
 					let hi = lo + len;
+					// SAFETY: each logical task `index` owns the disjoint target
+					// block `[lo, hi) x [col_lo, col_lo + col_len)`; the blocks
+					// partition the matrix, no other task or later read touches
+					// it, and the strides are the matrix's.
+					let block = unsafe {
+						MatMut::from_raw_parts_mut(
+							matrix_ptr.0.offset(
+								lo as isize * row_stride
+									+ col_lo as isize * col_stride,
+							),
+							len,
+							col_len,
+							row_stride,
+							col_stride,
+						)
+					};
+					let tmp_col = tmp.submatrix(0, col_lo, n, col_len);
 					let conj = Conj::No.compose(conj_lhs);
 					if lo >= n {
 						matmul_with_conj(
@@ -1403,7 +1614,7 @@ fn apply_row_split<T: ComplexField>(
 							Accum::Add,
 							essentials_bot.subrows(lo - n, len),
 							conj,
-							tmp,
+							tmp_col,
 							Conj::No,
 							-one::<T>(),
 							inner,
@@ -1420,7 +1631,7 @@ fn apply_row_split<T: ComplexField>(
 							essentials_top.submatrix(lo, lo, top_len, top_len),
 							BlockStructure::UnitTriangularLower,
 							conj,
-							tmp.subrows(lo, top_len),
+							tmp_col.subrows(lo, top_len),
 							BlockStructure::Rectangular,
 							Conj::No,
 							-one::<T>(),
@@ -1432,7 +1643,7 @@ fn apply_row_split<T: ComplexField>(
 								Accum::Add,
 								essentials_top.submatrix(lo, 0, top_len, lo),
 								conj,
-								tmp.subrows(0, lo),
+								tmp_col.subrows(0, lo),
 								Conj::No,
 								-one::<T>(),
 								inner.reborrow(),
@@ -1444,7 +1655,7 @@ fn apply_row_split<T: ComplexField>(
 								Accum::Add,
 								essentials_bot.subrows(0, bot_len),
 								conj,
-								tmp,
+								tmp_col,
 								Conj::No,
 								-one::<T>(),
 								inner,
@@ -2777,6 +2988,170 @@ mod gate_tests {
 			check_direct::<c64>(4032, 64, 192, 64, par, |x| {
 				c64::new(x, 0.5 - x * x)
 			});
+		});
+	}
+
+	/// The two-dimensional split's shape helper bounds the basis reads per call by the
+	/// shape's column blocks, independent of the task count, and per-task basis reads do not
+	/// grow with the task count (tensor4all/colmat-rs#40).
+	#[test]
+	#[cfg(feature = "std")]
+	fn grid_split_bounds_basis_reads_by_shape() {
+		// Deep targets keep the row split: one column block.
+		assert_eq!(split_column_blocks(4096, 256), 1);
+		assert_eq!(split_column_blocks(512, 64), 1);
+		assert_eq!(grid_split_shape(4096, 256, 64), None);
+		// A target twice as wide as it is deep needs two column blocks so each block
+		// satisfies the row split's four-rows-per-column depth condition.
+		assert_eq!(split_column_blocks(512, 256), 2);
+		assert_eq!(split_column_blocks(1024, 1024), 4);
+		assert_eq!(grid_split_shape(512, 256, 2), None);
+		assert_eq!(grid_split_shape(512, 256, 4), Some((2, 2)));
+		assert_eq!(grid_split_shape(512, 256, 8), Some((4, 2)));
+
+		let v_bytes = 512usize * 256 * core::mem::size_of::<f64>();
+		let reads = |tasks: usize| -> usize {
+			match grid_split_shape(512, 256, tasks) {
+				Some((_rows, cols)) => 2 * cols * v_bytes,
+				None => 2 * tasks * v_bytes,
+			}
+		};
+		let baseline = reads(2);
+		assert_eq!(baseline, 4 * v_bytes);
+		for tasks in [2usize, 3, 4, 8, 16, 32, 64] {
+			assert_eq!(reads(tasks), baseline, "tasks {tasks}");
+		}
+		let per_task = |tasks: usize| -> usize {
+			match grid_split_shape(512, 256, tasks) {
+				Some((rows, _cols)) => 2 * v_bytes / rows,
+				None => 2 * v_bytes,
+			}
+		};
+		let mut previous = usize::MAX;
+		for tasks in [2usize, 3, 4, 8, 16, 32, 64] {
+			let current = per_task(tasks);
+			core::assert!(
+				current <= previous,
+				"per-task V bytes grew at {tasks} tasks: {current} > {previous}"
+			);
+			previous = current;
+		}
+		// A wider target splits into more column blocks from its shape; the cap stays
+		// independent of the task count.
+		assert_eq!(split_column_blocks(512, 1024), 8);
+		let wide = |tasks: usize| -> usize {
+			match grid_split_shape(512, 1024, tasks) {
+				Some((rows, cols)) => {
+					assert_eq!(rows, tasks.div_ceil(cols));
+					2 * cols * v_bytes
+				},
+				None => 2 * tasks * v_bytes,
+			}
+		};
+		assert_eq!(wide(16), 2 * 8 * v_bytes);
+		assert_eq!(wide(32), 2 * 8 * v_bytes);
+		assert_eq!(wide(64), 2 * 8 * v_bytes);
+	}
+
+	/// The two-dimensional split agrees with `Par::Seq` in both directions, both
+	/// conjugations, both operand layouts and the row-major temporary, and the route
+	/// counter shows it was taken (tensor4all/colmat-rs#40).
+	#[test]
+	#[cfg(all(feature = "rayon", feature = "std"))]
+	fn block_apply_grid_split_agrees_with_serial() {
+		fn check<T: ComplexField<Real = f64>>(
+			mut par: Par<'_>,
+			mixed: impl Fn(f64) -> T,
+		) {
+			type Apply<T> = fn(
+				MatRef<'_, T>,
+				MatRef<'_, T>,
+				Conj,
+				MatMut<'_, T>,
+				Par,
+				&mut MemStack,
+			);
+			let applies: [Apply<T>; 3] = [
+				apply_block_householder_on_the_left_in_place_with_conj::<T>,
+				apply_block_householder_transpose_on_the_left_in_place_with_conj::<T>,
+				apply_block_householder_transpose_on_the_left_in_place_with_conj_row_major_tmp::<T>,
+			];
+			let fill = |rows: usize, cols: usize, seed: usize| {
+				Mat::<T>::from_fn(rows, cols, |i, j| {
+					let h = (i * 7919 + j * 104729 + seed * 977) % 1000;
+					mixed(h as f64 / 500.0 - 1.0)
+				})
+			};
+			let (m, n, k) = (512usize, 256usize, 256usize);
+			assert_eq!(super::grid_split_shape(m, k, 4), Some((2, 2)));
+			let basis = fill(m, n, 1);
+			let mut factor = fill(n, n, 2);
+			for i in 0..n {
+				factor[(i, i)] = from_f64::<T>(100.0);
+			}
+			let target = fill(m, k, 3);
+			let basis_t = basis.transpose().to_owned();
+			let target_t = target.transpose().to_owned();
+			let mut mem = dyn_stack::MemBuffer::new(
+				temp_mat_scratch::<T>(n, k).or(temp_mat_scratch::<T>(k, n)),
+			);
+			for (which, apply) in applies.iter().enumerate() {
+				for conj in [Conj::No, Conj::Yes] {
+					for row_major in [false, true] {
+						let v = if row_major {
+							basis_t.as_ref().transpose()
+						} else {
+							basis.as_ref()
+						};
+						let mut run = |par: Par| {
+							let mut out = if row_major {
+								target_t.clone()
+							} else {
+								target.clone()
+							};
+							let view = if row_major {
+								out.as_mut().transpose_mut()
+							} else {
+								out.as_mut()
+							};
+							apply(
+								v,
+								factor.as_ref(),
+								conj,
+								view,
+								par,
+								MemStack::new(&mut mem),
+							);
+							if row_major {
+								out.transpose().to_owned()
+							} else {
+								out
+							}
+						};
+						let seq = run(Par::Seq);
+						let before_grid =
+							GRID_SPLITS.with(|count| count.get());
+						let before_row =
+							ROW_SPLITS.with(|count| count.get());
+						let split = run(par.reborrow());
+						assert_eq!(
+							GRID_SPLITS.with(|count| count.get()),
+							before_grid + 1,
+							"no grid split for ({m}, {n}, {k}): entry {which}, conj {conj:?}, row major {row_major}"
+						);
+						assert_eq!(
+							ROW_SPLITS.with(|count| count.get()),
+							before_row,
+							"row split used for ({m}, {n}, {k}): entry {which}, row major {row_major}"
+						);
+						close(seq.as_ref(), split.as_ref());
+					}
+				}
+			}
+		}
+		crate::team::with_team(4, |mut par| {
+			check::<f64>(par.reborrow(), |x| x);
+			check::<c64>(par, |x| c64::new(x, 0.5 - x * x));
 		});
 	}
 

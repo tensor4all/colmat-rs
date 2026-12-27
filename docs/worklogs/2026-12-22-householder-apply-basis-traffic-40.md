@@ -32,6 +32,22 @@
 - **Rejected: no column split, team GEMM inside each product** (the GEMM shares its packed operand).
   On the issue's grid at 8T it gained up to 22% on `4096x256` and lost up to 15% on `c64` row-major
   `4096x64`, short of the row split in most cells.
+- **Two-dimensional split for wide and square targets (2026-12-27).** For `M < 4K` the row split's
+  partials cost more than the column split's repeated reads of `V`, so the row split does not
+  cover those shapes. When the basis is at least 1 MiB, the existing three-section cost gate pays,
+  and the task count exceeds the shape's column blocks `c`, the target is split into `r x c`
+  row/column blocks. `c` is the smallest number of blocks whose width is at most `M / 4` (the row
+  split's own four-rows-per-column depth floor), capped at `K`; `r = ceil(n_tasks / c)`. Each task
+  computes its `N x (K / c)` partial for one row block and column block, the partials are summed
+  over the row blocks and solved column by column, and each task updates its target block. Every
+  element of `V` is read once per column block in each product, so `V` reads per call are bounded
+  by `c` times the basis size, independent of the task count; per-task `V` reads do not grow with
+  the task count. At most `c` tasks keep the column split (where `c` covers the task count), and
+  bases under 1 MiB stay on the column split because they remain cache-resident. The dispatch and
+  cost model are the existing `cost::par_width_time_upto` and team tokens; no per-host constant
+  was added. Rejected: packing `V` once into a plain contiguous shared buffer, which changes
+  layout but leaves every column task reading the whole buffer; and a packed-panel GEMM API across
+  `t4a-private-gemm-x86`/`t4a-gemm`, which is out of scope here.
 
 ## Verification conclusions and constraints
 
@@ -49,10 +65,18 @@
   the partials zero-init fix). Neither is a campaign measurement: the boost-off Evo regression gate,
   the 64-core scaling curve, the OpenBLAS comparison and the `householder_apply` / tall `qr` /
   `svd` guard cells remain unverified.
+- `linalg::householder::gate_tests::grid_split_bounds_basis_reads_by_shape` checks the schedule
+  helper's column blocks and that `V` bytes read per call are bounded by the shape's column blocks
+  (constant across task counts for a two-block shape) and per-task `V` bytes do not grow with the
+  task count. `block_apply_grid_split_agrees_with_serial` checks the two-dimensional route against
+  `Par::Seq` in both directions, both conjugations, both operand layouts and the row-major
+  temporary on a four-thread team, and asserts the route counter was taken.
 - The basis traffic is computed from the schedule, not read from hardware counters.
-- **What remains.** Targets with fewer than four rows per column, and bases under 1 MiB, still use
-  the column split, so their `V` traffic still grows with the task count. A 2-D split would be the
-  candidate there; unmeasured.
+- **What remains.** Bases under 1 MiB still use the column split (they remain cache-resident),
+  and wide/square targets at or below their shape's `c` tasks keep the column split. The
+  two-dimensional split's speed on a quiet host, the 64-core scaling curve, the OpenBLAS comparison
+  and the `householder_apply` / tall `qr` / `svd` guard cells remain unverified; no timing is
+  claimed.
 - **Forcing the row split on those shapes did not pay on an Apple M5 Max** (6 + 12 cores, loaded
   host, a scan and not a paired campaign comparison). This was a forced-route comparison over 20
   cells, and the route the default dispatch takes at each width was not recorded. 16 cells are on
