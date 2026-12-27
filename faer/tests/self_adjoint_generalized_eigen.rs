@@ -154,6 +154,42 @@ macro_rules! suite {
 				}
 			}
 
+			/// the same pair with the strict upper triangles poisoned, so only the
+			/// lower triangles may be read
+			fn lower_only(
+				a: &Mat<$scalar>,
+				b: &Mat<$scalar>,
+			) -> (Mat<$scalar>, Mat<$scalar>) {
+				let (mut lower_a, mut lower_b) = (a.clone(), b.clone());
+				for j in 0..a.nrows() {
+					for i in 0..j {
+						lower_a[(i, j)] = make(7.0, 3.0);
+						lower_b[(i, j)] = make(-4.0, 2.0);
+					}
+				}
+				(lower_a, lower_b)
+			}
+
+			/// compare the values-only spectrum with the eigenvector path
+			fn check_values(
+				eig: &SelfAdjointGeneralizedEigen<$scalar>,
+				values: &[<$scalar as ComplexField>::Real],
+				n: usize,
+			) {
+				assert_eq!(values.len(), n);
+				let vmax = eig
+					.values()
+					.iter()
+					.fold(0.0f64, |m, v| m.max(real(v.clone()).abs()));
+				for (x, y) in eig.values().iter().zip(values.iter()) {
+					let (x, y) = (real(x.clone()), real(y.clone()));
+					assert!(
+						(x - y).abs() <= 4.0 * n as f64 * f64::EPSILON * vmax,
+						"n = {n}: {x:?} vs {y:?}"
+					);
+				}
+			}
+
 			/// check the residual and B-orthonormality of one solve at size `n`
 			fn check_solve(
 				a: MatRef<'_, $scalar>,
@@ -188,13 +224,18 @@ macro_rules! suite {
 			fn reduction_threshold_one_thread() {
 				for n in [383, 384] {
 					let (a, b) = pair(n);
-					let eig =
-						a.self_adjoint_generalized_eigen(&b, Par::Seq).unwrap();
-					check_solve(a.as_ref(), b.as_ref(), &eig, n, 1);
-					let values = a
-						.self_adjoint_generalized_eigenvalues(&b, Par::Seq)
+					let (lower_a, lower_b) = lower_only(&a, &b);
+					let eig = lower_a
+						.self_adjoint_generalized_eigen(&lower_b, Par::Seq)
 						.unwrap();
-					assert_eq!(values.len(), n);
+					check_solve(a.as_ref(), b.as_ref(), &eig, n, 1);
+					let values = lower_a
+						.self_adjoint_generalized_eigenvalues(
+							&lower_b,
+							Par::Seq,
+						)
+						.unwrap();
+					check_values(&eig, &values, n);
 				}
 			}
 
@@ -205,17 +246,21 @@ macro_rules! suite {
 				colmat::team::with_team(4, |mut par| {
 					for n in [511, 512] {
 						let (a, b) = pair(n);
-						let eig = a
-							.self_adjoint_generalized_eigen(&b, par.reborrow())
-							.unwrap();
-						check_solve(a.as_ref(), b.as_ref(), &eig, n, 4);
-						let values = a
-							.self_adjoint_generalized_eigenvalues(
-								&b,
+						let (lower_a, lower_b) = lower_only(&a, &b);
+						let eig = lower_a
+							.self_adjoint_generalized_eigen(
+								&lower_b,
 								par.reborrow(),
 							)
 							.unwrap();
-						assert_eq!(values.len(), n);
+						check_solve(a.as_ref(), b.as_ref(), &eig, n, 4);
+						let values = lower_a
+							.self_adjoint_generalized_eigenvalues(
+								&lower_b,
+								par.reborrow(),
+							)
+							.unwrap();
+						check_values(&eig, &values, n);
 					}
 				});
 			}
@@ -227,17 +272,21 @@ macro_rules! suite {
 				colmat::team::with_team(8, |mut par| {
 					for n in [1023, 1024] {
 						let (a, b) = pair(n);
-						let eig = a
-							.self_adjoint_generalized_eigen(&b, par.reborrow())
-							.unwrap();
-						check_solve(a.as_ref(), b.as_ref(), &eig, n, 8);
-						let values = a
-							.self_adjoint_generalized_eigenvalues(
-								&b,
+						let (lower_a, lower_b) = lower_only(&a, &b);
+						let eig = lower_a
+							.self_adjoint_generalized_eigen(
+								&lower_b,
 								par.reborrow(),
 							)
 							.unwrap();
-						assert_eq!(values.len(), n);
+						check_solve(a.as_ref(), b.as_ref(), &eig, n, 8);
+						let values = lower_a
+							.self_adjoint_generalized_eigenvalues(
+								&lower_b,
+								par.reborrow(),
+							)
+							.unwrap();
+						check_values(&eig, &values, n);
 					}
 				});
 			}

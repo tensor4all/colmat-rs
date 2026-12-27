@@ -665,7 +665,7 @@ const GEVD_IN_PLACE_MIN_N_5T_AND_UP: usize = 1024;
 /// more than four from n = 1024. Two and sixteen threads were not measured.
 fn self_adjoint_gevd_in_place_threshold(nthreads: usize) -> usize {
 	match nthreads {
-		0 | 1 => GEVD_IN_PLACE_MIN_N_1T,
+		1 => GEVD_IN_PLACE_MIN_N_1T,
 		2..=4 => GEVD_IN_PLACE_MIN_N_2_TO_4T,
 		_ => GEVD_IN_PLACE_MIN_N_5T_AND_UP,
 	}
@@ -724,10 +724,8 @@ mod gevd_reduce_tests {
 
 	#[test]
 	fn in_place_reduction_boundaries_by_thread_count() {
-		for nthreads in [0, 1] {
-			assert!(!self_adjoint_gevd_uses_in_place(383, nthreads));
-			assert!(self_adjoint_gevd_uses_in_place(384, nthreads));
-		}
+		assert!(!self_adjoint_gevd_uses_in_place(383, 1));
+		assert!(self_adjoint_gevd_uses_in_place(384, 1));
 		for nthreads in [2, 3, 4] {
 			assert!(!self_adjoint_gevd_uses_in_place(511, nthreads));
 			assert!(self_adjoint_gevd_uses_in_place(512, nthreads));
