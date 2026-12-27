@@ -8,7 +8,8 @@
 //!
 //! Grid: `k, n` in 2..=4, 11 heights, f64 and c64, one thread, `alpha = 1`, destination
 //! overwritten. A block is one `(pass, dtype, k, n)`. The 1-minute load average is read before
-//! every block and must be below 2: the harness waits for it, and exits with status 3 when the
+//! every block and must be below 4 (owner decision of 2026-12-27 for this measurement; the earlier
+//! rule was below 2): the harness waits for it, and exits with status 3 when the
 //! wait budget is used up. Each cell is the best of 7 timed loops per kernel, the kernels taking
 //! turns loop by loop.
 //!
@@ -25,7 +26,7 @@ const HEIGHTS: [usize; 11] =
 	[64, 128, 256, 512, 682, 683, 1024, 1025, 1638, 2048, 4096];
 const LOOPS: usize = 7;
 const LOOP_SECONDS: f64 = 0.01;
-const MAX_LOAD: f64 = 2.0;
+const MAX_LOAD: f64 = 4.0;
 
 trait Elem: ComplexField + Copy + 'static {
 	const NAME: &'static str;
