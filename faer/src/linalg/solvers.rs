@@ -640,6 +640,41 @@ impl<
 		imp(self.rb().canonical(), par)
 	}
 }
+/// minimum `n` for the in-place reduction on one thread
+const GEVD_IN_PLACE_MIN_N_1T: usize = 384;
+/// minimum `n` for the in-place reduction on two to four threads
+const GEVD_IN_PLACE_MIN_N_2_TO_4T: usize = 512;
+/// minimum `n` for the in-place reduction on more than four threads
+const GEVD_IN_PLACE_MIN_N_5T_AND_UP: usize = 1024;
+
+/// `n` threshold for the in-place self-adjoint reduction on `nthreads`
+///
+/// Chosen by the maintainer in tensor4all/colmat-rs#464 from
+/// tensor4all/colmat-benchmark#396, #400 and #410 (EVO-X2, width 64, new over
+/// old whole solve, two runs per cell):
+///
+/// | n | 1T | 4T | 8T |
+/// |---:|---:|---:|---:|
+/// | 256 | 0.96 to 1.01 | 1.10 to 1.13 | 1.15 to 1.16 |
+/// | 384 | **0.93 to 0.97** | 1.05 to 1.07 | 1.11 to 1.12 |
+/// | 512 | 0.89 to 0.91 | **0.96 to 0.98** | 0.97 to 1.03 |
+/// | 768 | 0.91 to 0.92 | 0.95 to 0.99 | 0.98 to 1.02 |
+/// | 1024 | 0.89 to 0.90 | 0.91 to 0.93 | **0.92 to 0.95** |
+///
+/// One thread takes the new path from n = 384, two to four from n = 512, and
+/// more than four from n = 1024. Two and sixteen threads were not measured.
+fn self_adjoint_gevd_in_place_threshold(nthreads: usize) -> usize {
+	match nthreads {
+		0 | 1 => GEVD_IN_PLACE_MIN_N_1T,
+		2..=4 => GEVD_IN_PLACE_MIN_N_2_TO_4T,
+		_ => GEVD_IN_PLACE_MIN_N_5T_AND_UP,
+	}
+}
+
+fn self_adjoint_gevd_uses_in_place(n: usize, nthreads: usize) -> bool {
+	n >= self_adjoint_gevd_in_place_threshold(nthreads)
+}
+
 #[allow(clippy::type_complexity)] // faer signature shape, kept explicit to match upstream
 /// factors $B = L L^H$ and returns $(L, L^{-1} A L^{-H})$
 #[track_caller]
@@ -654,19 +689,62 @@ fn self_adjoint_gevd_reduce<C: Conjugate>(
 		.map_err(|_| SelfAdjointGevdError::NonPositiveDefinite)?;
 	let mut c = Mat::zeros(n, n);
 	c.copy_from_triangular_lower(a);
-	for j in 0..n {
-		for i in 0..j {
-			c[(i, j)] = c[(j, i)].conj();
+	if self_adjoint_gevd_uses_in_place(n, par.degree()) {
+		let mut mem = MemBuffer::new(
+			linalg::gevd::self_adjoint_to_standard_in_place_scratch::<
+				C::Canonical,
+			>(n, par.shape()),
+		);
+		linalg::gevd::self_adjoint_to_standard_in_place(
+			c.as_mut(),
+			l.L(),
+			par,
+			MemStack::new(&mut mem),
+		);
+	} else {
+		for j in 0..n {
+			for i in 0..j {
+				c[(i, j)] = c[(j, i)].conj();
+			}
 		}
+		l.L()
+			.solve_lower_triangular_in_place(&mut c, par.reborrow());
+		// the right solve becomes a left solve on the transposed matrix, and the
+		// conjugation is what turns the stored transpose back into $C$
+		l.L()
+			.conjugate()
+			.solve_lower_triangular_in_place(c.as_mut().transpose_mut(), par);
 	}
-	l.L()
-		.solve_lower_triangular_in_place(&mut c, par.reborrow());
-	// the right solve becomes a left solve on the transposed matrix, and the
-	// conjugation is what turns the stored transpose back into $C$
-	l.L()
-		.conjugate()
-		.solve_lower_triangular_in_place(c.as_mut().transpose_mut(), par);
 	Ok((l, c))
+}
+
+#[cfg(test)]
+mod gevd_reduce_tests {
+	use super::*;
+
+	#[test]
+	fn in_place_reduction_boundaries_by_thread_count() {
+		for nthreads in [0, 1] {
+			assert!(!self_adjoint_gevd_uses_in_place(383, nthreads));
+			assert!(self_adjoint_gevd_uses_in_place(384, nthreads));
+		}
+		for nthreads in [2, 3, 4] {
+			assert!(!self_adjoint_gevd_uses_in_place(511, nthreads));
+			assert!(self_adjoint_gevd_uses_in_place(512, nthreads));
+		}
+		for nthreads in [5, 8, 16, 64] {
+			assert!(!self_adjoint_gevd_uses_in_place(1023, nthreads));
+			assert!(self_adjoint_gevd_uses_in_place(1024, nthreads));
+		}
+		// the class boundaries at a fixed n
+		assert!(self_adjoint_gevd_uses_in_place(384, 1));
+		assert!(!self_adjoint_gevd_uses_in_place(384, 2));
+		assert!(self_adjoint_gevd_uses_in_place(512, 4));
+		assert!(!self_adjoint_gevd_uses_in_place(512, 5));
+		assert!(self_adjoint_gevd_uses_in_place(1023, 4));
+		assert!(!self_adjoint_gevd_uses_in_place(1023, 5));
+		assert!(self_adjoint_gevd_uses_in_place(1024, 5));
+	}
 }
 impl<C: Conjugate> MatRef<'_, C> {
 	#[track_caller]

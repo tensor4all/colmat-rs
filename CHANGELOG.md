@@ -4,6 +4,12 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Performance
 
+- `self_adjoint_generalized_eigen` and `self_adjoint_generalized_eigenvalues` now use the
+  in-place reduction above a size threshold that depends on the thread count: one thread from
+  n = 384, two to four threads from n = 512, and more than four threads from n = 1024, keeping
+  the previous two-solve reduction below it (#464). No API change; above the threshold results
+  differ from the previous release by rounding. The thresholds come from the EVO-X2 rows in
+  tensor4all/colmat-benchmark#396/#400/#410.
 - Reverted #496, the direct column-split route and width cap for a single Householder reflector;
   closes #497, whose overflow edge case is guarded again by the row-split check that #496 had
   bypassed. Measured against its parent on evo2 (4096x256, two runs per cell), no guard got faster,

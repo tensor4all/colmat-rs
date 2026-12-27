@@ -154,6 +154,94 @@ macro_rules! suite {
 				}
 			}
 
+			/// check the residual and B-orthonormality of one solve at size `n`
+			fn check_solve(
+				a: MatRef<'_, $scalar>,
+				b: MatRef<'_, $scalar>,
+				eig: &SelfAdjointGeneralizedEigen<$scalar>,
+				n: usize,
+				width: usize,
+			) {
+				let residual = residual(a, b, eig);
+				let u = eig.U();
+				let gram = &u.adjoint() * (b * u);
+				let orthogonality = (&gram - Mat::<$scalar>::identity(n, n))
+					.norm_l2()
+					/ (n as f64).sqrt();
+				eprintln!(
+					"{} n={n} width={width}: residual={residual:e}, \
+					 B-orthogonality={orthogonality:e}",
+					stringify!($scalar)
+				);
+				assert!(
+					residual < 1e-11,
+					"n={n} width={width}: residual {residual:e}"
+				);
+				assert!(
+					orthogonality < 1e-11,
+					"n={n} width={width}: B-orthogonality {orthogonality:e}"
+				);
+			}
+
+			/// both sides of the one-thread threshold
+			#[test]
+			fn reduction_threshold_one_thread() {
+				for n in [383, 384] {
+					let (a, b) = pair(n);
+					let eig =
+						a.self_adjoint_generalized_eigen(&b, Par::Seq).unwrap();
+					check_solve(a.as_ref(), b.as_ref(), &eig, n, 1);
+					let values = a
+						.self_adjoint_generalized_eigenvalues(&b, Par::Seq)
+						.unwrap();
+					assert_eq!(values.len(), n);
+				}
+			}
+
+			/// both sides of the two-to-four-thread threshold
+			#[cfg(feature = "threadteam")]
+			#[test]
+			fn reduction_threshold_four_threads() {
+				colmat::team::with_team(4, |mut par| {
+					for n in [511, 512] {
+						let (a, b) = pair(n);
+						let eig = a
+							.self_adjoint_generalized_eigen(&b, par.reborrow())
+							.unwrap();
+						check_solve(a.as_ref(), b.as_ref(), &eig, n, 4);
+						let values = a
+							.self_adjoint_generalized_eigenvalues(
+								&b,
+								par.reborrow(),
+							)
+							.unwrap();
+						assert_eq!(values.len(), n);
+					}
+				});
+			}
+
+			/// both sides of the more-than-four-thread threshold
+			#[cfg(feature = "threadteam")]
+			#[test]
+			fn reduction_threshold_eight_threads() {
+				colmat::team::with_team(8, |mut par| {
+					for n in [1023, 1024] {
+						let (a, b) = pair(n);
+						let eig = a
+							.self_adjoint_generalized_eigen(&b, par.reborrow())
+							.unwrap();
+						check_solve(a.as_ref(), b.as_ref(), &eig, n, 8);
+						let values = a
+							.self_adjoint_generalized_eigenvalues(
+								&b,
+								par.reborrow(),
+							)
+							.unwrap();
+						assert_eq!(values.len(), n);
+					}
+				});
+			}
+
 			#[test]
 			fn non_positive_definite_is_an_error() {
 				let a = Mat::<$scalar>::identity(4, 4);

@@ -58,14 +58,21 @@ upstream `faer`.
   The internal eigensolver keeps its existing dispatch and fallback
   behavior. [Issue #461](https://github.com/tensor4all/colmat-rs/issues/461).
 
-## Pending: in-place reduction of a self-adjoint definite pair (#462)
+## Pending: in-place reduction of a self-adjoint definite pair (#462, #464)
 
-- **EXPERIMENT (not measured)**: `linalg::gevd::self_adjoint_to_standard_in_place` and its scratch
-  query port LAPACK `?sygst` / `?hegst` (`itype = 1`, lower): `L^-1 A L^-H` in place on one triangle,
-  for distributed generalized eigensolvers
-  ([#462](https://github.com/tensor4all/colmat-rs/issues/462)). `self_adjoint_generalized_eigen` and
-  `..._eigenvalues` keep the two-solve reduction; replacing it waits for a measurement. No speed
-  claim. [Record](docs/worklogs/2026-12-23-sygst-462.md).
+- **EXPERIMENT (not measured here)**: `linalg::gevd::self_adjoint_to_standard_in_place` and its
+  scratch query port LAPACK `?sygst` / `?hegst` (`itype = 1`, lower): `L^-1 A L^-H` in place on one
+  triangle, for distributed generalized eigensolvers
+  ([#462](https://github.com/tensor4all/colmat-rs/issues/462)).
+  [Record](docs/worklogs/2026-12-23-sygst-462.md).
+- **EXPERIMENT (route decision from recorded EVO-X2 rows; no new measurement here)**:
+  `self_adjoint_gevd_reduce` uses the in-place reduction for `n` at or above 384 on one thread,
+  512 on two to four threads, and 1024 on more than four threads, keeping the two-solve reduction
+  below. The thresholds are documented in `faer/src/linalg/solvers.rs` with the table from
+  tensor4all/colmat-benchmark#396, #400 and #410 (new over old whole solve, width 64, two runs per
+  cell). Results differ above the threshold by rounding. No public API change
+  ([#464](https://github.com/tensor4all/colmat-rs/issues/464)).
+  [Record](docs/worklogs/2026-12-27-gevd-reduce-switch-464.md).
 
 ## Pending: full-width cost gates and parallel partial reductions (#44, #43)
 
