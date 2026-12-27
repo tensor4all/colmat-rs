@@ -1245,23 +1245,22 @@ fn should_split_rows<T: ComplexField>(
 }
 /// The number of target column blocks of the two-dimensional split for an `m x k` target: one
 /// for a deep target (`m >= ROW_SPLIT_MIN_DEPTH * k`, the row split), otherwise the smallest
-/// number of blocks whose width is at most `m / ROW_SPLIT_MIN_DEPTH`, capped at `k`. Each block
-/// therefore satisfies the row split's depth condition on its own, and `V` is read once per
-/// column block in each product whatever the task count.
+/// number of blocks whose width is at most `(m / ROW_SPLIT_MIN_DEPTH).max(1)`, capped at `k`.
+/// Each block therefore satisfies the row split's depth condition on its own (one column per
+/// block when `m < ROW_SPLIT_MIN_DEPTH`), and `V` is read once per column block in each product
+/// whatever the task count.
 #[cfg(feature = "std")]
 fn split_column_blocks(m: usize, k: usize) -> usize {
 	if k <= 1 || m >= ROW_SPLIT_MIN_DEPTH.saturating_mul(k) {
 		return 1;
 	}
-	let c = k
-		.saturating_mul(ROW_SPLIT_MIN_DEPTH)
-		.div_ceil(m.max(1));
-	c.clamp(2, k)
+	let max_block_cols = (m / ROW_SPLIT_MIN_DEPTH).max(1);
+	k.div_ceil(max_block_cols).clamp(2, k)
 }
 /// The row and column block counts of the two-dimensional block apply for an `m x k` target
 /// with `tasks` tasks, or `None` when the column split is kept (a deep target, or at most one
 /// row block). With `(r, c)`, each task reads `m / r` rows of `V` in each product and the basis
-/// is read `c` times per call, independent of the task count.
+/// is read `c` times per product (`2 * c` times per call), independent of the task count.
 #[cfg(feature = "std")]
 fn grid_split_shape(m: usize, k: usize, tasks: usize) -> Option<(usize, usize)> {
 	let c = split_column_blocks(m, k);
@@ -1363,12 +1362,13 @@ fn apply_row_split<T: ComplexField>(
 /// `N x (K / c)` contribution to `V^H matrix` for one `(row block, column block)` pair into its
 /// own partial; the partials are summed over the row blocks and solved column by column; then
 /// each task updates its target block with `V_i tmp_j`. Every element of `V` is read once per
-/// column block in each product (`col_blocks` times per call), independent of the task count.
+/// column block in each product (`col_blocks` times per product, `2 * col_blocks` per call),
+/// independent of the task count.
 ///
 /// `tmp` is the `N x K` temporary (which may come from `temp_mat_uninit` and is initialized in
 /// full before being read), and `row_major_tmp` states its layout, which the partials share.
 /// They live in the calling thread's reusable panel, so a warm call allocates nothing.
-/// The caller guarantees `col_blocks <= K`, `row_blocks <= M`, and `M >= N`.
+/// Asserts `col_blocks <= K`, `row_blocks <= M`, both block counts are non-zero, and `M >= N`.
 /// With `col_blocks == 1` the products, reduction order and writes are those of the row split.
 #[cfg(all(feature = "rayon", feature = "std"))]
 #[allow(clippy::too_many_arguments)] // the kernel's operands, as its caller holds them
@@ -1400,6 +1400,11 @@ fn apply_block_split<T: ComplexField>(
 	let m = matrix.nrows();
 	let n = tmp.nrows();
 	let k = tmp.ncols();
+	assert!(row_blocks > 0);
+	assert!(col_blocks > 0);
+	assert!(col_blocks <= k);
+	assert!(row_blocks <= m);
+	assert!(m >= n);
 	let logical_tasks = row_blocks * col_blocks;
 	let block_cols = k.div_ceil(col_blocks);
 	let (rows, cols) = if row_major_tmp {
@@ -1507,51 +1512,82 @@ fn apply_block_split<T: ComplexField>(
 				|(index, mut out), inner| {
 					let (col_start, col_len) =
 						par_split_indices(k, index, reduce_tasks);
-					for j in 0..col_len {
-						let col = col_start + j;
-						let col_index = split_block_of(k, col_blocks, col);
-						let (block_col_lo, _) =
-							par_split_indices(k, col_index, col_blocks);
-						let local_col = col - block_col_lo;
-						for i in 0..n {
-							let mut sum = if row_major_tmp {
-								partials[(local_col, col_index * n + i)].clone()
-							} else {
-								partials[(
-									i,
-									col_index * block_cols + local_col,
-								)]
-								.clone()
-							};
-							for task in 1..row_blocks {
-								let partial_index =
-									task * col_blocks + col_index;
-								sum += if row_major_tmp {
-									partials[(
+					if row_major_tmp {
+						for j in 0..col_len {
+							let col = col_start + j;
+							let col_index =
+								split_block_of(k, col_blocks, col);
+							let (block_col_lo, _) =
+								par_split_indices(k, col_index, col_blocks);
+							let local_col = col - block_col_lo;
+							for i in 0..n {
+								let mut sum = partials
+									[(local_col, col_index * n + i)]
+									.clone();
+								for task in 1..row_blocks {
+									let partial_index =
+										task * col_blocks + col_index;
+									sum += partials[(
 										local_col,
 										partial_index * n + i,
 									)]
-									.clone()
+									.clone();
+								}
+								if const { core::mem::needs_drop::<T>() } {
+									out[(i, j)] = sum;
 								} else {
-									partials[(
-										i,
-										partial_index * block_cols + local_col,
-									)]
-									.clone()
-								};
+									// SAFETY: `i < n == out.nrows()`,
+									// `j < out.ncols()`, `out` is uniquely
+									// borrowed by this task, and
+									// `!needs_drop::<T>()`, so a raw write
+									// initializes `tmp` (`temp_mat_uninit`)
+									// without forming `&mut T` to
+									// uninitialized memory.
+									unsafe {
+										out.ptr_inbounds_at_mut(i, j)
+											.write(sum);
+									}
+								}
 							}
-							if const { core::mem::needs_drop::<T>() } {
-								out[(i, j)] = sum;
-							} else {
-								// SAFETY: `i < n == out.nrows()`,
-								// `j < out.ncols()`, `out` is uniquely
-								// borrowed by this task, and
-								// `!needs_drop::<T>()`, so a raw write
-								// initializes `tmp` (`temp_mat_uninit`)
-								// without forming `&mut T` to
-								// uninitialized memory.
-								unsafe {
-									out.ptr_inbounds_at_mut(i, j).write(sum);
+						}
+					} else {
+						for j in 0..col_len {
+							let col = col_start + j;
+							let col_index =
+								split_block_of(k, col_blocks, col);
+							let (block_col_lo, _) =
+								par_split_indices(k, col_index, col_blocks);
+							let local_col = col - block_col_lo;
+							for i in 0..n {
+								let mut sum = partials[(
+									i,
+									col_index * block_cols + local_col,
+								)]
+								.clone();
+								for task in 1..row_blocks {
+									let partial_index =
+										task * col_blocks + col_index;
+									sum += partials[(
+										i,
+										partial_index * block_cols
+											+ local_col,
+									)]
+									.clone();
+								}
+								if const { core::mem::needs_drop::<T>() } {
+									out[(i, j)] = sum;
+								} else {
+									// SAFETY: `i < n == out.nrows()`,
+									// `j < out.ncols()`, `out` is uniquely
+									// borrowed by this task, and
+									// `!needs_drop::<T>()`, so a raw write
+									// initializes `tmp` (`temp_mat_uninit`)
+									// without forming `&mut T` to
+									// uninitialized memory.
+									unsafe {
+										out.ptr_inbounds_at_mut(i, j)
+											.write(sum);
+									}
 								}
 							}
 						}
@@ -1590,10 +1626,11 @@ fn apply_block_split<T: ComplexField>(
 					let (col_lo, col_len) =
 						par_split_indices(k, col_index, col_blocks);
 					let hi = lo + len;
-					// SAFETY: each logical task `index` owns the disjoint target
-					// block `[lo, hi) x [col_lo, col_lo + col_len)`; the blocks
-					// partition the matrix, no other task or later read touches
-					// it, and the strides are the matrix's.
+					// SAFETY: the entry assertions guarantee `row_blocks <= m` and
+					// `col_blocks <= k`, so each logical task `index` owns the
+					// disjoint target block `[lo, hi) x [col_lo, col_lo + col_len)`;
+					// the blocks partition the matrix, no other task or later read
+					// touches it, and the strides are the matrix's.
 					let block = unsafe {
 						MatMut::from_raw_parts_mut(
 							matrix_ptr.0.offset(
@@ -3005,6 +3042,30 @@ mod gate_tests {
 		// satisfies the row split's four-rows-per-column depth condition.
 		assert_eq!(split_column_blocks(512, 256), 2);
 		assert_eq!(split_column_blocks(1024, 1024), 4);
+		// Rows that are not a multiple of four keep the width bound: with
+		// `floor(515 / 4) = 128`, four blocks would leave `ceil(515 / 4) = 129`
+		// columns, so five blocks are needed.
+		assert_eq!(split_column_blocks(515, 515), 5);
+		for (m, k) in [(6usize, 10usize), (515, 515), (511, 1023), (512, 256)] {
+			let c = split_column_blocks(m, k);
+			if m >= 4 * k || k <= 1 {
+				assert_eq!(c, 1);
+			} else {
+				let max_block_cols = (m / 4).max(1);
+				core::assert!(c >= 2 && c <= k);
+				core::assert!(
+					k.div_ceil(c) <= max_block_cols,
+					"({m}, {k}): c {c} leaves {} columns > {max_block_cols}",
+					k.div_ceil(c)
+				);
+				if c > 2 {
+					core::assert!(
+						k.div_ceil(c - 1) > max_block_cols,
+						"({m}, {k}): c {c} is not minimal"
+					);
+				}
+			}
+		}
 		assert_eq!(grid_split_shape(512, 256, 2), None);
 		assert_eq!(grid_split_shape(512, 256, 4), Some((2, 2)));
 		assert_eq!(grid_split_shape(512, 256, 8), Some((4, 2)));
@@ -3152,6 +3213,274 @@ mod gate_tests {
 		crate::team::with_team(4, |mut par| {
 			check::<f64>(par.reborrow(), |x| x);
 			check::<c64>(par, |x| c64::new(x, 0.5 - x * x));
+		});
+	}
+
+	/// The two-dimensional split's boundary branches: `split_block_of`'s remainder
+	/// partition, trailing partial column padding, reduction tasks crossing column-block
+	/// boundaries, `r * c > tasks`, interior and straddling top-triangle row blocks with
+	/// `m % r != 0` and `m == n`, and the gates that keep the column split
+	/// (tensor4all/colmat-rs#40).
+	#[test]
+	#[cfg(all(feature = "rayon", feature = "std"))]
+	fn block_apply_grid_split_boundaries_agree_with_serial() {
+		for (n, blocks) in [(10usize, 3usize), (67, 3), (260, 3), (515, 5), (8, 1)] {
+			for idx in 0..n {
+				let owner = super::split_block_of(n, blocks, idx);
+				let (lo, len) =
+					crate::utils::thread::par_split_indices(n, owner, blocks);
+				core::assert!(
+					idx >= lo && idx < lo + len,
+					"n {n}, blocks {blocks}, idx {idx}: owner {owner} span {lo}..{}",
+					lo + len
+				);
+			}
+		}
+
+		fn check_direct<T: ComplexField<Real = f64>>(
+			m: usize,
+			n: usize,
+			k: usize,
+			row_blocks: usize,
+			col_blocks: usize,
+			mut par: Par<'_>,
+			mixed: impl Fn(f64) -> T,
+		) {
+			let fill = |rows: usize, cols: usize, seed: usize| {
+				Mat::<T>::from_fn(rows, cols, |i, j| {
+					let h = (i * 7919 + j * 104729 + seed * 977) % 1000;
+					mixed(h as f64 / 500.0 - 1.0)
+				})
+			};
+			let basis = fill(m, n, 1);
+			let mut factor = fill(n, n, 2);
+			for i in 0..n {
+				factor[(i, i)] = from_f64::<T>(100.0);
+			}
+			let target = fill(m, k, 3);
+			let basis_t = basis.transpose().to_owned();
+			let target_t = target.transpose().to_owned();
+			let mut seq_mem = dyn_stack::MemBuffer::new(
+				temp_mat_scratch::<T>(n, k).or(temp_mat_scratch::<T>(k, n)),
+			);
+			let mut tmp_buf = dyn_stack::MemBuffer::new(
+				temp_mat_scratch::<T>(n, k).or(temp_mat_scratch::<T>(k, n)),
+			);
+			for (forward, row_major_tmp) in
+				[(false, false), (true, false), (true, true)]
+			{
+				for row_major in [false, true] {
+					let v = if row_major {
+						basis_t.as_ref().transpose()
+					} else {
+						basis.as_ref()
+					};
+					let mut seq_out = if row_major {
+						target_t.clone()
+					} else {
+						target.clone()
+					};
+					{
+						let view = if row_major {
+							seq_out.as_mut().transpose_mut()
+						} else {
+							seq_out.as_mut()
+						};
+						if !forward {
+							apply_block_householder_on_the_left_in_place_with_conj(
+								v,
+								factor.as_ref(),
+								Conj::No,
+								view,
+								Par::Seq,
+								MemStack::new(&mut seq_mem),
+							);
+						} else if !row_major_tmp {
+							apply_block_householder_transpose_on_the_left_in_place_with_conj(
+								v,
+								factor.as_ref(),
+								Conj::No,
+								view,
+								Par::Seq,
+								MemStack::new(&mut seq_mem),
+							);
+						} else {
+							apply_block_householder_transpose_on_the_left_in_place_with_conj_row_major_tmp(
+								v,
+								factor.as_ref(),
+								Conj::No,
+								view,
+								Par::Seq,
+								MemStack::new(&mut seq_mem),
+							);
+						}
+					}
+					let seq = if row_major {
+						seq_out.transpose().to_owned()
+					} else {
+						seq_out
+					};
+
+					let mut par_out = if row_major {
+						target_t.clone()
+					} else {
+						target.clone()
+					};
+					{
+						let view = if row_major {
+							par_out.as_mut().transpose_mut()
+						} else {
+							par_out.as_mut()
+						};
+						let (v_top, v_bot) = v.split_at_row(n);
+						let (tr, tc) =
+							if row_major_tmp { (k, n) } else { (n, k) };
+						let (mut tmp, _) = unsafe {
+							temp_mat_uninit::<T, _, _>(
+								tr,
+								tc,
+								MemStack::new(&mut tmp_buf),
+							)
+						};
+						let tmp = tmp.as_mat_mut();
+						let tmp = if row_major_tmp {
+							tmp.transpose_mut()
+						} else {
+							tmp
+						};
+						let conj_lhs =
+							if forward { Conj::Yes } else { Conj::No };
+						let before_grid =
+							GRID_SPLITS.with(|count| count.get());
+						let before_row =
+							ROW_SPLITS.with(|count| count.get());
+						apply_block_split(
+							v_top,
+							v_bot,
+							factor.as_ref(),
+							conj_lhs,
+							forward,
+							row_major_tmp,
+							tmp,
+							view,
+							row_blocks,
+							col_blocks,
+							par.degree(),
+							par.reborrow(),
+						);
+						assert_eq!(
+							GRID_SPLITS.with(|count| count.get()),
+							before_grid + 1,
+							"no grid split for ({m}, {n}, {k}) with {row_blocks}x{col_blocks}"
+						);
+						assert_eq!(
+							ROW_SPLITS.with(|count| count.get()),
+							before_row,
+							"row split used for ({m}, {n}, {k}) with {row_blocks}x{col_blocks}"
+						);
+					}
+					let got = if row_major {
+						par_out.transpose().to_owned()
+					} else {
+						par_out
+					};
+					close(seq.as_ref(), got.as_ref());
+				}
+			}
+		}
+
+		crate::team::with_team(4, |mut par| {
+			// k = 260, c = 3, r = 2: reduction tasks cross the column-block boundaries
+			// at 87 and 174, the last column block is padded from 86 to 87 columns, and
+			// `r * c = 6 > 4` threads.
+			check_direct::<f64>(512, 256, 260, 2, 3, par.reborrow(), |x| x);
+			check_direct::<c64>(512, 256, 260, 2, 3, par.reborrow(), |x| {
+				c64::new(x, 0.5 - x * x)
+			});
+			// Interior and straddling top-triangle row blocks, `m % r != 0`, and a
+			// trailing partial column (`67 / 3` leaves a 22-column last block).
+			check_direct::<f64>(515, 257, 67, 3, 3, par.reborrow(), |x| x);
+			check_direct::<c64>(515, 257, 67, 3, 3, par.reborrow(), |x| {
+				c64::new(x, 0.5 - x * x)
+			});
+			// `m == n`: every row block is inside the unit-triangular top triangle.
+			check_direct::<f64>(259, 259, 67, 3, 3, par.reborrow(), |x| x);
+			check_direct::<c64>(259, 259, 67, 3, 3, par, |x| {
+				c64::new(x, 0.5 - x * x)
+			});
+		});
+
+		// Gates that keep the column split: the grid route counter stays zero.
+		crate::team::with_team(4, |mut par| {
+			assert_eq!(super::split_column_blocks(512, 256), 2);
+			core::assert!(
+				super::should_split_grid::<f64>(512, 256, 256, 4, &par)
+					.is_some()
+			);
+			core::assert!(
+				super::should_split_grid::<f64>(512, 128, 256, 4, &par)
+					.is_none()
+			);
+			core::assert!(
+				super::should_split_grid::<f64>(512, 256, 256, 2, &par)
+					.is_none()
+			);
+			let before_grid = GRID_SPLITS.with(|count| count.get());
+			let before_row = ROW_SPLITS.with(|count| count.get());
+			let basis = Mat::<f64>::from_fn(512, 128, |i, j| {
+				((i * 7 + j * 13) % 17) as f64 * 0.1 - 0.8
+			});
+			let mut factor = Mat::<f64>::zeros(128, 128);
+			for i in 0..128 {
+				factor[(i, i)] = 100.0;
+			}
+			let mut target = Mat::<f64>::from_fn(512, 256, |i, j| {
+				((i * 5 + j * 11) % 19) as f64 * 0.1 - 0.9
+			});
+			let mut mem = dyn_stack::MemBuffer::new(
+				apply_block_householder_on_the_left_in_place_scratch::<f64>(
+					512, 128, 256,
+				),
+			);
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				target.as_mut(),
+				par.reborrow(),
+				MemStack::new(&mut mem),
+			);
+			assert_eq!(GRID_SPLITS.with(|count| count.get()), before_grid);
+			assert_eq!(ROW_SPLITS.with(|count| count.get()), before_row);
+		});
+		crate::team::with_team(2, |mut par| {
+			let before_grid = GRID_SPLITS.with(|count| count.get());
+			let before_row = ROW_SPLITS.with(|count| count.get());
+			let basis = Mat::<f64>::from_fn(512, 256, |i, j| {
+				((i * 7 + j * 13) % 17) as f64 * 0.1 - 0.8
+			});
+			let mut factor = Mat::<f64>::zeros(256, 256);
+			for i in 0..256 {
+				factor[(i, i)] = 100.0;
+			}
+			let mut target = Mat::<f64>::from_fn(512, 256, |i, j| {
+				((i * 5 + j * 11) % 19) as f64 * 0.1 - 0.9
+			});
+			let mut mem = dyn_stack::MemBuffer::new(
+				apply_block_householder_on_the_left_in_place_scratch::<f64>(
+					512, 256, 256,
+				),
+			);
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				target.as_mut(),
+				par.reborrow(),
+				MemStack::new(&mut mem),
+			);
+			assert_eq!(GRID_SPLITS.with(|count| count.get()), before_grid);
+			assert_eq!(ROW_SPLITS.with(|count| count.get()), before_row);
 		});
 	}
 

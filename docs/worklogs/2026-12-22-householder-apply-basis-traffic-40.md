@@ -40,9 +40,9 @@
   split's own four-rows-per-column depth floor), capped at `K`; `r = ceil(n_tasks / c)`. Each task
   computes its `N x (K / c)` partial for one row block and column block, the partials are summed
   over the row blocks and solved column by column, and each task updates its target block. Every
-  element of `V` is read once per column block in each product, so `V` reads per call are bounded
-  by `c` times the basis size, independent of the task count; per-task `V` reads do not grow with
-  the task count. At most `c` tasks keep the column split (where `c` covers the task count), and
+  element of `V` is read once per column block in each product, so `V` reads are bounded by `c`
+  times the basis size per product (`2 * c` per call), independent of the task count; per-task `V`
+  reads do not grow with the task count. At most `c` tasks keep the column split (where `c` covers the task count), and
   bases under 1 MiB stay on the column split because they remain cache-resident. The dispatch and
   cost model are the existing `cost::par_width_time_upto` and team tokens; no per-host constant
   was added. Rejected: packing `V` once into a plain contiguous shared buffer, which changes

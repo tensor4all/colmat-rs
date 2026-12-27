@@ -42,7 +42,8 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   least 1 MiB, more tasks than the shape's column blocks are used, and the cost estimate says the
   three sections pay, `c` column blocks are chosen so each block is at most `M / 4` columns wide
   and the `n_tasks` tasks are spread over `r x c` row/column blocks. Each task reads only its own
-  row block of `V`, so the basis is read `c` times per call, independent of the task count. Targets
+  row block of `V`, so the basis is read `c` times per product (`2 * c` times per call), independent
+  of the task count. Targets
   with at most `c` tasks and bases under 1 MiB keep the column split. Results differ from the
   column split by rounding (partial sums across row blocks). No timing is claimed.
 - The column-pivoted QR updates four columns of the trailing block per pass instead of one (#469).
