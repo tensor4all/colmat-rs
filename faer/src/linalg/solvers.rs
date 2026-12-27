@@ -720,7 +720,7 @@ fn self_adjoint_gevd_reduce<C: Conjugate>(
 
 #[cfg(test)]
 mod gevd_reduce_tests {
-	use super::*;
+	use super::self_adjoint_gevd_uses_in_place;
 
 	#[test]
 	fn in_place_reduction_boundaries_by_thread_count() {
