@@ -13,6 +13,8 @@ upstream `faer`.
   the row split of a basis of 1 MiB or more are unchanged. Serves
   [tlinalg-rs#143](https://github.com/tensor4all/tlinalg-rs/issues/143). Guarded by
   `linalg::householder::gate_tests::rank_one_apply_is_exact_and_splits_columns`,
+  `linalg::householder::gate_tests::rank_one_capped_width_keeps_the_row_split_at_extreme_scale`,
+  `linalg::householder::gate_tests::rank_one_large_basis_without_a_paying_row_split_keeps_the_fast_route`,
   `linalg::householder::gate_tests::block_and_strided_applies_keep_the_generic_route`,
   `linalg::householder::gate_tests::level2_panels_on_a_team_are_backward_stable` and
   `utils::cost::tests::width_for_items_follows_the_largest_share`.

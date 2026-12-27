@@ -798,16 +798,32 @@ fn rank_one_tasks<T: ComplexField>(
 		) > 1;
 		return if generic { None } else { Some(1) };
 	}
+	// Check the row split against the task count the generic path derives, not the capped
+	// column width: a team whose dispatch row is expensive inside `max_region_width` and cheap
+	// above it still pays for the row split there, and skipping the check lets the direct kernel
+	// overflow a finite input to `Inf` (colmat-rs#497).
+	#[cfg(feature = "std")]
+	if k >= 2
+		&& m.saturating_mul(core::mem::size_of::<T>())
+			>= ROW_SPLIT_MIN_BASIS_BYTES
+		&& m >= ROW_SPLIT_MIN_DEPTH.saturating_mul(k)
+	{
+		let generic_tasks = cost::par_width_time_upto(
+			par,
+			cost::block_apply_estimate::<T>(m, 1, k),
+			1,
+			par.degree().min(k),
+		);
+		if should_split_rows::<T>(m, 1, k, generic_tasks, par) {
+			return None;
+		}
+	}
 	let n_tasks = cost::par_width_items::<T>(
 		par,
 		m.saturating_mul(k),
 		cost::rate::householder_rank_one(),
 		k,
 	);
-	#[cfg(feature = "std")]
-	if should_split_rows::<T>(m, 1, k, n_tasks, par) {
-		return None;
-	}
 	Some(n_tasks)
 }
 /// `[rhs0; rhs] <- (I - v v^H / tau) [rhs0; rhs]` for one reflector `v = [1; essential]`
@@ -3032,6 +3048,191 @@ mod gate_tests {
 		crate::team::with_team(8, |par| {
 			core::assert_eq!(run(par), (Some(ApplyRoute::Generic), 1));
 		});
+	}
+	/// Issue #497: a team one wider than `max_region_width`, whose dispatch row is expensive
+	/// (100 ms) below that width and cheap (1 us) at it. The capped column width finds no paying
+	/// width, while the generic path still pays for the row split at the wide task count. The
+	/// direct kernel must not skip that check, or a finite `2^1023` input overflows to `-Inf`. The
+	/// normal-scale control gives the exact product.
+	#[cfg(all(feature = "rayon", feature = "threadteam"))]
+	#[test]
+	fn rank_one_capped_width_keeps_the_row_split_at_extreme_scale() {
+		use crate::utils::cost;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _turn = crate::utils::team::team_turn();
+		let width = cost::max_region_width(usize::MAX) + 1;
+		core::assert_eq!(cost::max_region_width(width), width - 1);
+		let (m, k) = (
+			Ord::max(
+				ROW_SPLIT_MIN_BASIS_BYTES / core::mem::size_of::<f64>(),
+				ROW_SPLIT_MIN_DEPTH * width,
+			),
+			width,
+		);
+		let ms = Duration::from_millis;
+		let us = Duration::from_micros;
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic).with(
+			DispatchKind::Team,
+			WidthCosts::from_anchors(&[
+				(2, ms(100)),
+				(width - 1, ms(100)),
+				(width, us(1)),
+			])
+			.expect("a valid row"),
+		);
+		let team = Pool::builder()
+			.threads(k)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(k)
+			.expect("an idle pool");
+		let mut exec = team.exec(k);
+		// one reflector with seven unit tail entries and tau = 4; one of them is in the last
+		// row task, so the first row partial cancels `-A + A` and the last contributes `A`
+		let v = |i: usize| {
+			if i == 0 || (1..=6).contains(&i) || i == m - 1 {
+				1.0f64
+			} else {
+				0.0
+			}
+		};
+		// the implicit unit head is not read
+		let basis = Mat::from_fn(m, 1, |i, _| if i == 0 { 99.0 } else { v(i) });
+		let factor = Mat::from_fn(1, 1, |_, _| 4.0f64);
+		let a = 2.0f64.powi(1023);
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_on_the_left_in_place_scratch::<f64>(m, 1, k),
+		);
+		let mut run = |par: Par, target: &Mat<f64>| {
+			let mut out = target.clone();
+			let before = ROW_SPLITS.with(|count| count.get());
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				out.as_mut(),
+				par,
+				MemStack::new(&mut mem),
+			);
+			(
+				out,
+				LAST_ROUTE.with(|r| r.take()),
+				ROW_SPLITS.with(|count| count.get()) - before,
+			)
+		};
+		let check_exact = |target: &Mat<f64>, out: &Mat<f64>| {
+			let dots: alloc::vec::Vec<f64> = (0..k)
+				.map(|j| {
+					(0..m)
+						.map(|i| v(i) * target[(i, j)])
+						.sum::<f64>()
+				})
+				.collect();
+			for j in 0..k {
+				for i in 0..m {
+					let want = target[(i, j)] - v(i) * dots[j] * 0.25;
+					core::assert_eq!(out[(i, j)], want, "{i}, {j}");
+				}
+			}
+		};
+		let pattern = |i: usize, j: usize| ((i * 5 + j * 11) % 9) as f64 - 4.0;
+		let mut target = Mat::<f64>::from_fn(m, k, pattern);
+		// `-A` at the head and `+A` at two tail entries of column 0, in the first and last
+		// row task
+		for i in 0..m {
+			target[(i, 0)] = 0.0;
+		}
+		target[(0, 0)] = -a;
+		target[(1, 0)] = a;
+		target[(m - 1, 0)] = a;
+
+		exec.team(|team| {
+			let mut par = Par::Team(team);
+			let (out, route, splits) = run(par.reborrow(), &target);
+			core::assert!(
+				out.as_ref()
+					.col_iter()
+					.all(|col| col.iter().all(|x| x.is_finite())),
+				"non-finite result: head = {:?}",
+				out[(0, 0)]
+			);
+			core::assert_eq!(out[(0, 0)], -1.25 * a);
+			core::assert_eq!(out[(1, 0)], 0.75 * a);
+			core::assert_eq!(out[(m - 1, 0)], 0.75 * a);
+			core::assert_eq!(route, Some(ApplyRoute::Generic));
+			core::assert!(splits >= 1, "{splits}");
+			check_exact(&target, &out);
+
+			for j in 0..k {
+				for i in 0..m {
+					target[(i, j)] = pattern(i, j);
+				}
+			}
+			let (out_normal, route, splits) = run(par, &target);
+			core::assert_eq!(route, Some(ApplyRoute::Generic));
+			core::assert!(splits >= 1, "{splits}");
+			check_exact(&target, &out_normal);
+		})
+		.expect("a team token");
+	}
+	/// A basis large enough for the row split keeps the direct column route when the team's
+	/// dispatch row does not pay for the row split (colmat-rs#497): the precondition check must
+	/// not reroute ordinary inputs to the generic path.
+	#[cfg(all(feature = "rayon", feature = "threadteam"))]
+	#[test]
+	fn rank_one_large_basis_without_a_paying_row_split_keeps_the_fast_route() {
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _turn = crate::utils::team::team_turn();
+		let (m, k) = (131_072usize, 2usize);
+		core::assert_eq!(
+			m * core::mem::size_of::<f64>(),
+			ROW_SPLIT_MIN_BASIS_BYTES
+		);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic).with(
+			DispatchKind::Team,
+			WidthCosts::flat(Duration::from_millis(100)),
+		);
+		let team = Pool::builder()
+			.threads(4)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(4)
+			.expect("an idle pool");
+		let mut exec = team.exec(4);
+		let v = |i: usize| if i == 0 || i.is_multiple_of(3) { 1.0 } else { -1.0 };
+		let basis = Mat::from_fn(m, 1, |i, _| if i == 0 { 99.0 } else { v(i) });
+		let factor = Mat::from_fn(1, 1, |_, _| m as f64 / 2.0);
+		let target =
+			Mat::from_fn(m, k, |i, j| ((i * 5 + j * 11) % 9) as f64 - 4.0);
+		let want = reflect(v, 2.0 / m as f64, target.as_ref());
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_on_the_left_in_place_scratch::<f64>(m, 1, k),
+		);
+		exec.team(|team| {
+			let mut out = target.clone();
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				out.as_mut(),
+				Par::Team(team),
+				MemStack::new(&mut mem),
+			);
+			match LAST_ROUTE.with(|r| r.take()) {
+				Some(ApplyRoute::RankOne { n_tasks }) => {
+					core::assert_eq!(n_tasks, 1);
+				},
+				route => panic!("not the rank-one route: {route:?}"),
+			}
+			core::assert!(out == want);
+		})
+		.expect("a team token");
 	}
 	/// A `1 x 1` reflector with a finite `tau` on a `1 x k` target: the sequential kernel leaves
 	/// the target alone and the generic path applies the reflector, so the values tell which one

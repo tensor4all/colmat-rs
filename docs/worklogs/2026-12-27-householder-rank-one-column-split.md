@@ -17,6 +17,10 @@
   tasks on both x86-64 rows.
 - Unchanged: `N > 1`; operands without contiguous columns; and a basis of at least 1 MiB that
   qualifies for the row split (tensor4all/colmat-rs#40), where column tasks would each read all of `v`.
+- The row-split check runs before the capped column width and against the task count the generic
+  path derives for one section: a team whose cheap width lies above `max_region_width` still
+  row-splits, so a finite `2^1023` input stays finite instead of overflowing in the direct kernel
+  (tensor4all/colmat-rs#497).
 - The kernel is still one column at a time, so sequential results keep their bits. A four-column
   kernel (`apply_reflector_small`) exists, has no conjugated form and would change them; it is a
   separate experiment.
@@ -36,3 +40,7 @@
   reflector with a finite `tau` is not applied sequentially, while the generic path applies it. The
   QR codes never form one (`tau` is infinite for an empty tail). Same gate as before for `m < 2`: a
   team takes the generic path only where `par_width` pays for the update at the rank-one rate.
+- The direct kernel still sums the tail before folding in the head, so a finite extreme-scale input
+  on a basis that does not qualify for the row split (under 1 MiB, or `m < 4K`) can still overflow
+  to `-inf`; the generic route has the same ordering. Folding the head into the accumulator first
+  would change sequential bits and is left as a separate change.
