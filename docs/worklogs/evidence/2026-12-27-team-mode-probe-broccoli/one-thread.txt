@@ -1,0 +1,25 @@
+=== one-thread process 1 ===
+  rep 0: 6.465 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 1: 5.991 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 2: 5.953 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 3: 5.951 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 4: 5.962 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 5: 5.954 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 6: 6.039 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 7: 5.952 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 8: 5.955 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 9: 5.949 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 10: 5.950 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 11: 5.963 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 12: 5.953 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 13: 5.953 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 14: 5.958 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 15: 5.952 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 16: 5.951 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 17: 5.948 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 18: 5.958 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+  rep 19: 5.959 ms publish 0 shares 0 members 0 park 0 unpark 0 mean_lat 0.0 us max_lat 0.0 us member_busy 0.000 ms
+pid 3023650 Cpus_allowed_list:	0-15 placement=pack places=[Threads] proc_bind=[Close] pin_skips=0 w=1 n=512 reps=20 median 5.954 ms min 5.948 max 6.465
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] tiled 0 kernel 0 below_floor 3560
+  tid 3023650 cpu 2 ticks 12 vol 0 invol 3
+  busy threads 1 on 1 distinct cpus (vol 0 invol 3)

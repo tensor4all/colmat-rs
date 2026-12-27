@@ -1,0 +1,800 @@
+=== unpinned process 1 ===
+  rep 0: 55.099 ms publish 51 shares 186 members 15 park 2 unpark 0 mean_lat 493.3 us max_lat 2964.7 us member_busy 45.688 ms
+  rep 1: 28.272 ms publish 51 shares 186 members 15 park 1 unpark 6 mean_lat 298.2 us max_lat 5908.2 us member_busy 37.103 ms
+  rep 2: 23.610 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 118.4 us max_lat 2882.0 us member_busy 32.424 ms
+  rep 3: 23.560 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 121.3 us max_lat 2884.4 us member_busy 32.203 ms
+  rep 4: 21.636 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 111.2 us max_lat 2874.4 us member_busy 30.303 ms
+  rep 5: 2.393 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 4.4 us max_lat 54.4 us member_busy 11.257 ms
+  rep 6: 2.252 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.3 us max_lat 53.4 us member_busy 10.780 ms
+  rep 7: 2.260 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.7 us max_lat 89.7 us member_busy 10.722 ms
+  rep 8: 2.247 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.4 us max_lat 116.8 us member_busy 10.794 ms
+  rep 9: 2.244 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.3 us max_lat 122.3 us member_busy 10.755 ms
+  rep 10: 2.244 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 115.5 us member_busy 10.630 ms
+  rep 11: 2.238 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 117.9 us member_busy 10.751 ms
+  rep 12: 2.245 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.4 us max_lat 120.6 us member_busy 10.747 ms
+  rep 13: 2.246 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 54.2 us member_busy 10.661 ms
+  rep 14: 2.240 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 54.5 us member_busy 10.743 ms
+  rep 15: 2.249 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 59.4 us member_busy 10.682 ms
+  rep 16: 2.249 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 115.4 us member_busy 10.695 ms
+  rep 17: 2.248 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.5 us max_lat 121.4 us member_busy 10.773 ms
+  rep 18: 2.244 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.6 us max_lat 54.5 us member_busy 10.883 ms
+  rep 19: 2.250 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.3 us max_lat 113.8 us member_busy 10.710 ms
+pid 3023659 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.249 ms min 2.238 max 55.099
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023659 cpu 10 ticks 20 vol 0 invol 0
+  tid 3023660 cpu 5 ticks 19 vol 0 invol 0
+  tid 3023661 cpu 3 ticks 19 vol 0 invol 0
+  tid 3023662 cpu 15 ticks 19 vol 0 invol 4
+  tid 3023663 cpu 11 ticks 20 vol 0 invol 0
+  tid 3023664 cpu 0 ticks 17 vol 0 invol 9
+  tid 3023665 cpu 6 ticks 16 vol 0 invol 14
+  tid 3023666 cpu 12 ticks 15 vol 2 invol 11
+  tid 3023668 cpu 7 ticks 19 vol 1 invol 0
+  tid 3023669 cpu 9 ticks 17 vol 4 invol 3
+  tid 3023670 cpu 1 ticks 19 vol 1 invol 0
+  tid 3023671 cpu 4 ticks 19 vol 2 invol 0
+  tid 3023672 cpu 8 ticks 12 vol 0 invol 26
+  tid 3023673 cpu 2 ticks 19 vol 0 invol 0
+  tid 3023674 cpu 13 ticks 16 vol 1 invol 10
+  tid 3023675 cpu 14 ticks 19 vol 0 invol 1
+  busy threads 16 on 16 distinct cpus (vol 11 invol 78)
+=== unpinned process 2 ===
+  rep 0: 20.863 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 178.5 us max_lat 3393.4 us member_busy 36.823 ms
+  rep 1: 16.941 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 139.7 us max_lat 2928.1 us member_busy 29.945 ms
+  rep 2: 18.062 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 197.3 us max_lat 2932.4 us member_busy 28.497 ms
+  rep 3: 16.866 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 205.3 us max_lat 2949.3 us member_busy 25.354 ms
+  rep 4: 8.259 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 93.1 us max_lat 2913.7 us member_busy 16.559 ms
+  rep 5: 2.201 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 122.5 us member_busy 10.697 ms
+  rep 6: 2.201 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.3 us max_lat 173.0 us member_busy 10.449 ms
+  rep 7: 2.207 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.0 us max_lat 170.5 us member_busy 10.617 ms
+  rep 8: 2.195 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.3 us max_lat 173.5 us member_busy 10.547 ms
+  rep 9: 2.194 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.6 us max_lat 171.7 us member_busy 10.469 ms
+  rep 10: 2.203 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.4 us max_lat 170.3 us member_busy 10.504 ms
+  rep 11: 2.198 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.9 us max_lat 120.0 us member_busy 10.528 ms
+  rep 12: 2.193 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.1 us max_lat 177.9 us member_busy 10.561 ms
+  rep 13: 2.208 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.4 us max_lat 173.0 us member_busy 10.579 ms
+  rep 14: 2.213 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 12.1 us max_lat 177.1 us member_busy 10.616 ms
+  rep 15: 2.176 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.4 us max_lat 174.8 us member_busy 10.488 ms
+  rep 16: 2.186 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.1 us max_lat 121.2 us member_busy 10.535 ms
+  rep 17: 2.195 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.5 us max_lat 172.3 us member_busy 10.456 ms
+  rep 18: 2.183 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.6 us max_lat 171.2 us member_busy 10.458 ms
+  rep 19: 2.167 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.9 us max_lat 114.3 us member_busy 10.515 ms
+pid 3023683 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.201 ms min 2.167 max 20.863
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023683 cpu 15 ticks 12 vol 0 invol 1
+  tid 3023684 cpu 4 ticks 13 vol 0 invol 25
+  tid 3023685 cpu 9 ticks 13 vol 0 invol 6
+  tid 3023686 cpu 13 ticks 13 vol 0 invol 0
+  tid 3023687 cpu 5 ticks 13 vol 0 invol 0
+  tid 3023688 cpu 12 ticks 13 vol 0 invol 0
+  tid 3023689 cpu 0 ticks 13 vol 0 invol 0
+  tid 3023690 cpu 10 ticks 13 vol 0 invol 1
+  tid 3023691 cpu 1 ticks 13 vol 0 invol 0
+  tid 3023692 cpu 6 ticks 13 vol 0 invol 0
+  tid 3023693 cpu 11 ticks 13 vol 1 invol 5
+  tid 3023694 cpu 2 ticks 13 vol 0 invol 1
+  tid 3023695 cpu 7 ticks 13 vol 0 invol 0
+  tid 3023696 cpu 14 ticks 8 vol 0 invol 16
+  tid 3023697 cpu 3 ticks 12 vol 0 invol 1
+  tid 3023699 cpu 8 ticks 8 vol 1 invol 13
+  busy threads 16 on 16 distinct cpus (vol 2 invol 69)
+=== unpinned process 3 ===
+  rep 0: 58.103 ms publish 51 shares 186 members 15 park 3 unpark 4 mean_lat 512.7 us max_lat 3068.7 us member_busy 59.174 ms
+  rep 1: 55.681 ms publish 51 shares 186 members 15 park 8 unpark 7 mean_lat 487.3 us max_lat 4864.6 us member_busy 49.233 ms
+  rep 2: 45.985 ms publish 51 shares 186 members 15 park 20 unpark 20 mean_lat 483.6 us max_lat 6988.7 us member_busy 45.380 ms
+  rep 3: 23.808 ms publish 51 shares 186 members 15 park 1 unpark 3 mean_lat 192.5 us max_lat 2885.6 us member_busy 31.831 ms
+  rep 4: 23.571 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 179.8 us max_lat 2881.7 us member_busy 31.569 ms
+  rep 5: 23.575 ms publish 51 shares 186 members 15 park 1 unpark 0 mean_lat 154.7 us max_lat 2882.6 us member_busy 31.649 ms
+  rep 6: 23.560 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 117.5 us max_lat 2880.9 us member_busy 31.759 ms
+  rep 7: 23.562 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 118.9 us max_lat 2884.0 us member_busy 31.814 ms
+  rep 8: 21.647 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 109.3 us max_lat 2879.2 us member_busy 29.942 ms
+  rep 9: 8.494 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 36.2 us max_lat 2831.5 us member_busy 17.137 ms
+  rep 10: 2.266 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.2 us max_lat 6.1 us member_busy 10.855 ms
+  rep 11: 2.269 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.1 us max_lat 51.9 us member_busy 10.702 ms
+  rep 12: 2.245 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.0 us max_lat 117.4 us member_busy 10.790 ms
+  rep 13: 2.250 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.6 us max_lat 52.5 us member_busy 10.891 ms
+  rep 14: 2.264 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.3 us max_lat 6.2 us member_busy 10.896 ms
+  rep 15: 2.270 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.3 us max_lat 52.6 us member_busy 10.861 ms
+  rep 16: 2.250 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.3 us max_lat 6.2 us member_busy 10.860 ms
+  rep 17: 2.249 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.2 us max_lat 51.9 us member_busy 10.790 ms
+  rep 18: 2.247 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.7 us max_lat 51.1 us member_busy 10.771 ms
+  rep 19: 2.269 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.4 us max_lat 6.5 us member_busy 10.896 ms
+pid 3023706 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 8.494 ms min 2.245 max 58.103
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023706 cpu 4 ticks 33 vol 1 invol 2
+  tid 3023707 cpu 3 ticks 33 vol 1 invol 5
+  tid 3023708 cpu 14 ticks 33 vol 5 invol 1
+  tid 3023709 cpu 9 ticks 33 vol 4 invol 2
+  tid 3023710 cpu 0 ticks 28 vol 2 invol 18
+  tid 3023711 cpu 8 ticks 20 vol 2 invol 56
+  tid 3023712 cpu 5 ticks 33 vol 2 invol 1
+  tid 3023713 cpu 6 ticks 26 vol 2 invol 27
+  tid 3023714 cpu 1 ticks 27 vol 0 invol 25
+  tid 3023715 cpu 2 ticks 32 vol 3 invol 5
+  tid 3023716 cpu 15 ticks 28 vol 2 invol 19
+  tid 3023717 cpu 10 ticks 26 vol 8 invol 9
+  tid 3023719 cpu 11 ticks 33 vol 3 invol 1
+  tid 3023720 cpu 13 ticks 25 vol 1 invol 60
+  tid 3023721 cpu 12 ticks 33 vol 3 invol 3
+  tid 3023722 cpu 7 ticks 19 vol 3 invol 49
+  busy threads 16 on 16 distinct cpus (vol 42 invol 283)
+=== unpinned process 4 ===
+  rep 0: 60.918 ms publish 51 shares 186 members 15 park 5 unpark 2 mean_lat 532.4 us max_lat 3145.3 us member_busy 56.522 ms
+  rep 1: 29.331 ms publish 51 shares 186 members 15 park 4 unpark 8 mean_lat 319.9 us max_lat 5030.5 us member_busy 33.738 ms
+  rep 2: 23.562 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 182.6 us max_lat 2886.0 us member_busy 31.790 ms
+  rep 3: 23.568 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 182.3 us max_lat 2884.8 us member_busy 31.786 ms
+  rep 4: 23.564 ms publish 51 shares 186 members 15 park 1 unpark 0 mean_lat 154.7 us max_lat 2948.5 us member_busy 31.914 ms
+  rep 5: 23.560 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 119.6 us max_lat 2886.3 us member_busy 31.926 ms
+  rep 6: 18.842 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 94.9 us max_lat 2881.6 us member_busy 27.265 ms
+  rep 7: 2.178 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.8 us max_lat 169.4 us member_busy 10.657 ms
+  rep 8: 2.178 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.4 us max_lat 119.6 us member_busy 10.794 ms
+  rep 9: 2.182 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.2 us max_lat 115.0 us member_busy 10.709 ms
+  rep 10: 2.174 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.7 us max_lat 113.1 us member_busy 10.773 ms
+  rep 11: 2.172 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.6 us max_lat 112.8 us member_busy 10.635 ms
+  rep 12: 2.177 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.8 us max_lat 114.0 us member_busy 10.800 ms
+  rep 13: 2.186 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.7 us max_lat 113.6 us member_busy 10.717 ms
+  rep 14: 2.178 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.1 us max_lat 117.5 us member_busy 10.747 ms
+  rep 15: 2.177 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.9 us max_lat 174.2 us member_busy 10.850 ms
+  rep 16: 2.191 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.4 us max_lat 122.6 us member_busy 10.767 ms
+  rep 17: 2.174 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.5 us max_lat 113.7 us member_busy 10.807 ms
+  rep 18: 2.169 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.4 us max_lat 119.0 us member_busy 10.745 ms
+  rep 19: 2.165 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.7 us max_lat 173.4 us member_busy 10.703 ms
+pid 3023731 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.182 ms min 2.165 max 60.918
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023731 cpu 13 ticks 24 vol 0 invol 1
+  tid 3023732 cpu 6 ticks 21 vol 0 invol 9
+  tid 3023733 cpu 0 ticks 24 vol 0 invol 0
+  tid 3023734 cpu 11 ticks 14 vol 1 invol 28
+  tid 3023735 cpu 14 ticks 24 vol 0 invol 0
+  tid 3023736 cpu 15 ticks 21 vol 1 invol 14
+  tid 3023737 cpu 1 ticks 24 vol 0 invol 0
+  tid 3023738 cpu 9 ticks 19 vol 1 invol 14
+  tid 3023739 cpu 7 ticks 15 vol 1 invol 30
+  tid 3023740 cpu 2 ticks 16 vol 3 invol 25
+  tid 3023741 cpu 8 ticks 24 vol 0 invol 0
+  tid 3023742 cpu 5 ticks 24 vol 1 invol 2
+  tid 3023743 cpu 3 ticks 22 vol 1 invol 13
+  tid 3023745 cpu 4 ticks 21 vol 0 invol 13
+  tid 3023746 cpu 10 ticks 23 vol 1 invol 0
+  tid 3023747 cpu 12 ticks 24 vol 1 invol 4
+  busy threads 16 on 16 distinct cpus (vol 11 invol 153)
+=== unpinned process 5 ===
+  rep 0: 29.568 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 261.7 us max_lat 5736.8 us member_busy 43.581 ms
+  rep 1: 22.954 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 209.9 us max_lat 2935.3 us member_busy 33.484 ms
+  rep 2: 21.652 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 257.7 us max_lat 2943.7 us member_busy 30.595 ms
+  rep 3: 20.733 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 103.7 us max_lat 5833.6 us member_busy 29.706 ms
+  rep 4: 17.558 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 149.6 us max_lat 2942.6 us member_busy 26.428 ms
+  rep 5: 17.561 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 152.8 us max_lat 2942.0 us member_busy 26.412 ms
+  rep 6: 17.572 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 148.9 us max_lat 2906.6 us member_busy 26.483 ms
+  rep 7: 17.560 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 86.4 us max_lat 2879.7 us member_busy 26.418 ms
+  rep 8: 17.573 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 89.6 us max_lat 2876.1 us member_busy 26.429 ms
+  rep 9: 16.712 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 207.3 us max_lat 2943.6 us member_busy 25.823 ms
+  rep 10: 2.253 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.0 us max_lat 53.4 us member_busy 11.357 ms
+  rep 11: 2.259 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.6 us max_lat 126.8 us member_busy 11.293 ms
+  rep 12: 2.262 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.1 us max_lat 56.2 us member_busy 11.156 ms
+  rep 13: 2.259 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.4 us max_lat 183.0 us member_busy 11.271 ms
+  rep 14: 2.246 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 12.6 us max_lat 128.1 us member_busy 11.249 ms
+  rep 15: 2.252 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.0 us max_lat 123.8 us member_busy 11.231 ms
+  rep 16: 2.262 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.5 us max_lat 53.6 us member_busy 11.317 ms
+  rep 17: 2.255 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 54.7 us member_busy 11.339 ms
+  rep 18: 2.251 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.1 us max_lat 121.2 us member_busy 11.290 ms
+  rep 19: 2.258 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.1 us max_lat 52.9 us member_busy 11.114 ms
+pid 3023755 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 16.712 ms min 2.246 max 29.568
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023755 cpu 1 ticks 24 vol 0 invol 1
+  tid 3023756 cpu 4 ticks 13 vol 0 invol 33
+  tid 3023757 cpu 15 ticks 23 vol 0 invol 8
+  tid 3023758 cpu 2 ticks 20 vol 0 invol 16
+  tid 3023759 cpu 5 ticks 24 vol 0 invol 3
+  tid 3023760 cpu 8 ticks 24 vol 0 invol 14
+  tid 3023761 cpu 12 ticks 24 vol 0 invol 1
+  tid 3023762 cpu 9 ticks 24 vol 0 invol 2
+  tid 3023763 cpu 6 ticks 23 vol 0 invol 2
+  tid 3023764 cpu 13 ticks 24 vol 0 invol 2
+  tid 3023765 cpu 7 ticks 24 vol 0 invol 3
+  tid 3023766 cpu 0 ticks 22 vol 0 invol 3
+  tid 3023767 cpu 10 ticks 24 vol 0 invol 1
+  tid 3023768 cpu 11 ticks 20 vol 0 invol 17
+  tid 3023769 cpu 3 ticks 13 vol 0 invol 33
+  tid 3023770 cpu 14 ticks 24 vol 0 invol 1
+  busy threads 16 on 16 distinct cpus (vol 0 invol 140)
+=== unpinned process 6 ===
+  rep 0: 27.295 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 136.4 us max_lat 2963.9 us member_busy 28.367 ms
+  rep 1: 2.642 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.3 us max_lat 136.1 us member_busy 14.322 ms
+  rep 2: 2.625 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 64.1 us member_busy 14.304 ms
+  rep 3: 2.637 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 59.1 us member_busy 14.132 ms
+  rep 4: 2.454 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 55.1 us member_busy 13.271 ms
+  rep 5: 2.426 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.5 us max_lat 53.0 us member_busy 13.219 ms
+  rep 6: 2.364 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.0 us max_lat 52.6 us member_busy 12.901 ms
+  rep 7: 2.324 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.4 us max_lat 53.8 us member_busy 12.306 ms
+  rep 8: 2.326 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.5 us max_lat 54.8 us member_busy 12.362 ms
+  rep 9: 2.551 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.0 us max_lat 52.6 us member_busy 12.426 ms
+  rep 10: 2.313 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.7 us max_lat 118.5 us member_busy 11.281 ms
+  rep 11: 2.251 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.2 us max_lat 52.7 us member_busy 10.814 ms
+  rep 12: 2.244 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 52.4 us member_busy 10.789 ms
+  rep 13: 2.252 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.3 us max_lat 118.0 us member_busy 10.670 ms
+  rep 14: 2.258 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.2 us max_lat 52.5 us member_busy 10.782 ms
+  rep 15: 2.253 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 53.7 us member_busy 10.822 ms
+  rep 16: 2.254 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.1 us max_lat 52.4 us member_busy 10.787 ms
+  rep 17: 2.263 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 53.1 us member_busy 10.842 ms
+  rep 18: 2.249 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.9 us max_lat 52.6 us member_busy 10.791 ms
+  rep 19: 2.252 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.9 us max_lat 53.0 us member_busy 10.703 ms
+pid 3023779 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.324 ms min 2.244 max 27.295
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023779 cpu 13 ticks 8 vol 0 invol 0
+  tid 3023780 cpu 4 ticks 7 vol 0 invol 4
+  tid 3023781 cpu 3 ticks 8 vol 0 invol 0
+  tid 3023782 cpu 9 ticks 8 vol 0 invol 1
+  tid 3023783 cpu 5 ticks 8 vol 0 invol 0
+  tid 3023784 cpu 14 ticks 8 vol 0 invol 0
+  tid 3023785 cpu 1 ticks 8 vol 0 invol 0
+  tid 3023786 cpu 6 ticks 8 vol 0 invol 0
+  tid 3023787 cpu 10 ticks 8 vol 0 invol 0
+  tid 3023788 cpu 7 ticks 8 vol 0 invol 0
+  tid 3023789 cpu 0 ticks 9 vol 0 invol 1
+  tid 3023790 cpu 15 ticks 8 vol 0 invol 0
+  tid 3023791 cpu 11 ticks 8 vol 0 invol 4
+  tid 3023792 cpu 2 ticks 8 vol 0 invol 0
+  tid 3023793 cpu 8 ticks 8 vol 0 invol 0
+  tid 3023794 cpu 12 ticks 7 vol 0 invol 6
+  busy threads 16 on 16 distinct cpus (vol 0 invol 16)
+=== unpinned process 7 ===
+  rep 0: 44.556 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 182.6 us max_lat 2955.2 us member_busy 45.274 ms
+  rep 1: 40.969 ms publish 51 shares 186 members 15 park 1 unpark 0 mean_lat 250.6 us max_lat 5956.4 us member_busy 38.541 ms
+  rep 2: 37.656 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 237.4 us max_lat 5956.8 us member_busy 37.234 ms
+  rep 3: 17.668 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 128.7 us max_lat 2946.8 us member_busy 25.996 ms
+  rep 4: 17.569 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 127.6 us max_lat 2948.7 us member_busy 25.900 ms
+  rep 5: 2.624 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.6 us max_lat 539.0 us member_busy 11.272 ms
+  rep 6: 2.216 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.9 us max_lat 173.1 us member_busy 10.790 ms
+  rep 7: 2.196 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.4 us max_lat 173.3 us member_busy 10.729 ms
+  rep 8: 2.206 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.4 us max_lat 121.9 us member_busy 10.639 ms
+  rep 9: 2.205 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.7 us max_lat 167.6 us member_busy 10.765 ms
+  rep 10: 2.198 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.9 us max_lat 124.2 us member_busy 10.629 ms
+  rep 11: 2.232 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.9 us max_lat 192.8 us member_busy 10.826 ms
+  rep 12: 2.195 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.3 us max_lat 168.5 us member_busy 10.741 ms
+  rep 13: 2.195 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.9 us max_lat 172.0 us member_busy 10.801 ms
+  rep 14: 2.199 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.7 us max_lat 174.6 us member_busy 10.745 ms
+  rep 15: 2.192 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.8 us max_lat 170.0 us member_busy 10.607 ms
+  rep 16: 2.197 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.1 us max_lat 123.6 us member_busy 10.638 ms
+  rep 17: 2.206 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.8 us max_lat 119.5 us member_busy 10.668 ms
+  rep 18: 2.199 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.7 us max_lat 123.2 us member_busy 10.717 ms
+  rep 19: 2.209 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.2 us max_lat 121.7 us member_busy 10.654 ms
+pid 3023802 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.206 ms min 2.192 max 44.556
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023802 cpu 0 ticks 21 vol 0 invol 1
+  tid 3023803 cpu 13 ticks 14 vol 0 invol 20
+  tid 3023804 cpu 9 ticks 21 vol 0 invol 0
+  tid 3023805 cpu 6 ticks 21 vol 0 invol 0
+  tid 3023806 cpu 1 ticks 21 vol 0 invol 0
+  tid 3023807 cpu 2 ticks 21 vol 0 invol 0
+  tid 3023809 cpu 14 ticks 21 vol 0 invol 0
+  tid 3023810 cpu 10 ticks 21 vol 0 invol 1
+  tid 3023811 cpu 5 ticks 20 vol 1 invol 1
+  tid 3023812 cpu 15 ticks 20 vol 0 invol 0
+  tid 3023813 cpu 11 ticks 21 vol 0 invol 7
+  tid 3023814 cpu 7 ticks 21 vol 0 invol 0
+  tid 3023815 cpu 8 ticks 12 vol 0 invol 27
+  tid 3023816 cpu 3 ticks 18 vol 2 invol 6
+  tid 3023817 cpu 4 ticks 20 vol 0 invol 1
+  tid 3023818 cpu 12 ticks 21 vol 0 invol 8
+  busy threads 16 on 16 distinct cpus (vol 3 invol 72)
+=== unpinned process 8 ===
+  rep 0: 61.190 ms publish 51 shares 186 members 15 park 5 unpark 1 mean_lat 655.0 us max_lat 2976.8 us member_busy 44.701 ms
+  rep 1: 35.099 ms publish 51 shares 186 members 15 park 2 unpark 6 mean_lat 348.9 us max_lat 2969.2 us member_busy 35.701 ms
+  rep 2: 30.565 ms publish 51 shares 186 members 15 park 1 unpark 3 mean_lat 341.7 us max_lat 2940.2 us member_busy 39.140 ms
+  rep 3: 23.822 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 199.9 us max_lat 2883.0 us member_busy 32.063 ms
+  rep 4: 23.537 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 230.7 us max_lat 2911.5 us member_busy 31.802 ms
+  rep 5: 23.558 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 219.4 us max_lat 2890.9 us member_busy 31.915 ms
+  rep 6: 17.838 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 108.1 us max_lat 2883.0 us member_busy 26.150 ms
+  rep 7: 18.563 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 97.2 us max_lat 3883.6 us member_busy 26.821 ms
+  rep 8: 17.564 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 88.4 us max_lat 2879.6 us member_busy 25.790 ms
+  rep 9: 17.561 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 110.9 us max_lat 2885.2 us member_busy 25.785 ms
+  rep 10: 17.561 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 88.0 us max_lat 2882.9 us member_busy 25.800 ms
+  rep 11: 17.567 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 87.9 us max_lat 2884.3 us member_busy 25.771 ms
+  rep 12: 17.563 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 151.6 us max_lat 2945.3 us member_busy 25.796 ms
+  rep 13: 17.561 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 87.6 us max_lat 2881.7 us member_busy 25.797 ms
+  rep 14: 17.576 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 95.1 us max_lat 3783.4 us member_busy 25.788 ms
+  rep 15: 17.558 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 87.9 us max_lat 2879.2 us member_busy 25.768 ms
+  rep 16: 15.728 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 77.8 us max_lat 2878.8 us member_busy 24.173 ms
+  rep 17: 2.230 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.8 us max_lat 117.0 us member_busy 10.569 ms
+  rep 18: 2.217 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.9 us max_lat 176.4 us member_busy 10.629 ms
+  rep 19: 2.232 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.7 us max_lat 116.2 us member_busy 10.442 ms
+pid 3023825 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 17.567 ms min 2.217 max 61.190
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023825 cpu 4 ticks 41 vol 0 invol 3
+  tid 3023826 cpu 2 ticks 40 vol 0 invol 1
+  tid 3023827 cpu 5 ticks 37 vol 0 invol 14
+  tid 3023828 cpu 11 ticks 27 vol 3 invol 47
+  tid 3023829 cpu 3 ticks 41 vol 0 invol 1
+  tid 3023830 cpu 6 ticks 31 vol 0 invol 36
+  tid 3023831 cpu 7 ticks 38 vol 1 invol 9
+  tid 3023832 cpu 8 ticks 34 vol 3 invol 40
+  tid 3023833 cpu 15 ticks 40 vol 1 invol 14
+  tid 3023834 cpu 10 ticks 34 vol 2 invol 17
+  tid 3023835 cpu 0 ticks 37 vol 0 invol 16
+  tid 3023836 cpu 14 ticks 36 vol 0 invol 16
+  tid 3023837 cpu 12 ticks 40 vol 1 invol 10
+  tid 3023838 cpu 1 ticks 39 vol 0 invol 8
+  tid 3023839 cpu 13 ticks 37 vol 0 invol 15
+  tid 3023840 cpu 9 ticks 26 vol 4 invol 43
+  busy threads 16 on 16 distinct cpus (vol 15 invol 290)
+=== unpinned process 9 ===
+  rep 0: 61.146 ms publish 51 shares 186 members 15 park 5 unpark 1 mean_lat 443.3 us max_lat 4981.3 us member_busy 65.948 ms
+  rep 1: 21.888 ms publish 51 shares 186 members 15 park 4 unpark 8 mean_lat 226.9 us max_lat 3904.6 us member_busy 22.263 ms
+  rep 2: 2.326 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 133.7 us member_busy 11.828 ms
+  rep 3: 2.296 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.0 us max_lat 139.6 us member_busy 11.814 ms
+  rep 4: 2.301 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 145.3 us member_busy 11.777 ms
+  rep 5: 2.283 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.7 us max_lat 199.6 us member_busy 11.712 ms
+  rep 6: 2.292 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.3 us max_lat 136.0 us member_busy 11.713 ms
+  rep 7: 2.277 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.4 us max_lat 208.1 us member_busy 11.710 ms
+  rep 8: 2.295 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.1 us max_lat 202.2 us member_busy 11.780 ms
+  rep 9: 2.263 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.9 us max_lat 199.7 us member_busy 11.402 ms
+  rep 10: 2.232 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.3 us max_lat 176.5 us member_busy 11.023 ms
+  rep 11: 2.227 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.2 us max_lat 170.2 us member_busy 11.025 ms
+  rep 12: 2.226 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.9 us max_lat 174.8 us member_busy 10.983 ms
+  rep 13: 2.579 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 12.8 us max_lat 528.8 us member_busy 11.297 ms
+  rep 14: 2.216 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.7 us max_lat 176.9 us member_busy 11.070 ms
+  rep 15: 2.220 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.3 us max_lat 169.5 us member_busy 10.999 ms
+  rep 16: 2.226 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.6 us max_lat 125.3 us member_busy 10.996 ms
+  rep 17: 2.218 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.9 us max_lat 125.4 us member_busy 11.143 ms
+  rep 18: 2.224 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.8 us max_lat 125.6 us member_busy 10.999 ms
+  rep 19: 2.222 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.1 us max_lat 172.6 us member_busy 10.914 ms
+pid 3023849 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.277 ms min 2.216 max 61.146
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023849 cpu 7 ticks 14 vol 0 invol 2
+  tid 3023850 cpu 9 ticks 13 vol 0 invol 0
+  tid 3023851 cpu 14 ticks 13 vol 0 invol 0
+  tid 3023852 cpu 13 ticks 9 vol 0 invol 15
+  tid 3023853 cpu 4 ticks 13 vol 2 invol 0
+  tid 3023854 cpu 5 ticks 13 vol 1 invol 0
+  tid 3023855 cpu 11 ticks 11 vol 1 invol 5
+  tid 3023856 cpu 2 ticks 13 vol 0 invol 0
+  tid 3023857 cpu 15 ticks 13 vol 0 invol 0
+  tid 3023858 cpu 8 ticks 12 vol 1 invol 0
+  tid 3023859 cpu 3 ticks 13 vol 1 invol 1
+  tid 3023860 cpu 6 ticks 13 vol 1 invol 0
+  tid 3023861 cpu 10 ticks 14 vol 1 invol 1
+  tid 3023862 cpu 0 ticks 12 vol 1 invol 3
+  tid 3023863 cpu 12 ticks 13 vol 0 invol 0
+  tid 3023865 cpu 1 ticks 11 vol 0 invol 10
+  busy threads 16 on 16 distinct cpus (vol 9 invol 37)
+=== unpinned process 10 ===
+  rep 0: 59.002 ms publish 51 shares 186 members 15 park 5 unpark 4 mean_lat 729.8 us max_lat 3727.9 us member_busy 50.705 ms
+  rep 1: 33.075 ms publish 51 shares 186 members 15 park 2 unpark 8 mean_lat 315.7 us max_lat 4968.0 us member_busy 40.053 ms
+  rep 2: 24.801 ms publish 51 shares 186 members 15 park 0 unpark 2 mean_lat 276.0 us max_lat 2886.3 us member_busy 33.356 ms
+  rep 3: 23.550 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 291.1 us max_lat 2948.8 us member_busy 31.988 ms
+  rep 4: 23.560 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 216.5 us max_lat 2888.5 us member_busy 31.988 ms
+  rep 5: 23.546 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 216.5 us max_lat 2887.8 us member_busy 32.025 ms
+  rep 6: 17.826 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 130.0 us max_lat 2883.7 us member_busy 26.287 ms
+  rep 7: 17.570 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 132.3 us max_lat 2945.1 us member_busy 25.968 ms
+  rep 8: 34.492 ms publish 51 shares 186 members 15 park 12 unpark 11 mean_lat 193.2 us max_lat 5859.2 us member_busy 38.023 ms
+  rep 9: 17.627 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 117.5 us max_lat 2882.3 us member_busy 25.991 ms
+  rep 10: 16.562 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 159.6 us max_lat 2914.4 us member_busy 24.918 ms
+  rep 11: 17.567 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 167.3 us max_lat 2914.7 us member_busy 25.896 ms
+  rep 12: 13.883 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 89.1 us max_lat 2878.5 us member_busy 22.421 ms
+  rep 13: 2.187 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.3 us max_lat 5.5 us member_busy 10.658 ms
+  rep 14: 2.180 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 171.0 us member_busy 10.624 ms
+  rep 15: 2.182 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.0 us max_lat 5.8 us member_busy 10.697 ms
+  rep 16: 2.188 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.2 us max_lat 114.7 us member_busy 10.715 ms
+  rep 17: 2.183 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.3 us max_lat 57.4 us member_busy 10.698 ms
+  rep 18: 2.198 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.1 us max_lat 5.4 us member_busy 10.612 ms
+  rep 19: 2.206 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.3 us max_lat 5.8 us member_busy 10.692 ms
+pid 3023872 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 17.570 ms min 2.180 max 59.002
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023872 cpu 13 ticks 35 vol 0 invol 1
+  tid 3023873 cpu 5 ticks 32 vol 0 invol 11
+  tid 3023874 cpu 4 ticks 31 vol 2 invol 11
+  tid 3023875 cpu 2 ticks 34 vol 0 invol 5
+  tid 3023876 cpu 6 ticks 34 vol 0 invol 1
+  tid 3023877 cpu 11 ticks 34 vol 1 invol 13
+  tid 3023878 cpu 1 ticks 32 vol 1 invol 9
+  tid 3023879 cpu 14 ticks 27 vol 2 invol 34
+  tid 3023880 cpu 9 ticks 32 vol 2 invol 9
+  tid 3023881 cpu 7 ticks 32 vol 2 invol 5
+  tid 3023882 cpu 8 ticks 24 vol 2 invol 33
+  tid 3023883 cpu 3 ticks 32 vol 2 invol 8
+  tid 3023884 cpu 0 ticks 23 vol 0 invol 39
+  tid 3023885 cpu 10 ticks 33 vol 2 invol 13
+  tid 3023887 cpu 15 ticks 23 vol 4 invol 35
+  tid 3023888 cpu 12 ticks 34 vol 3 invol 4
+  busy threads 16 on 16 distinct cpus (vol 23 invol 231)
+=== unpinned process 11 ===
+  rep 0: 56.216 ms publish 51 shares 186 members 15 park 3 unpark 1 mean_lat 564.8 us max_lat 5936.7 us member_busy 50.596 ms
+  rep 1: 34.659 ms publish 51 shares 186 members 15 park 0 unpark 2 mean_lat 355.3 us max_lat 4967.2 us member_busy 32.363 ms
+  rep 2: 2.287 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 8.4 us max_lat 136.4 us member_busy 11.098 ms
+  rep 3: 2.283 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.8 us max_lat 122.8 us member_busy 10.953 ms
+  rep 4: 2.249 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.5 us max_lat 172.4 us member_busy 10.772 ms
+  rep 5: 2.254 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.2 us max_lat 171.4 us member_busy 10.710 ms
+  rep 6: 2.258 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.5 us max_lat 117.3 us member_busy 10.779 ms
+  rep 7: 2.254 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.2 us max_lat 123.9 us member_busy 10.724 ms
+  rep 8: 2.251 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.3 us max_lat 173.1 us member_busy 10.725 ms
+  rep 9: 2.253 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.3 us max_lat 170.2 us member_busy 10.781 ms
+  rep 10: 2.247 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.8 us max_lat 171.0 us member_busy 10.685 ms
+  rep 11: 2.250 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.7 us max_lat 122.4 us member_busy 10.582 ms
+  rep 12: 2.256 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.3 us max_lat 175.0 us member_busy 10.757 ms
+  rep 13: 2.247 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.1 us max_lat 170.7 us member_busy 10.771 ms
+  rep 14: 2.246 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.7 us max_lat 124.0 us member_busy 10.725 ms
+  rep 15: 2.242 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.5 us max_lat 174.0 us member_busy 10.792 ms
+  rep 16: 2.251 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.9 us max_lat 169.9 us member_busy 10.727 ms
+  rep 17: 2.257 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.0 us max_lat 171.3 us member_busy 10.736 ms
+  rep 18: 2.257 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.3 us max_lat 171.3 us member_busy 10.695 ms
+  rep 19: 2.257 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.9 us max_lat 171.4 us member_busy 10.820 ms
+pid 3023897 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.254 ms min 2.242 max 56.216
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023897 cpu 14 ticks 14 vol 0 invol 18
+  tid 3023898 cpu 9 ticks 14 vol 0 invol 0
+  tid 3023899 cpu 3 ticks 11 vol 0 invol 14
+  tid 3023900 cpu 11 ticks 10 vol 0 invol 17
+  tid 3023901 cpu 10 ticks 14 vol 1 invol 0
+  tid 3023902 cpu 4 ticks 14 vol 0 invol 0
+  tid 3023903 cpu 12 ticks 14 vol 1 invol 0
+  tid 3023904 cpu 0 ticks 14 vol 0 invol 0
+  tid 3023905 cpu 5 ticks 14 vol 0 invol 0
+  tid 3023906 cpu 6 ticks 14 vol 0 invol 0
+  tid 3023907 cpu 1 ticks 14 vol 0 invol 0
+  tid 3023908 cpu 13 ticks 13 vol 1 invol 1
+  tid 3023909 cpu 15 ticks 14 vol 0 invol 21
+  tid 3023910 cpu 2 ticks 14 vol 1 invol 0
+  tid 3023911 cpu 7 ticks 10 vol 0 invol 15
+  tid 3023913 cpu 8 ticks 10 vol 1 invol 15
+  busy threads 16 on 16 distinct cpus (vol 5 invol 101)
+=== unpinned process 12 ===
+  rep 0: 33.053 ms publish 51 shares 186 members 15 park 2 unpark 1 mean_lat 259.6 us max_lat 3112.4 us member_busy 45.736 ms
+  rep 1: 8.550 ms publish 51 shares 186 members 15 park 0 unpark 2 mean_lat 13.1 us max_lat 482.5 us member_busy 26.001 ms
+  rep 2: 2.542 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.5 us max_lat 215.9 us member_busy 13.580 ms
+  rep 3: 2.537 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.7 us max_lat 136.7 us member_busy 13.503 ms
+  rep 4: 2.528 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.7 us max_lat 134.5 us member_busy 13.245 ms
+  rep 5: 2.392 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.6 us max_lat 130.1 us member_busy 12.975 ms
+  rep 6: 2.312 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 116.3 us member_busy 11.998 ms
+  rep 7: 2.348 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.6 us max_lat 124.4 us member_busy 11.083 ms
+  rep 8: 2.298 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.7 us max_lat 116.6 us member_busy 10.814 ms
+  rep 9: 2.293 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.5 us max_lat 127.4 us member_busy 10.836 ms
+  rep 10: 2.278 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.1 us max_lat 114.5 us member_busy 10.987 ms
+  rep 11: 2.283 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.3 us max_lat 116.6 us member_busy 10.758 ms
+  rep 12: 2.284 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.6 us max_lat 117.6 us member_busy 10.863 ms
+  rep 13: 2.282 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.3 us max_lat 116.3 us member_busy 10.863 ms
+  rep 14: 2.252 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.3 us max_lat 122.6 us member_busy 10.394 ms
+  rep 15: 2.220 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 120.9 us member_busy 10.366 ms
+  rep 16: 2.223 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.2 us max_lat 116.5 us member_busy 10.491 ms
+  rep 17: 2.225 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 115.4 us member_busy 10.404 ms
+  rep 18: 2.219 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.2 us max_lat 117.8 us member_busy 10.320 ms
+  rep 19: 2.233 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.4 us max_lat 119.3 us member_busy 10.394 ms
+pid 3023920 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.293 ms min 2.219 max 33.053
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023920 cpu 6 ticks 9 vol 0 invol 0
+  tid 3023921 cpu 13 ticks 9 vol 0 invol 0
+  tid 3023922 cpu 9 ticks 9 vol 1 invol 1
+  tid 3023923 cpu 1 ticks 9 vol 0 invol 0
+  tid 3023924 cpu 5 ticks 9 vol 0 invol 0
+  tid 3023925 cpu 4 ticks 8 vol 0 invol 8
+  tid 3023926 cpu 7 ticks 8 vol 0 invol 7
+  tid 3023927 cpu 12 ticks 9 vol 0 invol 0
+  tid 3023928 cpu 11 ticks 9 vol 1 invol 0
+  tid 3023929 cpu 2 ticks 9 vol 1 invol 0
+  tid 3023930 cpu 8 ticks 7 vol 1 invol 5
+  tid 3023931 cpu 10 ticks 9 vol 0 invol 0
+  tid 3023932 cpu 0 ticks 9 vol 0 invol 0
+  tid 3023933 cpu 15 ticks 9 vol 0 invol 2
+  tid 3023935 cpu 3 ticks 9 vol 0 invol 0
+  tid 3023936 cpu 14 ticks 9 vol 0 invol 0
+  busy threads 16 on 16 distinct cpus (vol 4 invol 23)
+=== unpinned process 13 ===
+  rep 0: 22.522 ms publish 51 shares 186 members 15 park 1 unpark 0 mean_lat 242.7 us max_lat 2923.5 us member_busy 35.680 ms
+  rep 1: 17.284 ms publish 51 shares 186 members 15 park 0 unpark 2 mean_lat 164.6 us max_lat 2925.1 us member_busy 28.439 ms
+  rep 2: 17.496 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 216.3 us max_lat 2933.0 us member_busy 27.581 ms
+  rep 3: 17.534 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 166.7 us max_lat 2947.0 us member_busy 26.099 ms
+  rep 4: 17.568 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 189.7 us max_lat 2949.9 us member_busy 26.086 ms
+  rep 5: 17.564 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 169.4 us max_lat 3785.0 us member_busy 26.052 ms
+  rep 6: 17.573 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 166.3 us max_lat 2946.9 us member_busy 26.118 ms
+  rep 7: 17.560 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 190.2 us max_lat 2949.3 us member_busy 26.068 ms
+  rep 8: 12.930 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 149.9 us max_lat 2958.5 us member_busy 21.621 ms
+  rep 9: 2.216 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.9 us max_lat 172.0 us member_busy 11.006 ms
+  rep 10: 2.189 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.6 us max_lat 168.9 us member_busy 11.173 ms
+  rep 11: 2.182 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.6 us max_lat 173.3 us member_busy 10.901 ms
+  rep 12: 2.196 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.5 us max_lat 175.0 us member_busy 11.078 ms
+  rep 13: 2.191 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.7 us max_lat 174.5 us member_busy 11.155 ms
+  rep 14: 2.190 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.3 us max_lat 171.7 us member_busy 11.022 ms
+  rep 15: 2.192 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.2 us max_lat 175.2 us member_busy 11.047 ms
+  rep 16: 2.182 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.5 us max_lat 173.6 us member_busy 10.982 ms
+  rep 17: 2.195 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.1 us max_lat 171.0 us member_busy 11.042 ms
+  rep 18: 2.199 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.6 us max_lat 170.8 us member_busy 11.079 ms
+  rep 19: 2.184 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.6 us max_lat 170.8 us member_busy 10.934 ms
+pid 3023943 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.216 ms min 2.182 max 22.522
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023943 cpu 4 ticks 19 vol 0 invol 1
+  tid 3023944 cpu 13 ticks 12 vol 1 invol 24
+  tid 3023945 cpu 14 ticks 20 vol 0 invol 0
+  tid 3023946 cpu 9 ticks 19 vol 1 invol 5
+  tid 3023947 cpu 6 ticks 20 vol 0 invol 1
+  tid 3023949 cpu 11 ticks 19 vol 0 invol 1
+  tid 3023950 cpu 2 ticks 20 vol 0 invol 0
+  tid 3023951 cpu 5 ticks 19 vol 0 invol 0
+  tid 3023952 cpu 7 ticks 20 vol 0 invol 0
+  tid 3023953 cpu 1 ticks 20 vol 0 invol 0
+  tid 3023954 cpu 15 ticks 20 vol 0 invol 1
+  tid 3023955 cpu 3 ticks 18 vol 0 invol 3
+  tid 3023956 cpu 10 ticks 20 vol 0 invol 0
+  tid 3023957 cpu 12 ticks 20 vol 0 invol 0
+  tid 3023958 cpu 0 ticks 11 vol 0 invol 28
+  tid 3023959 cpu 8 ticks 20 vol 0 invol 12
+  busy threads 16 on 16 distinct cpus (vol 2 invol 76)
+=== unpinned process 14 ===
+  rep 0: 23.583 ms publish 51 shares 186 members 15 park 1 unpark 0 mean_lat 243.6 us max_lat 2917.4 us member_busy 37.561 ms
+  rep 1: 22.941 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 166.0 us max_lat 2881.8 us member_busy 33.957 ms
+  rep 2: 23.532 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 118.4 us max_lat 2884.6 us member_busy 32.603 ms
+  rep 3: 23.551 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 134.1 us max_lat 2941.0 us member_busy 32.140 ms
+  rep 4: 23.558 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 134.2 us max_lat 2939.7 us member_busy 32.170 ms
+  rep 5: 23.553 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 164.8 us max_lat 2884.5 us member_busy 32.192 ms
+  rep 6: 22.625 ms publish 51 shares 186 members 15 park 1 unpark 1 mean_lat 113.4 us max_lat 2906.4 us member_busy 31.273 ms
+  rep 7: 13.053 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 62.2 us max_lat 2876.2 us member_busy 21.967 ms
+  rep 8: 2.240 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.9 us max_lat 53.6 us member_busy 11.124 ms
+  rep 9: 2.246 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.9 us max_lat 53.9 us member_busy 11.098 ms
+  rep 10: 2.233 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.9 us max_lat 53.1 us member_busy 11.049 ms
+  rep 11: 2.234 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.2 us max_lat 53.5 us member_busy 11.073 ms
+  rep 12: 2.240 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.7 us max_lat 53.0 us member_busy 11.101 ms
+  rep 13: 2.235 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.0 us max_lat 119.7 us member_busy 10.981 ms
+  rep 14: 2.236 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.7 us max_lat 52.6 us member_busy 11.052 ms
+  rep 15: 2.230 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 52.7 us member_busy 11.111 ms
+  rep 16: 2.237 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.6 us max_lat 120.8 us member_busy 11.015 ms
+  rep 17: 2.235 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.1 us max_lat 53.0 us member_busy 11.046 ms
+  rep 18: 2.235 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.4 us max_lat 53.6 us member_busy 11.076 ms
+  rep 19: 2.231 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.4 us max_lat 119.7 us member_busy 11.049 ms
+pid 3023967 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.240 ms min 2.230 max 23.583
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023967 cpu 0 ticks 22 vol 0 invol 3
+  tid 3023968 cpu 11 ticks 22 vol 0 invol 1
+  tid 3023969 cpu 14 ticks 22 vol 0 invol 0
+  tid 3023970 cpu 6 ticks 13 vol 0 invol 27
+  tid 3023971 cpu 8 ticks 22 vol 0 invol 0
+  tid 3023972 cpu 3 ticks 19 vol 7 invol 2
+  tid 3023973 cpu 7 ticks 22 vol 0 invol 0
+  tid 3023974 cpu 15 ticks 22 vol 0 invol 0
+  tid 3023975 cpu 9 ticks 22 vol 0 invol 33
+  tid 3023976 cpu 4 ticks 22 vol 0 invol 0
+  tid 3023977 cpu 12 ticks 22 vol 0 invol 0
+  tid 3023978 cpu 10 ticks 22 vol 0 invol 0
+  tid 3023979 cpu 5 ticks 22 vol 0 invol 1
+  tid 3023980 cpu 13 ticks 22 vol 0 invol 4
+  tid 3023982 cpu 1 ticks 12 vol 0 invol 31
+  tid 3023983 cpu 2 ticks 22 vol 0 invol 0
+  busy threads 16 on 16 distinct cpus (vol 7 invol 102)
+=== unpinned process 15 ===
+  rep 0: 3.300 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.9 us max_lat 140.9 us member_busy 16.153 ms
+  rep 1: 2.624 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.5 us max_lat 138.7 us member_busy 14.155 ms
+  rep 2: 2.601 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.1 us max_lat 147.3 us member_busy 13.811 ms
+  rep 3: 2.587 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.7 us max_lat 145.4 us member_busy 13.814 ms
+  rep 4: 2.598 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.7 us max_lat 147.4 us member_busy 13.899 ms
+  rep 5: 2.616 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.2 us max_lat 139.7 us member_busy 13.748 ms
+  rep 6: 2.591 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.1 us max_lat 139.8 us member_busy 13.644 ms
+  rep 7: 2.573 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.2 us max_lat 139.0 us member_busy 13.710 ms
+  rep 8: 2.583 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.6 us max_lat 139.5 us member_busy 13.602 ms
+  rep 9: 2.586 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.6 us max_lat 138.4 us member_busy 13.568 ms
+  rep 10: 2.598 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.9 us max_lat 140.3 us member_busy 13.602 ms
+  rep 11: 2.612 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.3 us max_lat 143.8 us member_busy 13.007 ms
+  rep 12: 2.548 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.0 us max_lat 143.4 us member_busy 12.729 ms
+  rep 13: 2.532 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.2 us max_lat 142.4 us member_busy 12.623 ms
+  rep 14: 2.540 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.1 us max_lat 133.3 us member_busy 12.465 ms
+  rep 15: 2.548 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.5 us max_lat 213.8 us member_busy 12.461 ms
+  rep 16: 2.495 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.8 us max_lat 133.6 us member_busy 12.293 ms
+  rep 17: 2.447 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.4 us max_lat 137.7 us member_busy 12.124 ms
+  rep 18: 2.308 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.7 us max_lat 116.0 us member_busy 11.597 ms
+  rep 19: 2.297 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.2 us max_lat 117.0 us member_busy 11.595 ms
+pid 3023990 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.586 ms min 2.297 max 3.300
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3023990 cpu 13 ticks 6 vol 0 invol 3
+  tid 3023991 cpu 5 ticks 6 vol 0 invol 0
+  tid 3023992 cpu 0 ticks 6 vol 0 invol 0
+  tid 3023993 cpu 10 ticks 6 vol 0 invol 0
+  tid 3023994 cpu 14 ticks 6 vol 0 invol 0
+  tid 3023995 cpu 1 ticks 6 vol 0 invol 0
+  tid 3023996 cpu 6 ticks 6 vol 0 invol 0
+  tid 3023997 cpu 15 ticks 6 vol 0 invol 0
+  tid 3023998 cpu 11 ticks 6 vol 0 invol 0
+  tid 3023999 cpu 8 ticks 6 vol 0 invol 0
+  tid 3024000 cpu 4 ticks 6 vol 0 invol 0
+  tid 3024001 cpu 12 ticks 6 vol 0 invol 1
+  tid 3024003 cpu 2 ticks 6 vol 0 invol 0
+  tid 3024004 cpu 7 ticks 6 vol 0 invol 0
+  tid 3024005 cpu 3 ticks 6 vol 0 invol 0
+  tid 3024006 cpu 9 ticks 6 vol 0 invol 1
+  busy threads 16 on 16 distinct cpus (vol 0 invol 5)
+=== unpinned process 16 ===
+  rep 0: 34.878 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 131.3 us max_lat 2941.5 us member_busy 41.067 ms
+  rep 1: 2.487 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.8 us max_lat 208.4 us member_busy 12.622 ms
+  rep 2: 2.470 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.8 us max_lat 130.6 us member_busy 12.585 ms
+  rep 3: 2.598 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.8 us max_lat 229.3 us member_busy 12.622 ms
+  rep 4: 2.286 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 119.3 us member_busy 12.050 ms
+  rep 5: 2.270 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.3 us max_lat 126.4 us member_busy 11.940 ms
+  rep 6: 2.261 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.2 us max_lat 114.8 us member_busy 11.472 ms
+  rep 7: 2.197 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.4 us max_lat 118.5 us member_busy 11.122 ms
+  rep 8: 2.205 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.9 us max_lat 119.7 us member_busy 11.157 ms
+  rep 9: 2.207 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.3 us max_lat 115.9 us member_busy 11.250 ms
+  rep 10: 2.227 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.1 us max_lat 112.5 us member_busy 11.226 ms
+  rep 11: 2.217 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.7 us max_lat 119.6 us member_busy 11.103 ms
+  rep 12: 2.201 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.7 us max_lat 113.7 us member_busy 11.270 ms
+  rep 13: 2.203 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.5 us max_lat 111.7 us member_busy 11.149 ms
+  rep 14: 2.194 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.5 us max_lat 114.1 us member_busy 11.242 ms
+  rep 15: 2.204 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.7 us max_lat 113.0 us member_busy 11.146 ms
+  rep 16: 2.205 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.2 us max_lat 111.3 us member_busy 11.187 ms
+  rep 17: 2.204 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.5 us max_lat 113.4 us member_busy 11.168 ms
+  rep 18: 2.190 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.1 us max_lat 112.6 us member_busy 11.186 ms
+  rep 19: 2.190 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.5 us max_lat 112.7 us member_busy 11.113 ms
+pid 3024013 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.207 ms min 2.190 max 34.878
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3024013 cpu 14 ticks 9 vol 0 invol 3
+  tid 3024014 cpu 5 ticks 7 vol 0 invol 6
+  tid 3024015 cpu 0 ticks 9 vol 0 invol 0
+  tid 3024016 cpu 8 ticks 9 vol 0 invol 0
+  tid 3024017 cpu 6 ticks 9 vol 0 invol 2
+  tid 3024018 cpu 2 ticks 9 vol 0 invol 0
+  tid 3024019 cpu 15 ticks 9 vol 0 invol 1
+  tid 3024020 cpu 9 ticks 9 vol 0 invol 3
+  tid 3024021 cpu 7 ticks 9 vol 0 invol 1
+  tid 3024022 cpu 3 ticks 9 vol 0 invol 0
+  tid 3024023 cpu 4 ticks 9 vol 0 invol 0
+  tid 3024024 cpu 10 ticks 9 vol 1 invol 0
+  tid 3024025 cpu 1 ticks 9 vol 0 invol 1
+  tid 3024026 cpu 12 ticks 9 vol 0 invol 1
+  tid 3024027 cpu 13 ticks 7 vol 0 invol 8
+  tid 3024028 cpu 11 ticks 9 vol 0 invol 0
+  busy threads 16 on 16 distinct cpus (vol 1 invol 26)
+=== unpinned process 17 ===
+  rep 0: 20.627 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 104.0 us max_lat 2868.6 us member_busy 35.265 ms
+  rep 1: 17.190 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 87.6 us max_lat 2873.2 us member_busy 29.560 ms
+  rep 2: 17.495 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 86.0 us max_lat 2877.2 us member_busy 28.545 ms
+  rep 3: 17.558 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 85.8 us max_lat 2878.7 us member_busy 26.528 ms
+  rep 4: 10.070 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 46.2 us max_lat 2878.2 us member_busy 19.156 ms
+  rep 5: 2.265 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.2 us max_lat 52.7 us member_busy 11.367 ms
+  rep 6: 2.267 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.4 us max_lat 54.9 us member_busy 11.405 ms
+  rep 7: 2.268 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.0 us max_lat 54.1 us member_busy 11.408 ms
+  rep 8: 2.252 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.4 us max_lat 52.6 us member_busy 11.265 ms
+  rep 9: 2.261 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.1 us max_lat 53.2 us member_busy 11.292 ms
+  rep 10: 2.265 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.1 us max_lat 52.8 us member_busy 11.386 ms
+  rep 11: 2.256 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.7 us max_lat 120.8 us member_busy 11.211 ms
+  rep 12: 2.273 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.3 us max_lat 53.6 us member_busy 11.338 ms
+  rep 13: 2.260 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.5 us max_lat 117.7 us member_busy 11.279 ms
+  rep 14: 2.258 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.3 us max_lat 54.1 us member_busy 11.356 ms
+  rep 15: 2.262 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.1 us max_lat 53.3 us member_busy 11.282 ms
+  rep 16: 2.249 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.4 us max_lat 53.3 us member_busy 11.412 ms
+  rep 17: 2.261 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.1 us max_lat 54.1 us member_busy 11.292 ms
+  rep 18: 2.264 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 2.9 us max_lat 54.3 us member_busy 11.318 ms
+  rep 19: 2.259 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.3 us max_lat 54.9 us member_busy 11.314 ms
+pid 3024036 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.265 ms min 2.249 max 20.627
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3024036 cpu 13 ticks 14 vol 0 invol 6
+  tid 3024037 cpu 10 ticks 13 vol 0 invol 0
+  tid 3024038 cpu 8 ticks 9 vol 0 invol 14
+  tid 3024039 cpu 7 ticks 13 vol 0 invol 0
+  tid 3024040 cpu 2 ticks 13 vol 1 invol 0
+  tid 3024041 cpu 14 ticks 13 vol 0 invol 0
+  tid 3024042 cpu 11 ticks 13 vol 0 invol 0
+  tid 3024043 cpu 6 ticks 8 vol 0 invol 14
+  tid 3024044 cpu 0 ticks 13 vol 0 invol 2
+  tid 3024045 cpu 15 ticks 13 vol 0 invol 0
+  tid 3024046 cpu 4 ticks 13 vol 0 invol 0
+  tid 3024047 cpu 3 ticks 13 vol 0 invol 0
+  tid 3024048 cpu 12 ticks 13 vol 0 invol 0
+  tid 3024049 cpu 9 ticks 13 vol 0 invol 1
+  tid 3024050 cpu 5 ticks 13 vol 0 invol 0
+  tid 3024051 cpu 1 ticks 13 vol 1 invol 1
+  busy threads 16 on 16 distinct cpus (vol 2 invol 38)
+=== unpinned process 18 ===
+  rep 0: 63.096 ms publish 51 shares 186 members 15 park 5 unpark 2 mean_lat 668.2 us max_lat 3966.5 us member_busy 45.661 ms
+  rep 1: 47.087 ms publish 51 shares 186 members 15 park 14 unpark 17 mean_lat 459.3 us max_lat 7970.0 us member_busy 34.949 ms
+  rep 2: 29.561 ms publish 51 shares 186 members 15 park 0 unpark 2 mean_lat 184.9 us max_lat 5835.1 us member_busy 38.072 ms
+  rep 3: 16.968 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 115.0 us max_lat 2877.4 us member_busy 25.394 ms
+  rep 4: 17.560 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 89.4 us max_lat 2876.6 us member_busy 26.016 ms
+  rep 5: 17.565 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 89.4 us max_lat 2878.9 us member_busy 26.011 ms
+  rep 6: 17.569 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 89.4 us max_lat 2878.6 us member_busy 26.065 ms
+  rep 7: 17.565 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 89.8 us max_lat 2879.5 us member_busy 23.933 ms
+  rep 8: 17.569 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 90.3 us max_lat 2875.4 us member_busy 26.031 ms
+  rep 9: 17.574 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 90.2 us max_lat 2877.1 us member_busy 26.023 ms
+  rep 10: 12.954 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 156.8 us max_lat 2905.6 us member_busy 21.644 ms
+  rep 11: 2.265 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 8.0 us max_lat 124.1 us member_busy 11.018 ms
+  rep 12: 2.251 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.7 us max_lat 117.8 us member_busy 11.107 ms
+  rep 13: 2.227 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.0 us max_lat 115.2 us member_busy 10.899 ms
+  rep 14: 2.235 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.2 us max_lat 112.8 us member_busy 10.919 ms
+  rep 15: 2.233 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.1 us max_lat 172.2 us member_busy 11.036 ms
+  rep 16: 2.234 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.8 us max_lat 114.4 us member_busy 10.930 ms
+  rep 17: 2.242 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.6 us max_lat 172.0 us member_busy 10.952 ms
+  rep 18: 2.239 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.5 us max_lat 115.5 us member_busy 11.027 ms
+  rep 19: 2.233 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.8 us max_lat 172.3 us member_busy 10.886 ms
+pid 3024059 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 16.968 ms min 2.227 max 63.096
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3024059 cpu 0 ticks 26 vol 0 invol 16
+  tid 3024060 cpu 6 ticks 30 vol 0 invol 1
+  tid 3024061 cpu 1 ticks 30 vol 1 invol 0
+  tid 3024062 cpu 12 ticks 27 vol 2 invol 10
+  tid 3024063 cpu 14 ticks 28 vol 1 invol 11
+  tid 3024064 cpu 15 ticks 29 vol 2 invol 2
+  tid 3024065 cpu 11 ticks 27 vol 0 invol 23
+  tid 3024066 cpu 2 ticks 30 vol 2 invol 0
+  tid 3024067 cpu 8 ticks 30 vol 1 invol 3
+  tid 3024069 cpu 4 ticks 23 vol 0 invol 25
+  tid 3024070 cpu 5 ticks 20 vol 3 invol 27
+  tid 3024071 cpu 10 ticks 31 vol 2 invol 0
+  tid 3024072 cpu 3 ticks 31 vol 2 invol 0
+  tid 3024073 cpu 13 ticks 23 vol 1 invol 27
+  tid 3024074 cpu 7 ticks 31 vol 2 invol 0
+  tid 3024075 cpu 9 ticks 18 vol 2 invol 34
+  busy threads 16 on 16 distinct cpus (vol 21 invol 179)
+=== unpinned process 19 ===
+  rep 0: 26.427 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 321.4 us max_lat 2916.1 us member_busy 41.502 ms
+  rep 1: 28.840 ms publish 51 shares 186 members 15 park 2 unpark 0 mean_lat 348.5 us max_lat 2937.2 us member_busy 39.682 ms
+  rep 2: 22.853 ms publish 51 shares 186 members 15 park 1 unpark 2 mean_lat 242.3 us max_lat 2943.8 us member_busy 31.712 ms
+  rep 3: 2.310 ms publish 51 shares 186 members 15 park 0 unpark 1 mean_lat 11.1 us max_lat 225.9 us member_busy 11.616 ms
+  rep 4: 2.206 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.9 us max_lat 179.2 us member_busy 11.083 ms
+  rep 5: 2.214 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.0 us max_lat 182.5 us member_busy 11.127 ms
+  rep 6: 2.197 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.1 us max_lat 178.8 us member_busy 11.074 ms
+  rep 7: 2.213 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.0 us max_lat 177.2 us member_busy 11.049 ms
+  rep 8: 2.197 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.5 us max_lat 177.2 us member_busy 11.132 ms
+  rep 9: 2.202 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.5 us max_lat 179.4 us member_busy 11.032 ms
+  rep 10: 2.196 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.4 us max_lat 178.5 us member_busy 11.016 ms
+  rep 11: 2.319 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.0 us max_lat 180.8 us member_busy 11.393 ms
+  rep 12: 2.201 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.3 us max_lat 179.3 us member_busy 11.118 ms
+  rep 13: 2.196 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.5 us max_lat 178.3 us member_busy 10.985 ms
+  rep 14: 2.196 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.1 us max_lat 176.0 us member_busy 11.111 ms
+  rep 15: 2.197 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.0 us max_lat 179.3 us member_busy 11.029 ms
+  rep 16: 2.209 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.9 us max_lat 184.3 us member_busy 11.167 ms
+  rep 17: 2.197 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.1 us max_lat 177.3 us member_busy 11.128 ms
+  rep 18: 2.215 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 10.1 us max_lat 178.9 us member_busy 11.159 ms
+  rep 19: 2.206 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 11.4 us max_lat 184.8 us member_busy 11.119 ms
+pid 3024084 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.206 ms min 2.196 max 28.840
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3024084 cpu 12 ticks 12 vol 0 invol 0
+  tid 3024085 cpu 1 ticks 12 vol 1 invol 0
+  tid 3024086 cpu 9 ticks 12 vol 0 invol 1
+  tid 3024087 cpu 7 ticks 12 vol 0 invol 0
+  tid 3024088 cpu 13 ticks 12 vol 0 invol 2
+  tid 3024089 cpu 14 ticks 12 vol 0 invol 0
+  tid 3024090 cpu 3 ticks 11 vol 2 invol 1
+  tid 3024091 cpu 5 ticks 12 vol 0 invol 0
+  tid 3024092 cpu 10 ticks 12 vol 0 invol 6
+  tid 3024093 cpu 6 ticks 12 vol 0 invol 0
+  tid 3024094 cpu 15 ticks 12 vol 0 invol 0
+  tid 3024095 cpu 11 ticks 12 vol 0 invol 8
+  tid 3024096 cpu 0 ticks 10 vol 0 invol 9
+  tid 3024097 cpu 8 ticks 9 vol 0 invol 13
+  tid 3024098 cpu 2 ticks 9 vol 0 invol 13
+  tid 3024099 cpu 4 ticks 10 vol 0 invol 9
+  busy threads 16 on 16 distinct cpus (vol 3 invol 62)
+=== unpinned process 20 ===
+  rep 0: 55.265 ms publish 51 shares 186 members 15 park 5 unpark 11 mean_lat 365.2 us max_lat 5918.6 us member_busy 41.323 ms
+  rep 1: 17.416 ms publish 51 shares 186 members 15 park 0 unpark 4 mean_lat 85.1 us max_lat 2873.0 us member_busy 26.144 ms
+  rep 2: 4.483 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 21.8 us max_lat 1268.5 us member_busy 13.110 ms
+  rep 3: 2.247 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.5 us max_lat 117.7 us member_busy 10.907 ms
+  rep 4: 2.235 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 7.1 us max_lat 115.0 us member_busy 10.779 ms
+  rep 5: 2.233 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.3 us max_lat 53.8 us member_busy 10.833 ms
+  rep 6: 2.246 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.6 us max_lat 130.5 us member_busy 10.932 ms
+  rep 7: 2.230 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 9.7 us max_lat 175.4 us member_busy 10.912 ms
+  rep 8: 2.237 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.1 us max_lat 52.7 us member_busy 10.800 ms
+  rep 9: 2.235 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.9 us max_lat 53.6 us member_busy 10.965 ms
+  rep 10: 2.229 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.9 us max_lat 121.1 us member_busy 10.856 ms
+  rep 11: 2.240 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.4 us max_lat 117.5 us member_busy 10.950 ms
+  rep 12: 2.234 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 4.2 us max_lat 53.7 us member_busy 10.944 ms
+  rep 13: 2.241 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 5.8 us max_lat 120.2 us member_busy 10.884 ms
+  rep 14: 2.241 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.9 us max_lat 54.0 us member_busy 10.875 ms
+  rep 15: 2.227 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 6.7 us max_lat 127.1 us member_busy 10.986 ms
+  rep 16: 2.242 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.4 us max_lat 119.8 us member_busy 10.865 ms
+  rep 17: 2.232 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.7 us max_lat 53.3 us member_busy 10.795 ms
+  rep 18: 2.240 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.6 us max_lat 52.6 us member_busy 10.909 ms
+  rep 19: 2.232 ms publish 51 shares 186 members 15 park 0 unpark 0 mean_lat 3.9 us max_lat 53.4 us member_busy 10.826 ms
+pid 3024109 Cpus_allowed_list:	0-15 placement=unpinned places=[Threads] proc_bind=[Unpinned] pin_skips=0 w=16 n=512 reps=20 median 2.240 ms min 2.227 max 55.265
+  run [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] split [0, 0, 520, 60, 120, 80, 20, 20, 20, 20, 20, 20, 60, 0, 0, 60, 0] tiled 0 kernel 0 below_floor 14300
+  tid 3024109 cpu 3 ticks 9 vol 0 invol 9
+  tid 3024110 cpu 10 ticks 12 vol 0 invol 0
+  tid 3024111 cpu 2 ticks 11 vol 0 invol 7
+  tid 3024112 cpu 4 ticks 13 vol 0 invol 0
+  tid 3024113 cpu 15 ticks 13 vol 0 invol 0
+  tid 3024114 cpu 13 ticks 12 vol 1 invol 3
+  tid 3024115 cpu 5 ticks 12 vol 0 invol 0
+  tid 3024116 cpu 9 ticks 12 vol 1 invol 0
+  tid 3024117 cpu 6 ticks 13 vol 0 invol 0
+  tid 3024118 cpu 11 ticks 9 vol 0 invol 11
+  tid 3024119 cpu 14 ticks 13 vol 0 invol 0
+  tid 3024120 cpu 7 ticks 12 vol 1 invol 0
+  tid 3024121 cpu 0 ticks 8 vol 1 invol 7
+  tid 3024123 cpu 8 ticks 12 vol 0 invol 2
+  tid 3024124 cpu 1 ticks 12 vol 1 invol 1
+  tid 3024125 cpu 12 ticks 10 vol 0 invol 10
+  busy threads 16 on 16 distinct cpus (vol 5 invol 50)

@@ -1,0 +1,13 @@
+host: broccoli (shared lab workstation)
+cpu: AMD EPYC 7702P, nproc=64, SMT off, one NUMA node (0-63), 16 L3 domains of 4 cores
+frequency: schedutil governor, boost on
+kernel: Linux 6.8.0-151-generic x86_64
+rustc: rustc 1.96.0 (ac68faa20 2026-05-25)
+measured set: taskset -c 0-15 inside a 16-CPU Slurm allocation (Cpus_allowed_list 0-15; 4 L3 domains)
+time: 2026-12-27T21:32:34+09:00 to 21:32:41+09:00
+load average before: 1.39 4.12 2.88 (the 5- and 15-minute values include the preceding build)
+load average after: 3.72 4.52 3.03
+probe: faer/examples/team_mode_probe.rs at main e20d626887797c83243d8979ae690237d29e1b5c, --features team-trace
+command per process: taskset -c 0-15 target/release/examples/team_mode_probe --placement <unpinned|pack> 16 512 20
+one-thread reference: taskset -c 0-15 target/release/examples/team_mode_probe --placement pack 1 512 20
+slow: median (process) or time (repetition) >= 0.7 x the one-thread median of 5.954 ms
