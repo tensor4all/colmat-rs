@@ -3106,7 +3106,7 @@ mod gate_tests {
 	/// (100 ms) below that width and cheap (1 us) at it. A finite `2^1023` input must stay finite
 	/// through the row split instead of overflowing in a direct column route. The normal-scale
 	/// control gives the exact product.
-	#[cfg(all(feature = "rayon", feature = "threadteam"))]
+	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
 	#[test]
 	fn rank_one_capped_width_keeps_the_row_split_at_extreme_scale() {
 		use crate::utils::cost;
