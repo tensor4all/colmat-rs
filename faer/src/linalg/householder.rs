@@ -3102,6 +3102,129 @@ mod gate_tests {
 		}
 	}
 
+	/// Issue #497: a team one wider than `max_region_width`, whose dispatch row is expensive
+	/// (100 ms) below that width and cheap (1 us) at it. A finite `2^1023` input must stay finite
+	/// through the row split instead of overflowing in a direct column route. The normal-scale
+	/// control gives the exact product.
+	#[cfg(all(feature = "rayon", feature = "threadteam"))]
+	#[test]
+	fn rank_one_capped_width_keeps_the_row_split_at_extreme_scale() {
+		use crate::utils::cost;
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _turn = crate::utils::team::team_turn();
+		let width = cost::max_region_width(usize::MAX) + 1;
+		core::assert_eq!(cost::max_region_width(width), width - 1);
+		let (m, k) = (
+			Ord::max(
+				ROW_SPLIT_MIN_BASIS_BYTES / core::mem::size_of::<f64>(),
+				ROW_SPLIT_MIN_DEPTH * width,
+			),
+			width,
+		);
+		let ms = Duration::from_millis;
+		let us = Duration::from_micros;
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic).with(
+			DispatchKind::Team,
+			WidthCosts::from_anchors(&[
+				(2, ms(100)),
+				(width - 1, ms(100)),
+				(width, us(1)),
+			])
+			.expect("a valid row"),
+		);
+		let team = Pool::builder()
+			.threads(k)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(k)
+			.expect("an idle pool");
+		let mut exec = team.exec(k);
+		// one reflector with seven unit tail entries and tau = 4; one of them is in the last
+		// row task, so the first row partial cancels `-A + A` and the last contributes `A`
+		let v = |i: usize| {
+			if i == 0 || (1..=6).contains(&i) || i == m - 1 {
+				1.0f64
+			} else {
+				0.0
+			}
+		};
+		// the implicit unit head is not read
+		let basis = Mat::from_fn(m, 1, |i, _| if i == 0 { 99.0 } else { v(i) });
+		let factor = Mat::from_fn(1, 1, |_, _| 4.0f64);
+		let a = 2.0f64.powi(1023);
+		let mut mem = dyn_stack::MemBuffer::new(
+			apply_block_householder_on_the_left_in_place_scratch::<f64>(m, 1, k),
+		);
+		let mut run = |par: Par, target: &Mat<f64>| {
+			let mut out = target.clone();
+			let before = ROW_SPLITS.with(|count| count.get());
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				out.as_mut(),
+				par,
+				MemStack::new(&mut mem),
+			);
+			(out, ROW_SPLITS.with(|count| count.get()) - before)
+		};
+		let check_exact = |target: &Mat<f64>, out: &Mat<f64>| {
+			let dots: alloc::vec::Vec<f64> = (0..k)
+				.map(|j| {
+					(0..m)
+						.map(|i| v(i) * target[(i, j)])
+						.sum::<f64>()
+				})
+				.collect();
+			for j in 0..k {
+				for i in 0..m {
+					let want = target[(i, j)] - v(i) * dots[j] * 0.25;
+					core::assert_eq!(out[(i, j)], want, "{i}, {j}");
+				}
+			}
+		};
+		let pattern = |i: usize, j: usize| ((i * 5 + j * 11) % 9) as f64 - 4.0;
+		let mut target = Mat::<f64>::from_fn(m, k, pattern);
+		// `-A` at the head and `+A` at two tail entries of column 0, in the first and last
+		// row task
+		for i in 0..m {
+			target[(i, 0)] = 0.0;
+		}
+		target[(0, 0)] = -a;
+		target[(1, 0)] = a;
+		target[(m - 1, 0)] = a;
+
+		exec.team(|team| {
+			let mut par = Par::Team(team);
+			let (out, splits) = run(par.reborrow(), &target);
+			core::assert!(
+				out.as_ref()
+					.col_iter()
+					.all(|col| col.iter().all(|x| x.is_finite())),
+				"non-finite result: head = {:?}",
+				out[(0, 0)]
+			);
+			core::assert_eq!(out[(0, 0)], -1.25 * a);
+			core::assert_eq!(out[(1, 0)], 0.75 * a);
+			core::assert_eq!(out[(m - 1, 0)], 0.75 * a);
+			core::assert!(splits >= 1, "{splits}");
+			check_exact(&target, &out);
+
+			for j in 0..k {
+				for i in 0..m {
+					target[(i, j)] = pattern(i, j);
+				}
+			}
+			let (out_normal, splits) = run(par, &target);
+			core::assert!(splits >= 1, "{splits}");
+			check_exact(&target, &out_normal);
+		})
+		.expect("a team token");
+	}
+
 	fn matvec<T: ComplexField<Real = f64>>(
 		n: usize,
 		row_major: bool,

@@ -4,6 +4,10 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Performance
 
+- Reverted #496, the direct column-split route and width cap for a single Householder reflector:
+  measured against its parent on evo2 (4096x256, two runs per cell, jobs 5289-5318), no guard got
+  faster and four were 1.03-1.04x slower at 4T/8T. The overflow edge case stays guarded by the
+  row-split check that the change had bypassed.
 - Native `matmul` now routes tall products with tiny `k, n` (`k, n` in `2..=4` and
   `m * size_of::<T>() >= 256` bytes — i.e. `m >= 64` for `f32`, `m >= 32` for `f64`/`c32`,
   `m >= 16` for `c64` — on contiguous column-major `dst`/`lhs` when running sequentially) to
