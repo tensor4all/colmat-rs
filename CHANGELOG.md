@@ -50,6 +50,9 @@ Numbers are tensor4all/colmat-rs issues or PRs.
 
 ## Added
 
+- `linalg::lu::partial_pivoting::solve::solve_into` permutes an immutable RHS directly into a
+  separate output and shares the triangular solves, so the caller needs no RHS-sized permutation
+  scratch (#509).
 - `linalg::gevd::self_adjoint_to_standard_in_place` (with
   `self_adjoint_to_standard_in_place_scratch`) overwrites the lower triangle of a self-adjoint `A`
   with that of `L^-1 A L^-H` without allocating (LAPACK `?sygst` / `?hegst`, `itype = 1`) (#462).

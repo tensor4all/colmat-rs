@@ -27,6 +27,48 @@ pub fn solve_transpose_in_place_scratch<I: Index, T: ComplexField>(
 /// It requires no caller scratch. If the input may be overwritten, see
 /// [`solve_in_place`].
 ///
+/// # Examples
+///
+/// ```
+/// use colmat::dyn_stack::{MemBuffer, MemStack};
+/// use colmat::linalg::lu::partial_pivoting::factor::{
+///     lu_in_place, lu_in_place_scratch,
+/// };
+/// use colmat::linalg::lu::partial_pivoting::solve::solve_into;
+/// use colmat::{Mat, Par, ParShape};
+///
+/// let a = colmat::mat![[2.0_f64, 1.0], [1.0, 3.0]];
+/// let mut lu = a.clone();
+/// let mut perm = [0_usize; 2];
+/// let mut perm_inv = [0_usize; 2];
+/// let mut mem = MemBuffer::new(lu_in_place_scratch::<usize, f64>(
+///     2,
+///     2,
+///     ParShape::Seq,
+///     Default::default(),
+/// ));
+/// let (_, row_perm) = lu_in_place(
+///     lu.as_mut(),
+///     &mut perm,
+///     &mut perm_inv,
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+///     Default::default(),
+/// );
+/// let rhs = colmat::mat![[3.0_f64], [4.0]];
+/// let mut x = Mat::<f64>::zeros(2, 1);
+/// solve_into(
+///     x.as_mut(),
+///     lu.as_ref(),
+///     lu.as_ref(),
+///     row_perm,
+///     rhs.as_ref(),
+///     Par::Seq,
+/// );
+/// assert!((x[(0, 0)] - 1.0).abs() < 1e-12);
+/// assert!((x[(1, 0)] - 1.0).abs() < 1e-12);
+/// ```
+///
 /// # Panics
 ///
 /// Panics unless both factors are square with the same order, the row
