@@ -2196,7 +2196,16 @@ impl<T: ComplexField> Svd<T> {
 		self.S.as_ref()
 	}
 
-	/// returns the pseudoinverse of the original matrix $A$.
+	/// returns the pseudoinverse of the original $m \times n$ matrix $A$, with
+	/// shape $n \times m$
+	///
+	/// This allocates a new workspace and destination and calls
+	/// [`crate::linalg::svd::pseudoinverse_from_svd`] with its default threshold
+	/// `max(m, n) * eps`. To choose the cutoff or reuse caller-owned workspace
+	/// and destination, call
+	/// [`crate::linalg::svd::pseudoinverse_from_svd_with_tolerance`] with
+	/// [`crate::linalg::svd::pseudoinverse_from_svd_scratch`] and the borrowed
+	/// [`Self::U`], [`Self::S`] and [`Self::V`] factors.
 	pub fn pseudoinverse(&self, par: Par<'_>) -> Mat<T> {
 		let U = self.U();
 		let V = self.V();

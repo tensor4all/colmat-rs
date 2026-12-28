@@ -1101,8 +1101,12 @@ pub(crate) fn svd_scaled<T: ComplexField>(
 	}
 	Ok(scale)
 }
-/// computes the layout of the workspace required to compute a matrix's
-/// pseudoinverse, given the svd
+/// computes the layout of the workspace required to compute the pseudoinverse
+/// of an `nrows x ncols` matrix from its svd factors
+///
+/// [`pseudoinverse_from_svd`] and [`pseudoinverse_from_svd_with_tolerance`]
+/// take this workspace for an `nrows x ncols` input and an `ncols x nrows`
+/// destination.
 pub fn pseudoinverse_from_svd_scratch<T: ComplexField>(
 	nrows: usize,
 	ncols: usize,
@@ -1115,8 +1119,26 @@ pub fn pseudoinverse_from_svd_scratch<T: ComplexField>(
 		temp_mat_scratch::<T>(ncols, size),
 	])
 }
-/// computes a self-adjoint matrix's pseudoinverse, given the svd factors $S$,
-/// $U$ and $V$
+/// computes the pseudoinverse of a rectangular matrix $A$ of shape $m \times n$,
+/// given the svd factors $S$, $U$ and $V$
+///
+/// `pinv` has shape $n \times m$ and receives the truncated sum
+///
+/// $$A^+ = \sum_{\sigma_j > \text{tol}} \sigma_j^{-1} v_j u_j^H$$
+///
+/// over the first $k = \min(m, n)$ singular values $\sigma_j$ from the
+/// diagonal of `s`, with $u_j$ and $v_j$ the first $k$ columns of `u` (shape
+/// $m \times \ge k$) and `v` (shape $n \times \ge k$). The factors satisfy
+/// $A = U S V^H$, so both the full and thin [`svd`] layouts are accepted. The
+/// default threshold is
+///
+/// $$\text{tol} = \max(m, n) \cdot \varepsilon \cdot \sigma_{\max},$$
+///
+/// where $\sigma_{\max}$ is the largest diagonal entry of `s` in magnitude; a
+/// singular value is kept only when it is strictly greater than `tol`. See
+/// [`pseudoinverse_from_svd_with_tolerance`] for explicit tolerance
+/// parameters and for an example that reuses the factors, workspace and
+/// destination with two cutoffs.
 pub fn pseudoinverse_from_svd<T: ComplexField>(
 	pinv: MatMut<'_, T>,
 	s: DiagRef<'_, T>,
@@ -1138,8 +1160,85 @@ pub fn pseudoinverse_from_svd<T: ComplexField>(
 	);
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
-/// computes a self-adjoint matrix's pseudoinverse, given the svd factors $S$,
-/// $U$ and $V$, and tolerance parameters for determining zero singular values
+/// computes the pseudoinverse of a rectangular matrix $A$ of shape $m \times n$,
+/// given the svd factors $S$, $U$ and $V$ and tolerance parameters for
+/// determining zero singular values
+///
+/// `pinv` has shape $n \times m$ and receives the truncated sum
+///
+/// $$A^+ = \sum_{\sigma_j > \text{tol}} \sigma_j^{-1} v_j u_j^H,
+/// \qquad \text{tol} = \max(\text{abs\_tol}, \text{rel\_tol} \cdot \sigma_{\max}),$$
+///
+/// over the first $k = \min(m, n)$ singular values $\sigma_j$ from the
+/// diagonal of `s`, with $u_j$ and $v_j$ the first $k$ columns of `u` (shape
+/// $m \times \ge k$) and `v` (shape $n \times \ge k$). The factors satisfy
+/// $A = U S V^H$, so both the full and thin [`svd`] layouts are accepted. A
+/// singular value is kept only when it is strictly greater than `tol`, so a
+/// value equal to the threshold is dropped; $\sigma_{\max}$ is the largest
+/// diagonal entry of `s` in magnitude. [`pseudoinverse_from_svd`] uses
+/// `abs_tol = 0` and `rel_tol = max(m, n) * eps`.
+///
+/// # Panics
+///
+/// panics if `u.nrows() != m`, `v.nrows() != n`, `u.ncols() < k`,
+/// `v.ncols() < k`, `s.dim() < k`, or `pinv` does not have shape $n \times m$.
+///
+/// # Examples
+///
+/// Factor a `3 x 2` matrix once, then reuse its factors, one workspace and one
+/// destination for the default cutoff and for a cutoff equal to the smaller
+/// singular value:
+///
+/// ```
+/// use colmat::dyn_stack::{MemBuffer, MemStack};
+/// use colmat::linalg::svd::{
+///     pseudoinverse_from_svd, pseudoinverse_from_svd_scratch,
+///     pseudoinverse_from_svd_with_tolerance,
+/// };
+/// use colmat::{Mat, Par, ParShape};
+///
+/// let a = Mat::<f64>::from_fn(3, 2, |i, j| match (i, j) {
+///     (0, 0) => 4.0,
+///     (1, 1) => 1.0,
+///     _ => 0.0,
+/// });
+/// let (m, n) = a.shape();
+/// let svd = a.as_ref().thin_svd(Par::Seq).unwrap();
+/// let sigma_small = svd.S().column_vector()[1];
+///
+/// let mut mem = MemBuffer::new(pseudoinverse_from_svd_scratch::<f64>(
+///     m,
+///     n,
+///     ParShape::Seq,
+/// ));
+/// let mut pinv = Mat::<f64>::zeros(n, m);
+///
+/// // default threshold: both singular values are kept
+/// pseudoinverse_from_svd(
+///     pinv.as_mut(),
+///     svd.S(),
+///     svd.U(),
+///     svd.V(),
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+/// );
+/// assert!((pinv[(0, 0)] - 0.25).abs() < 1e-12);
+/// assert!((pinv[(1, 1)] - 1.0).abs() < 1e-12);
+///
+/// // cutoff equal to the smaller singular value: it is not > tol, so it drops
+/// pseudoinverse_from_svd_with_tolerance(
+///     pinv.as_mut(),
+///     svd.S(),
+///     svd.U(),
+///     svd.V(),
+///     sigma_small,
+///     0.0,
+///     Par::Seq,
+///     MemStack::new(&mut mem),
+/// );
+/// assert!((pinv[(0, 0)] - 0.25).abs() < 1e-12);
+/// assert!(pinv[(1, 1)].abs() < 1e-12);
+/// ```
 pub fn pseudoinverse_from_svd_with_tolerance<T: ComplexField>(
 	pinv: MatMut<'_, T>,
 	s: DiagRef<'_, T>,
