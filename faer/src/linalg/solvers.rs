@@ -2200,9 +2200,10 @@ impl<T: ComplexField> Svd<T> {
 	/// shape $n \times m$
 	///
 	/// This allocates a new workspace and destination and calls
-	/// [`crate::linalg::svd::pseudoinverse_from_svd`] with its default threshold
-	/// `max(m, n) * eps`. To choose the cutoff or reuse caller-owned workspace
-	/// and destination, call
+	/// [`crate::linalg::svd::pseudoinverse_from_svd`] with its default
+	/// threshold `max(m, n) * eps * sigma_max` (i.e. `abs_tol = 0` and
+	/// `rel_tol = max(m, n) * eps`). To choose the cutoff or reuse caller-owned
+	/// workspace and destination, call
 	/// [`crate::linalg::svd::pseudoinverse_from_svd_with_tolerance`] with
 	/// [`crate::linalg::svd::pseudoinverse_from_svd_scratch`] and the borrowed
 	/// [`Self::U`], [`Self::S`] and [`Self::V`] factors.

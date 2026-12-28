@@ -1180,8 +1180,10 @@ pub fn pseudoinverse_from_svd<T: ComplexField>(
 ///
 /// # Panics
 ///
-/// panics if `u.nrows() != m`, `v.nrows() != n`, `u.ncols() < k`,
-/// `v.ncols() < k`, `s.dim() < k`, or `pinv` does not have shape $n \times m$.
+/// With `m = u.nrows()`, `n = v.nrows()`, and `k = min(m, n)`, panics if
+/// `u.ncols() < k`, `v.ncols() < k`, `s.dim() < k`, `pinv` does not have shape
+/// $n \times m$, or `stack` has insufficient workspace (see
+/// [`pseudoinverse_from_svd_scratch`]).
 ///
 /// # Examples
 ///
