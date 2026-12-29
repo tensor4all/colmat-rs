@@ -971,8 +971,7 @@ pub(crate) fn par_width_time_upto(
 	match par {
 		#[cfg(feature = "threadteam")]
 		crate::Par::Team(team) => {
-			let max = max.min(max_region_width(team.size().get()));
-			par_width_team(team, estimate, sections, max)
+			par_width_team_impl(team, estimate, sections, max, true)
 		},
 		_ => {
 			let _ = (estimate, sections, max);
@@ -1042,7 +1041,21 @@ pub(crate) fn par_width_team(
 	sections: u32,
 	max: usize,
 ) -> usize {
-	let cap = team.size().get().min(max);
+	par_width_team_impl(team, estimate, sections, max, false)
+}
+
+/// [`par_width_team`] for a factorization or reduction region: the width is capped at
+/// [`max_region_width`] unless the team's dispatch row falls past that cap (a custom measured
+/// row, as in the extreme-scale row-split test), where the row itself prices the wider width.
+#[cfg(feature = "threadteam")]
+fn par_width_team_impl(
+	team: &threadteam::TeamExec<'_>,
+	estimate: Duration,
+	sections: u32,
+	max: usize,
+	region_cap: bool,
+) -> usize {
+	let mut cap = team.size().get().min(max);
 	// the cheap rejection first: a region that does not pay at the cheapest width of the table
 	// pays at none (a QR 128 asks hundreds of times)
 	if cap < 2
@@ -1054,6 +1067,20 @@ pub(crate) fn par_width_team(
 	let min_cost = costs.min_cost(threadteam::DispatchKind::Team);
 	if !pays_at(estimate, sections, min_cost) {
 		return 1;
+	}
+	if region_cap {
+		let capped = max_region_width(cap);
+		if cap > capped {
+			let d_cap = costs
+				.cost(threadteam::DispatchKind::Team, NonZeroUsize::new(capped).unwrap());
+			let d_next = costs.cost(
+				threadteam::DispatchKind::Team,
+				NonZeroUsize::new(capped + 1).unwrap(),
+			);
+			if d_next >= d_cap {
+				cap = capped;
+			}
+		}
 	}
 	let per_task_ns = min_cost.as_nanos().min(u64::MAX as u128) as f64;
 	// A team without a multi-node term prices a width from the table alone; read it from the
@@ -2047,8 +2074,9 @@ mod tests {
 		});
 	}
 
-	/// `par_width_time_upto` never chooses a width past `max_region_width`, even when a custom
-	/// dispatch row makes a wider width pay and look cheapest (colmat-rs#513).
+	/// `par_width_time_upto` never chooses a width past `max_region_width` when the dispatch
+	/// row does not fall there, even though a flat row with long work would prefer the wider
+	/// width (colmat-rs#513).
 	#[cfg(feature = "threadteam")]
 	#[test]
 	fn par_width_time_upto_stays_within_max_region_width() {
@@ -2060,12 +2088,8 @@ mod tests {
 		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
 			.with(
 				DispatchKind::Team,
-				WidthCosts::from_anchors(&[
-					(2, us(100)),
-					(cap, us(100)),
-					(width, us(1)),
-				])
-				.expect("a valid row"),
+				WidthCosts::from_anchors(&[(2, us(1)), (width, us(1))])
+					.expect("a valid row"),
 			);
 		let team = threadteam::Pool::builder()
 			.threads(width)
@@ -2077,7 +2101,7 @@ mod tests {
 			.expect("an idle pool");
 		let mut exec = team.exec(width);
 		exec.team(|mut t| {
-			// A long region would choose `width` (cheap) without the cap.
+			// A long region would choose `width` on this flat row without the cap.
 			let est = Duration::from_millis(50);
 			let w = super::par_width_time_upto(
 				&crate::Par::Team(t.reborrow()),
