@@ -1042,6 +1042,25 @@ mod matvec_rowmajor {
 mod matvec_colmajor {
 	use super::*;
 	use crate::col::ColMut;
+
+	/// From this many rows a square (`m == k`) column-major product streams whole columns in
+	/// parallel instead of splitting rows: the row split fragments each participant's columns
+	/// into `m / width`-row slices, which stops paying once the block is large (`colmat-rs#512`).
+	///
+	/// Measured on the `f64` column-major triangular solve (`k = 1`, upper, order F) on Zen 5
+	/// (Ryzen AI 9 HX 470), row split / column split medians of 81 calls at 4T and 8T: `n = 512`
+	/// (products up to 256): 21.9/23.6 and 22.1/22.8 us; `n = 768` (top product 384, `ld = 768`,
+	/// column span 2.25 MiB): 47.5/40.5 and 37.8/38.7 us (row still wins at 8T); `n = 1024`
+	/// (top product 512, `ld = 1024`, span 4 MiB): 71.5/59.3 and 54.6/54.0 us; `n = 1536`
+	/// (top product 768 and two 384 with `ld = 1536`, span 4.5 MiB): 276.6/208.3 and 218.6/123.2
+	/// us. The 384-row child is therefore switched to the column split only when its columns
+	/// span at least 4 MiB, which keeps `n = 768` unchanged.
+	const SQUARE_COLUMN_SPLIT_MIN: usize = 512;
+	/// A 384-row square product takes the column split when `k * col_stride * size_of::<T>()`
+	/// reaches this span (see the table above: 2.25 MiB row split won at 8T, 4 MiB and 4.5 MiB
+	/// column split won at both 4T and 8T).
+	const LARGE_SPAN_SQUARE_COLUMN_SPLIT_MIN: usize = 384;
+	const LARGE_SPAN_SQUARE_COLUMN_SPLIT_BYTES: usize = 4 * 1024 * 1024;
 	#[cfg(feature = "rayon")]
 	use dyn_stack::StackReq;
 
@@ -1322,10 +1341,13 @@ mod matvec_colmajor {
 		};
 		// Split rows when the destination can give every participant at least four cache lines
 		// of rows: each participant then owns disjoint cache lines of `dst` and walks the K
-		// columns in order, with no partial buffer and no reduction (colmat-rs#43). When `m` is
-		// narrower than that, prefer the column split (contiguous column streaming, zero false
-		// sharing, followed by a parallel row-chunk or binary-tree reduction); if the column split
-		// does not pay (e.g. `K == 1` or small `K`), fall back to a row split capped at `m`.
+		// columns in order, with no partial buffer and no reduction (colmat-rs#43). A wide product
+		// streams whole columns instead; so does a square product from 512 rows, or from 384 rows
+		// when its columns span at least 4 MiB, whose row split fragmented each participant's
+		// columns into `m / width`-row slices and measured slower than the column split on Zen 5
+		// at 4T and 8T (colmat-rs#512; the scan is beside `SQUARE_COLUMN_SPLIT_MIN`). Below those
+		// sizes the square row split still wins, and when the column split does not pay (e.g.
+		// `K == 1` or small `K`), fall back to a row split capped at `m`.
 		let m = *lhs.nrows();
 		let k = *lhs.ncols();
 		let elem_size = core::mem::size_of::<T>();
@@ -1335,9 +1357,17 @@ mod matvec_colmajor {
 			1
 		};
 		let min_row_slice = cl_elems.saturating_mul(4);
+		let square_column_split = m == k
+			&& (m >= SQUARE_COLUMN_SPLIT_MIN
+				|| (m >= LARGE_SPAN_SQUARE_COLUMN_SPLIT_MIN
+					&& k.saturating_mul(lhs.col_stride().unsigned_abs())
+						.saturating_mul(elem_size)
+						>= LARGE_SPAN_SQUARE_COLUMN_SPLIT_BYTES));
 		let (width, row_split) = if width < 2 {
 			(1, false)
-		} else if m >= min_row_slice.saturating_mul(width) {
+		} else if (m > k || (m == k && !square_column_split))
+			&& m >= min_row_slice.saturating_mul(width)
+		{
 			(width, true)
 		} else {
 			match column_split_width::<T>(&par, m, k, width) {
@@ -4386,11 +4416,15 @@ mod tests {
 		//      `700 * 32 * 0.1 = 2240 ns >= 1800 ns`).
 		//    - c64 (`min_row_slice = 16`, `16 * 32 = 512`): `m = 450` (`450 < 512`,
 		//      `450 * 32 * 0.34 = 4896 ns >= 1800 ns`).
-		// 4. Wide `m = 300, k = 128` at width 7: cache-line-aligned row split.
+		// 4. Small square `m = 256, k = 256` at width 7: cache-line-aligned row split.
+		// 5. Large square `m = 512, k = 512` at width 7: column split + binary-tree reduction.
+		// 6. Tall `m = 300, k = 128` at width 7: cache-line-aligned row split.
 		for (m, k, width, path) in [
 			(4usize, 16384usize, team_width, Path::Tree),
 			(64, 1024, team_width, Path::Tree),
 			(700, 1024, 32, Path::RowChunk),
+			(256, 256, team_width, Path::RowSplit),
+			(512, 512, team_width, Path::Tree),
 			(300, 128, team_width, Path::RowSplit),
 		] {
 			let team = make_team(width);
