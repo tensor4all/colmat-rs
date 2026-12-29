@@ -15,9 +15,9 @@ and was unchanged.
 
 ## Decision
 
-Keep the row split for tall (`m > k`) products, for square products below 512 rows, and for the
-existing fallbacks where the column split does not pay. Use the column split for a square product
-from 512 rows, or from 384 rows when the product's column span
+Keep the row split for tall and wide (`m != k`) products, for square products below 512 rows,
+and for the existing fallbacks where the column split does not pay. Use the column split for a
+square product from 512 rows, or from 384 rows when the product's column span
 (`k * col_stride * size_of::<T>()`) is at least 4 MiB. The span condition keeps `n = 768`'s
 384-row top product on the row split, where the 8T full solve was 37.8 us with the row split and
 38.7 us with the column split, while `n = 1536`'s 384-row children (`ld = 1536`, span 4.5 MiB)
@@ -32,9 +32,12 @@ Rejected alternatives:
 - A 384-row threshold without the span condition regressed `n = 768` 8T by 2.4%.
 
 The focused test extends
-`linalg::matmul::tests::matvec_colmajor_parallel_tree_and_row_chunk_reductions` with the small
-square row-split (`256 x 256`) and large square column-split (`512 x 512`) paths, checking the
-pinned summation order bit for bit for `f64` and `c64`.
+`linalg::matmul::tests::matvec_colmajor_parallel_tree_and_row_chunk_reductions` with the wide
+row-split (`300 x 1024`), small square row-split (`256 x 256`) and large square column-split
+(`512 x 512`) paths, and pins both sides of the 4 MiB span boundary at `384 x 384` (for `f64`,
+`col_stride` 768 gives 2.25 MiB and the row split, 1536 gives 4.5 MiB and the column split; for
+`c64`, `col_stride` 384 and 768 respectively). It checks the pinned summation order bit for bit
+for `f64` and `c64`, and covers the new dispatch branches for `f32`.
 
 ## Measurements (local host, diagnostic)
 
@@ -43,7 +46,7 @@ governor `performance`; `rustc` 1.99.0, release build, `--profile release`. The 
 column-major `n x n`, upper triangular, `f64`, `k = 1`, `solve_upper_triangular_in_place` on a
 held threadteam team, median of 81 calls, alternating before/after runs; the host was shared
 (load average about 1.5-3.5) and boost was not off. Before = `main` `f62ce33d`; after = the
-branch head.
+measured perf commit `11e70abe` (the later fix round keeps these square paths unchanged).
 
 | `n` | 4T before | 4T after | 8T before | 8T after |
 | ---: | ---: | ---: | ---: | ---: |

@@ -6,15 +6,17 @@ upstream `faer`.
 ## Pending: `triangular_solve` column-major large square products stream columns (#512)
 
 - **EXPERIMENT (local shared-host paired scan on Ryzen AI 9 HX 470; evo2 quiet-host campaign acceptance open)**:
-  `linalg::matmul`'s `matvec_colmajor` keeps its cache-line-aligned row split for tall products,
-  small square products and the existing fallbacks, but routes a square (`m == k`) product from
-  512 rows, or from 384 rows when `k * col_stride * size_of::<T>()` reaches 4 MiB, to the column
-  split. In the column-major `f64` `triangular_solve` (`k = 1`) this removes the row split's
-  fragmented `m / width`-row column slices from the large recursive products: local diagnostic
-  medians of 81 calls at `n = 1024` moved 71.3 -> 59.7 us (4T) and `n = 1536` moved 274.7 -> 200.8
-  us (4T) and 219.5 -> 124.2 us (8T), with `n = 512` and `n = 768` unchanged. Guarded by
+  `linalg::matmul`'s `matvec_colmajor` keeps its cache-line-aligned row split for tall and wide
+  (`m != k`) products, small square products and the existing fallbacks, but routes a square
+  (`m == k`) product from 512 rows, or from 384 rows when `k * col_stride * size_of::<T>()`
+  reaches 4 MiB, to the column split. In the column-major `f64` `triangular_solve` (`k = 1`) this
+  removes the row split's fragmented `m / width`-row column slices from the large recursive
+  products: local diagnostic medians of 81 calls at `n = 1024` moved 71.3 -> 59.7 us (4T) and
+  `n = 1536` moved 274.7 -> 200.8 us (4T) and 219.5 -> 124.2 us (8T), with `n = 512` and `n = 768`
+  unchanged. Guarded by
   `linalg::matmul::tests::matvec_colmajor_parallel_tree_and_row_chunk_reductions`, which pins the
-  small square row split and large square column split bit for bit for `f64` and `c64`.
+  wide and small square row splits, the large square column split, and both sides of the 4 MiB
+  span boundary bit for bit for `f64` and `c64`, with `f32` covering the new dispatch branches.
   [Record](docs/worklogs/2026-12-29-triangular-solve-f-order-column-split-512.md).
 
 ## Partial-pivot LU solve into a separate output

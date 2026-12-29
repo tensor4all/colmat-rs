@@ -15,7 +15,8 @@ reduction is only `m * width` elements. Measured on the `f64` column-major trian
 71.3 to 59.7 us, and the 768/384 products of `n = 1536` from 274.7 to 200.8 us (4T) and 219.5 to
 124.2 us (8T) when the large square blocks switched to the column split. Small squares (`n = 512`,
 256-row products) and `n = 768`'s 384-row block with `ld = 768` still preferred the row split, so
-the gate is a size and column-span threshold, not every square (`docs/worklogs/2026-12-29-triangular-solve-f-order-column-split-512.md`).
+the gate is a size and column-span threshold, not every square; tall and wide (`m != k`) products
+keep the row split (`docs/worklogs/2026-12-29-triangular-solve-f-order-column-split-512.md`).
 
 ## Measure the breakdown before designing
 
