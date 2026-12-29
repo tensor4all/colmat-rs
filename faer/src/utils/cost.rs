@@ -1071,8 +1071,10 @@ fn par_width_team_impl(
 	if region_cap {
 		let capped = max_region_width(cap);
 		if cap > capped {
-			let d_cap = costs
-				.cost(threadteam::DispatchKind::Team, NonZeroUsize::new(capped).unwrap());
+			let d_cap = costs.cost(
+				threadteam::DispatchKind::Team,
+				NonZeroUsize::new(capped).unwrap(),
+			);
 			let d_next = costs.cost(
 				threadteam::DispatchKind::Team,
 				NonZeroUsize::new(capped + 1).unwrap(),

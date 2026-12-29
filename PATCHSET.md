@@ -11,7 +11,8 @@ upstream `faer`.
   dispatch anchor (8) instead of the extrapolated 16; `par_width_team` prices
   candidate widths from the `DispatchCosts` copy it already takes when the team
   has no multi-node term. The direct GEMM kernel/tile route keeps its uncapped
-  widths. Local i9-13900HX probe with the `x86_64-avx512` model (4T vs 16T,
+  widths, and a custom dispatch row that falls past the anchor keeps the wider
+  width. Local i9-13900HX probe with the `x86_64-avx512` model (4T vs 16T,
   15 reps): `householder_apply f64 1024x64` 0.318 -> 0.167 ms,
   `qr f64 1024x64` 1.466 -> 1.225 ms, `lu c64 1024x64` 0.816 -> 0.784 ms,
   `lu f64 64x1024` 0.182 -> 0.144 ms, row-major variants improved 3-22 %, 4T
