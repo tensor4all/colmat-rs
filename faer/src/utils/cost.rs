@@ -949,9 +949,15 @@ pub(crate) fn max_region_width(degree: usize) -> usize {
 			| HostClass::Generic => 6,
 		}
 	}
-	// one doubling past the measured range: the extrapolation of an extrapolation is not
-	// defended by any measurement
-	degree.min(largest_measured_width() * 2)
+	// `x86_64-avx512` stops at its last measured anchor (8): above it the dispatch row is a
+	// linear extrapolation, and at 16 participants a factorization region's repeated sections
+	// were slower than at 4 and 8 (colmat-rs#513). Other classes keep one doubling past their
+	// measured range, as before.
+	let factor = match HostClass::detect() {
+		HostClass::X86_64Avx512 => 1,
+		_ => 2,
+	};
+	degree.min(largest_measured_width() * factor)
 }
 
 /// [`par_width_time`] among the widths up to `max` (a region that cannot use more participants,
@@ -964,7 +970,10 @@ pub(crate) fn par_width_time_upto(
 ) -> usize {
 	match par {
 		#[cfg(feature = "threadteam")]
-		crate::Par::Team(team) => par_width_team(team, estimate, sections, max),
+		crate::Par::Team(team) => {
+			let max = max.min(max_region_width(team.size().get()));
+			par_width_team(team, estimate, sections, max)
+		},
 		_ => {
 			let _ = (estimate, sections, max);
 			1
@@ -1041,16 +1050,27 @@ pub(crate) fn par_width_team(
 	{
 		return 1;
 	}
-	let min_cost = team
-		.dispatch_costs()
-		.min_cost(threadteam::DispatchKind::Team);
+	let costs = team.dispatch_costs();
+	let min_cost = costs.min_cost(threadteam::DispatchKind::Team);
 	if !pays_at(estimate, sections, min_cost) {
 		return 1;
 	}
 	let per_task_ns = min_cost.as_nanos().min(u64::MAX as u128) as f64;
-	par_width_by(estimate, sections, cap, per_task_ns, |w| {
-		team.dispatch_cost(w)
-	})
+	// A team without a multi-node term prices a width from the table alone; read it from the
+	// copy taken once instead of asking the token per width (the scan is on the hot path of
+	// small gates, and its cost grew with the degree, colmat-rs#513).
+	let nz2 = NonZeroUsize::new(2).unwrap();
+	let cached = costs.cost(threadteam::DispatchKind::Team, nz2)
+		== team.dispatch_cost(nz2);
+	if cached {
+		par_width_by(estimate, sections, cap, per_task_ns, |w| {
+			costs.cost(threadteam::DispatchKind::Team, w)
+		})
+	} else {
+		par_width_by(estimate, sections, cap, per_task_ns, |w| {
+			team.dispatch_cost(w)
+		})
+	}
 }
 
 /// [`par_width_time`] of `units` of work at `rate`: the width the region runs at (1:
@@ -2025,6 +2045,51 @@ mod tests {
 				1
 			);
 		});
+	}
+
+	/// `par_width_time_upto` never chooses a width past `max_region_width`, even when a custom
+	/// dispatch row makes a wider width pay and look cheapest (colmat-rs#513).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn par_width_time_upto_stays_within_max_region_width() {
+		use threadteam::{DispatchCosts, DispatchKind, WidthCosts};
+		let _turn = crate::utils::team::team_turn();
+		let cap = super::max_region_width(usize::MAX);
+		let width = cap + 1;
+		let us = Duration::from_micros;
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(
+				DispatchKind::Team,
+				WidthCosts::from_anchors(&[
+					(2, us(100)),
+					(cap, us(100)),
+					(width, us(1)),
+				])
+				.expect("a valid row"),
+			);
+		let team = threadteam::Pool::builder()
+			.threads(width)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(width)
+			.expect("an idle pool");
+		let mut exec = team.exec(width);
+		exec.team(|mut t| {
+			// A long region would choose `width` (cheap) without the cap.
+			let est = Duration::from_millis(50);
+			let w = super::par_width_time_upto(
+				&crate::Par::Team(t.reborrow()),
+				est,
+				1,
+				usize::MAX,
+			);
+			assert!(w <= cap, "chose {w} past max_region_width {cap}");
+			let w = super::par_width_time(&crate::Par::Team(t), est, 1);
+			assert!(w <= cap, "chose {w} past max_region_width {cap}");
+		})
+		.expect("team token");
 	}
 
 	/// A region that pays at full width but has lower predicted parallel cost narrower must choose
