@@ -831,7 +831,7 @@ fn lblt_blocked<T: ComplexField>(
 		if A_left.ncols() > 0 {
 			// one section over the columns left of the block, at the widest width that pays for
 			// its row swaps (it was split over the whole degree, whatever its size)
-			let width = crate::utils::cost::par_width::<T>(
+			let width = crate::utils::cost::par_width_region::<T>(
 				&par,
 				A_left.ncols().saturating_mul(next - k),
 				rate::lu_swap(),

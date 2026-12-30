@@ -1265,10 +1265,10 @@ pub struct PartialPivLuParams {
 	/// ([`ParShape::dispatch_cost`]), per region: the trailing update of a recursion level
 	/// (2 sections) and the swap stage (4 sections). [`ParThreshold::Fixed`] restores a fixed
 	/// floor, [`ParThreshold::Never`] disables parallelism. The trailing update and the swap
-	/// stage keep separate rules. A derived width is also capped at twice the largest width the
-	/// host's dispatch row measures (`cost::max_region_width`): a factorization opens hundreds of
-	/// sections, and past the row's last anchor a section's cost is an extrapolation that
-	/// misses its tail.
+	/// stage keep separate rules. A derived width is also capped at `cost::max_region_width`:
+	/// the host's last measured dispatch anchor (8 on `x86_64-avx512`) or twice that width on
+	/// the other host classes. A factorization opens hundreds of sections, and past the row's
+	/// last anchor a section's cost is an extrapolation that misses its tail.
 	pub par_threshold: ParThreshold,
 	/// factor at most this many columns (see
 	/// [rank truncation](PartialPivLuParams#rank-truncation))

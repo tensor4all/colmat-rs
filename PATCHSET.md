@@ -5,19 +5,32 @@ upstream `faer`.
 
 ## Region width cap and cached dispatch scan (#513)
 
-- **EXPERIMENT (local non-campaign simulation; evo2 acceptance open)**:
-  `par_width_time_upto` now caps the width it asks of the cost model at
-  `max_region_width`, which for `x86_64-avx512` stops at its last measured
-  dispatch anchor (8) instead of the extrapolated 16; `par_width_team` prices
-  candidate widths from the `DispatchCosts` copy it already takes when the team
-  has no multi-node term. The direct GEMM kernel/tile route keeps its uncapped
-  widths, and a custom dispatch row that falls past the anchor keeps the wider
-  width. Local i9-13900HX probe with the `x86_64-avx512` model (4T vs 16T,
-  15 reps): `householder_apply f64 1024x64` 0.318 -> 0.167 ms,
-  `qr f64 1024x64` 1.466 -> 1.225 ms, `lu c64 1024x64` 0.816 -> 0.784 ms,
-  `lu f64 64x1024` 0.182 -> 0.144 ms, row-major variants improved 3-22 %, 4T
-  medians unchanged. `eigh f64 64` remains 1.11x at 16T (D&C joins are not
-  region-width gated) and tiny GEMM keeps a ~9 % residual on this host.
+- **EXPERIMENT (evo2 acceptance open)**:
+  `max_region_width` stops at the last measured dispatch anchor (8) for
+  `x86_64-avx512` and keeps one doubling past the measured width on the other
+  host classes (12 on `aarch64-apple`/generic/scalar, 128 on `x86_64-avx2`).
+  The cap is applied explicitly at the repeated-section factorization,
+  Householder and EVD call sites (`par_width_time_upto_region`,
+  `par_width_upto_region`, `par_width_region`, `par_width_team_region`, and
+  `ParThreshold::Derived`), only when the team carries the host class's default
+  dispatch row; a caller-supplied dispatch row is left uncapped (the #497
+  extreme-scale guard and the dispatch-boundary tests). `par_width_time_upto`,
+  `par_width_upto`, `par_width_team`, matvec/rank-update, `triangular_solve`,
+  sparse matmul, triangular matmul and GEMM stay uncapped as on `main`.
+  `par_width_team` prices candidate widths from the `DispatchCosts` copy it
+  already takes when the team has no multi-node term. Blast radius on
+  `x86_64-avx512`: repeated-section LU/full-pivoting LU/QR/SVD/EVD/Cholesky/
+  Pfaffian/Householder regions cap at 8 instead of 13-16; on other host classes
+  the cap values are unchanged from `main` but now also reach the newly capped
+  repeated-section sites (they can bind on `aarch64-apple` teams wider than 12).
+  Tested on `x86_64-avx512` (`evo-w12`, Ryzen AI 9 HX 470, rustc 1.99.0):
+  `cargo test --profile ci -p colmat --lib` 1200 passed, 0 failed, 207 ignored
+  (including the four tests that failed at the previous head; `utils::cost::tests`
+  33 passed); `cargo clippy --profile ci -p colmat --lib -- -D warnings` clean.
+  The earlier i9-13900HX AVX2 probe with the `x86_64-avx512` model is a
+  width-model simulation from the previous head, not AVX-512 hardware or a
+  measurement of the revised cap; quiet-host `evo2` before/after rows are
+  pending from the bench lead and no timing claim is made for the revised cap.
   [Record](docs/worklogs/2026-12-28-self-scaling-region-width.md).
 
 ## Partial-pivot LU solve into a separate output

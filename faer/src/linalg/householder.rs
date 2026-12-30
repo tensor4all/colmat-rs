@@ -324,7 +324,7 @@ fn upgrade_impl<T: ComplexField>(
 	#[cfg(feature = "par-trace")]
 	crate::utils::cost::trace::shape("upgrade_above_floor", deep_rows, n, n);
 	let width = if deep_rows >= 2 * n {
-		crate::utils::cost::par_width_upto::<T>(
+		crate::utils::cost::par_width_upto_region::<T>(
 			&par,
 			deep_rows.saturating_mul(n).saturating_mul(n),
 			crate::utils::cost::rate::gemm_mac(),
@@ -416,7 +416,7 @@ fn upgrade_impl<T: ComplexField>(
 		#[cfg(feature = "par-trace")]
 		crate::utils::cost::trace::shape("upgrade_deep", rows, n, n);
 		let threads = if rows >= 2 * n {
-			crate::utils::cost::par_width_upto::<T>(
+			crate::utils::cost::par_width_upto_region::<T>(
 				&par,
 				rows.saturating_mul(n).saturating_mul(n),
 				crate::utils::cost::rate::gemm_mac(),
@@ -987,9 +987,15 @@ fn apply_block_householder_on_the_left_in_place_generic<
 			);
 			// the split: the widest number of tasks (at most `K`) that pays for its one section;
 			// the region: the widest width that pays, shared out among the tasks
-			let tasks =
-				crate::utils::cost::par_width_time_upto(&par, est, 1, n_tasks);
-			let width = crate::utils::cost::par_width_time(&par, est, 1);
+			let tasks = crate::utils::cost::par_width_time_upto_region(
+				&par, est, 1, n_tasks,
+			);
+			let width = crate::utils::cost::par_width_time_upto_region(
+				&par,
+				est,
+				1,
+				usize::MAX,
+			);
 			#[cfg(feature = "par-trace")]
 			#[cfg(feature = "rayon")]
 			{
@@ -1201,7 +1207,7 @@ fn should_split_rows<T: ComplexField>(
 			.saturating_mul(core::mem::size_of::<T>())
 			>= ROW_SPLIT_MIN_BASIS_BYTES
 		&& m >= ROW_SPLIT_MIN_DEPTH.saturating_mul(k)
-		&& crate::utils::cost::par_width_time_upto(
+		&& crate::utils::cost::par_width_time_upto_region(
 			par,
 			crate::utils::cost::block_apply_estimate::<T>(m, n, k),
 			3,
