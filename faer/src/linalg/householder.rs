@@ -823,7 +823,7 @@ fn apply_block_householder_on_the_left_in_place_generic<
 		N.unbound(),
 		matrix.ncols().unbound(),
 	);
-	let big_rank_one = crate::utils::cost::par_width::<T>(
+	let big_rank_one = crate::utils::cost::par_width_region::<T>(
 		&par,
 		householder_basis
 			.nrows()

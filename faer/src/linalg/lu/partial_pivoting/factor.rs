@@ -543,7 +543,7 @@ const SWAP_STAGE_SECTIONS: u32 = 4;
 /// matrix, the last of a tall one): one split of the columns over the whole budget.
 const SWAP_ONE_SIDE_SECTIONS: u32 = 1;
 use crate::utils::cost::{
-	gemm_ns_per_mac, max_region_width, par_width_time_upto, rate, serial_time,
+	gemm_ns_per_mac, par_width_time_upto_region, rate, serial_time,
 };
 use crate::utils::thread::with_width;
 
@@ -569,7 +569,7 @@ fn trailing_update_width<T: ComplexField>(
 				b.saturating_mul(b) / 2 + rows.saturating_mul(b),
 			);
 			// the region also applies the left half's `b` row swaps to its `cols` columns
-			return par_width_time_upto(
+			return par_width_time_upto_region(
 				par,
 				serial_time(macs, gemm_ns_per_mac::<T>())
 					+ serial_time(
@@ -577,7 +577,7 @@ fn trailing_update_width<T: ComplexField>(
 						rate::lu_swap().of::<T>(),
 					),
 				TRAILING_UPDATE_SECTIONS,
-				max_region_width(par.degree()),
+				usize::MAX,
 			);
 		},
 	};
@@ -613,7 +613,7 @@ fn swap_stage_width<T: ComplexField>(
 				1
 			}
 		},
-		ParThreshold::Derived => par_width_time_upto(
+		ParThreshold::Derived => par_width_time_upto_region(
 			par,
 			serial_time(n.saturating_mul(cols), rate::lu_swap().of::<T>()),
 			if one_side {
@@ -621,7 +621,7 @@ fn swap_stage_width<T: ComplexField>(
 			} else {
 				SWAP_STAGE_SECTIONS
 			},
-			max_region_width(par.degree()),
+			usize::MAX,
 		),
 	}
 }
@@ -1265,10 +1265,12 @@ pub struct PartialPivLuParams {
 	/// ([`ParShape::dispatch_cost`]), per region: the trailing update of a recursion level
 	/// (2 sections) and the swap stage (4 sections). [`ParThreshold::Fixed`] restores a fixed
 	/// floor, [`ParThreshold::Never`] disables parallelism. The trailing update and the swap
-	/// stage keep separate rules. A derived width is also capped at `cost::max_region_width`:
-	/// the host's last measured dispatch anchor (8 on `x86_64-avx512`) or twice that width on
-	/// the other host classes. A factorization opens hundreds of sections, and past the row's
-	/// last anchor a section's cost is an extrapolation that misses its tail.
+	/// stage keep separate rules. A derived width is also capped at `cost::max_region_width`
+	/// when the team carries the host class's default dispatch row: the host's last measured
+	/// dispatch anchor (8 on `x86_64-avx512`) or twice that width on the other host classes; a
+	/// caller-supplied dispatch row is left uncapped. A factorization opens hundreds of
+	/// sections, and past the row's last anchor a section's cost is an extrapolation that
+	/// misses its tail.
 	pub par_threshold: ParThreshold,
 	/// factor at most this many columns (see
 	/// [rank truncation](PartialPivLuParams#rank-truncation))

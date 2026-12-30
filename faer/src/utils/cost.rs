@@ -250,9 +250,10 @@ impl ParThreshold {
 	/// sections runs at on `par` (1: sequential); the caller runs it on a sub-team of that width
 	/// ([`with_width`](crate::utils::thread::with_width)).
 	///
-	/// [`Derived`](Self::Derived) is [`par_width`] of `units * rate`, the paying width with the
-	/// lowest predicted parallel cost; an explicit [`Fixed`](Self::Fixed) floor keeps its rule,
-	/// the whole degree when `units >= floor`; [`Never`](Self::Never) is 1.
+	/// [`Derived`](Self::Derived) is [`par_width_region`] of `units * rate`, the paying width
+	/// with the lowest predicted parallel cost, capped at [`max_region_width`] when the team
+	/// carries the host class's default dispatch row; an explicit [`Fixed`](Self::Fixed) floor
+	/// keeps its rule, the whole degree when `units >= floor`; [`Never`](Self::Never) is 1.
 	#[cfg_attr(feature = "par-trace", track_caller)]
 	pub(crate) fn region_width<T: crate::ComplexField>(
 		self,
@@ -855,7 +856,7 @@ pub(crate) fn par_can_pay_ns(
 /// `sections` sections on `par` at any width, from the token's dispatch table once (a token
 /// answers the table by value; asking it per step of a small factorization was a fixed cost).
 /// A region below this cannot pay at any width, so its gate can skip the cost model; a region at
-/// or above it takes exactly the decision [`par_width`] takes.
+/// or above it takes exactly the decision [`par_width_region`] takes.
 #[inline]
 pub(crate) fn derived_floor_units<T: crate::ComplexField>(
 	par: &crate::Par,
@@ -944,10 +945,9 @@ pub(crate) fn max_region_width(degree: usize) -> usize {
 	degree.min(largest_measured_width() * factor)
 }
 
-/// The width search described by [`par_width_time_upto_region`] among the widths up to `max` (a
-/// region that cannot use more participants, such as a split into at most `max` tasks). This is
-/// the uncapped search used by single-section callers (matvec, solves, sparse products); see
-/// [`par_width_time_upto_region`] for the capped search of repeated-section regions.
+/// The uncapped width search of [`par_width_by`] among the widths up to `max` (a region that
+/// cannot use more participants, such as a split into at most `max` tasks), used by
+/// single-section callers (matvec, solves, sparse products).
 pub(crate) fn par_width_time_upto(
 	par: &crate::Par,
 	estimate: Duration,
@@ -2191,6 +2191,32 @@ mod tests {
 				usize::MAX,
 			);
 			assert_eq!(w, width, "falling custom row was capped to {w}");
+		})
+		.expect("team token");
+		// A flat caller-supplied row (equal anchors at 2, 4 and 6, growing linearly above 6)
+		// is exempt from the cap as well.
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(
+				DispatchKind::Team,
+				WidthCosts::new([us(1), us(1), us(1)]),
+			);
+		let team = Pool::builder()
+			.threads(width)
+			.acquire_timeout(Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(width)
+			.expect("an idle pool");
+		let mut exec = team.exec(width);
+		exec.team(|t| {
+			let w = super::par_width_time_upto_region(
+				&crate::Par::Team(t),
+				est,
+				1,
+				usize::MAX,
+			);
+			assert_eq!(w, width, "flat custom row was capped to {w}");
 		})
 		.expect("team token");
 	}
