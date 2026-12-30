@@ -574,45 +574,45 @@ pub(super) fn qr_algorithm<T: RealField>(
 	Ok(())
 }
 /// The width the secular-equation root loop of a bidiagonal SVD merge runs at on `par` (1:
-/// serial): the widest width that pays for the loop's estimated serial time, `n + m^2` units
-/// (the `n` roots plus `m^2` pole work for the `m` nonzero entries of `col0`) at
+/// serial): the widest width that pays for the loop's estimated serial time, `m^2` units of
+/// pole work for the `m` nonzero entries of `col0`, at
 /// [`bidiag_svd_roots`](crate::utils::cost::rate::bidiag_svd_roots), one section, never more
-/// than `n`.
+/// than `m`.
 fn bidiag_svd_roots_width<T: RealField>(
 	par: &Par,
-	n: usize,
+	_n: usize,
 	m: usize,
 ) -> usize {
 	crate::utils::cost::par_width_upto::<T>(
 		par,
-		n.saturating_add(m.saturating_mul(m)),
+		m.saturating_mul(m),
 		crate::utils::cost::rate::bidiag_svd_roots(),
 		1,
-		n,
+		m,
 	)
 }
 /// The width the weight loop (`perturb_col0`) of a bidiagonal SVD merge runs at on `par` (1:
-/// serial): `n + m^2` units at
+/// serial): `m^2` units at
 /// [`bidiag_svd_weights`](crate::utils::cost::rate::bidiag_svd_weights), one section, never
-/// more than `n`.
+/// more than `m`.
 fn bidiag_svd_weights_width<T: RealField>(
 	par: &Par,
-	n: usize,
+	_n: usize,
 	m: usize,
 ) -> usize {
 	crate::utils::cost::par_width_upto::<T>(
 		par,
-		n.saturating_add(m.saturating_mul(m)),
+		m.saturating_mul(m),
 		crate::utils::cost::rate::bidiag_svd_weights(),
 		1,
-		n,
+		m,
 	)
 }
 /// The width the singular-vector loop of a bidiagonal SVD merge runs at on `par` (1: serial):
-/// `n + m (n + m)` units (the `m` complete columns, each reading the `n` rows for the two
-/// norms and the `m` permuted poles) at
+/// `m (n + m)` units (the `m` complete columns, each reading the `n` rows for the two norms
+/// and the `m` permuted poles) at
 /// [`bidiag_svd_vectors`](crate::utils::cost::rate::bidiag_svd_vectors), one section, never
-/// more than `n`.
+/// more than `m`.
 fn bidiag_svd_vectors_width<T: RealField>(
 	par: &Par,
 	n: usize,
@@ -620,10 +620,10 @@ fn bidiag_svd_vectors_width<T: RealField>(
 ) -> usize {
 	crate::utils::cost::par_width_upto::<T>(
 		par,
-		n.saturating_add(m.saturating_mul(n.saturating_add(m))),
+		m.saturating_mul(n.saturating_add(m)),
 		crate::utils::cost::rate::bidiag_svd_vectors(),
 		1,
-		n,
+		m,
 	)
 }
 fn compute_svd_of_m<T: RealField>(
@@ -946,6 +946,7 @@ fn perturb_col0_entry<'N, T: RealField>(
 	let tmp = prod.sqrt();
 	if col0[k] > zero() { tmp } else { -tmp }
 }
+#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn perturb_col0<'N, T: RealField>(
 	mut zhat: ColMut<'_, T, Dim<'N>, ContiguousFwd>,
 	col0: ColRef<'_, T, Dim<'N>, ContiguousFwd>,
@@ -1052,6 +1053,7 @@ fn compute_singular_value<'N, 'O, T: RealField>(
 	let s = &shift + &mu;
 	(s, shift, mu)
 }
+#[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn compute_singular_values<'N, 'O, T: RealField>(
 	mut shifts: ColMut<T, Dim<'N>, ContiguousFwd>,
 	mut mus: ColMut<T, Dim<'N>, ContiguousFwd>,
@@ -3061,204 +3063,236 @@ mod tests {
 	/// that item's own output, so their bits are identical for `Par::Seq` and every team width.
 	#[cfg(feature = "threadteam")]
 	fn merge_loops_are_bitwise_identical<T: TestBits>() {
-		let n = 256usize;
-		let diag_v: Vec<T> = (0..n)
-			.map(|i| {
-				from_f64::<T>((i + 1) as f64 + 0.125 * ((i * 7) % 5) as f64)
-			})
-			.collect();
-		let col0_v: Vec<T> = (0..n)
-			.map(|i| {
-				if i % 17 == 5 {
-					zero::<T>()
-				} else {
-					let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-					from_f64::<T>(0.5 + 0.25 * ((i % 7) as f64) * sign)
-				}
-			})
-			.collect();
-		let perm_idx: Vec<usize> =
-			(0..n).filter(|&i| col0_v[i] != zero::<T>()).collect();
-		let m = perm_idx.len();
-		let diag_col = Col::<T>::from_fn(n, |i| diag_v[i]);
-		let col0_col = Col::<T>::from_fn(n, |i| col0_v[i]);
-		let diag_perm_col = Col::<T>::from_fn(m, |i| diag_v[perm_idx[i]]);
-		let col0_perm_col = Col::<T>::from_fn(m, |i| col0_v[perm_idx[i]]);
-		let run_roots = |par: Par| -> (Vec<T>, Vec<T>, Vec<T>) {
-			let mut shifts = Col::<T>::zeros(n);
-			let mut mus = Col::<T>::zeros(n);
-			let mut s = Col::<T>::zeros(n);
-			with_dim!(N, n);
-			with_dim!(O, m);
-			compute_singular_values(
-				shifts
-					.as_mut()
-					.try_as_col_major_mut()
-					.unwrap()
-					.as_row_shape_mut(N),
-				mus.as_mut()
-					.try_as_col_major_mut()
-					.unwrap()
-					.as_row_shape_mut(N),
-				s.as_mut()
-					.try_as_col_major_mut()
-					.unwrap()
-					.as_row_shape_mut(N),
-				diag_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				diag_perm_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(O),
-				col0_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				col0_perm_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(O),
-				par,
-			);
-			(
-				s.iter().map(|x| x.copy()).collect(),
-				shifts.iter().map(|x| x.copy()).collect(),
-				mus.iter().map(|x| x.copy()).collect(),
-			)
-		};
-		let (s_seq, shifts_seq, mus_seq) = run_roots(Par::Seq);
-		let s_col = Col::<T>::from_fn(n, |i| s_seq[i].copy());
-		let shifts_col = Col::<T>::from_fn(n, |i| shifts_seq[i].copy());
-		let mus_col = Col::<T>::from_fn(n, |i| mus_seq[i].copy());
-		let run_weights = |par: Par| -> Vec<T> {
-			let mut zhat = Col::<T>::zeros(n);
-			with_dim!(N, n);
-			perturb_col0(
-				zhat.as_mut()
-					.try_as_col_major_mut()
-					.unwrap()
-					.as_row_shape_mut(N),
-				col0_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				diag_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				Idx::from_slice_ref_checked(&perm_idx, N),
-				s_col.as_ref().try_as_col_major().unwrap().as_row_shape(N),
-				shifts_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				mus_col.as_ref().try_as_col_major().unwrap().as_row_shape(N),
-				par,
-			);
-			zhat.iter().map(|x| x.copy()).collect()
-		};
-		let zhat_seq = run_weights(Par::Seq);
-		let zhat_col = Col::<T>::from_fn(n, |i| zhat_seq[i].copy());
-		let run_vectors = |par: Par| -> (Vec<u64>, Vec<u64>) {
-			let mut um = Mat::<T>::zeros(n + 1, n + 1);
-			let mut vm = Mat::<T>::zeros(n, n);
-			let outer_v: Vec<usize> = (0..n).collect();
-			let col_perm_v: Vec<usize> = (0..n).map(|i| n - 1 - i).collect();
-			with_dim!(N, n);
-			let perm = Idx::from_slice_ref_checked(&perm_idx, N);
-			let outer_perm =
-				Array::from_ref(Idx::from_slice_ref_checked(&outer_v, N), N);
-			compute_singular_vectors(
-				Some(um.as_mut().try_as_col_major_mut().unwrap()),
-				Some(
-					vm.as_mut()
+		for trailing in [0usize, 8] {
+			let n = 256usize;
+			let diag_v: Vec<T> = (0..n)
+				.map(|i| {
+					from_f64::<T>(
+						(i + 1) as f64 + 0.125 * ((i * 7) % 5) as f64,
+					)
+				})
+				.collect();
+			let col0_v: Vec<T> = (0..n)
+				.map(|i| {
+					if i % 17 == 5 || i >= n - trailing {
+						zero::<T>()
+					} else {
+						let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+						from_f64::<T>(
+							0.5 + 0.25 * ((i % 7) as f64) * sign,
+						)
+					}
+				})
+				.collect();
+			let mut actual_n = n;
+			while actual_n > 1 && col0_v[actual_n - 1] == zero::<T>() {
+				actual_n -= 1;
+			}
+			let perm_idx: Vec<usize> = (0..actual_n)
+				.filter(|&i| col0_v[i] != zero::<T>())
+				.collect();
+			let m = perm_idx.len();
+			let diag_col = Col::<T>::from_fn(n, |i| diag_v[i]);
+			let col0_col = Col::<T>::from_fn(n, |i| col0_v[i]);
+			let diag_perm_col =
+				Col::<T>::from_fn(m, |i| diag_v[perm_idx[i]]);
+			let col0_perm_col =
+				Col::<T>::from_fn(m, |i| col0_v[perm_idx[i]]);
+			let run_roots = |par: Par| -> (Vec<T>, Vec<T>, Vec<T>) {
+				let mut shifts = Col::<T>::zeros(n);
+				let mut mus = Col::<T>::zeros(n);
+				let mut s = Col::<T>::zeros(n);
+				with_dim!(N, n);
+				with_dim!(O, m);
+				compute_singular_values(
+					shifts
+						.as_mut()
 						.try_as_col_major_mut()
 						.unwrap()
-						.as_shape_mut(N, N),
-				),
-				zhat_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				diag_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				perm,
-				outer_perm,
-				&col_perm_v,
-				n,
-				shifts_col
-					.as_ref()
-					.try_as_col_major()
-					.unwrap()
-					.as_row_shape(N),
-				mus_col.as_ref().try_as_col_major().unwrap().as_row_shape(N),
-				par,
-			);
-			let mut ub = Vec::with_capacity((n + 1) * (n + 1));
-			let mut vb = Vec::with_capacity(n * n);
-			for j in 0..n + 1 {
-				for i in 0..n + 1 {
-					ub.push(um[(i, j)].bits());
+						.as_row_shape_mut(N),
+					mus.as_mut()
+						.try_as_col_major_mut()
+						.unwrap()
+						.as_row_shape_mut(N),
+					s.as_mut()
+						.try_as_col_major_mut()
+						.unwrap()
+						.as_row_shape_mut(N),
+					diag_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					diag_perm_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(O),
+					col0_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					col0_perm_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(O),
+					par,
+				);
+				(
+					s.iter().map(|x| x.copy()).collect(),
+					shifts.iter().map(|x| x.copy()).collect(),
+					mus.iter().map(|x| x.copy()).collect(),
+				)
+			};
+			let (s_seq, shifts_seq, mus_seq) = run_roots(Par::Seq);
+			let s_col = Col::<T>::from_fn(n, |i| s_seq[i].copy());
+			let shifts_col = Col::<T>::from_fn(n, |i| shifts_seq[i].copy());
+			let mus_col = Col::<T>::from_fn(n, |i| mus_seq[i].copy());
+			let run_weights = |par: Par| -> Vec<T> {
+				let mut zhat = Col::<T>::zeros(n);
+				with_dim!(N, n);
+				perturb_col0(
+					zhat.as_mut()
+						.try_as_col_major_mut()
+						.unwrap()
+						.as_row_shape_mut(N),
+					col0_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					diag_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					Idx::from_slice_ref_checked(&perm_idx, N),
+					s_col.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					shifts_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					mus_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					par,
+				);
+				zhat.iter().map(|x| x.copy()).collect()
+			};
+			let zhat_seq = run_weights(Par::Seq);
+			let zhat_col = Col::<T>::from_fn(n, |i| zhat_seq[i].copy());
+			let run_vectors = |par: Par| -> (Vec<u64>, Vec<u64>) {
+				let mut um = Mat::<T>::zeros(n + 1, n + 1);
+				let mut vm = Mat::<T>::zeros(n, n);
+				let outer_v: Vec<usize> = (0..n).collect();
+				let col_perm_v: Vec<usize> =
+					(0..actual_n).map(|i| actual_n - 1 - i).collect();
+				with_dim!(N, n);
+				let perm = Idx::from_slice_ref_checked(&perm_idx, N);
+				let outer_perm = Array::from_ref(
+					Idx::from_slice_ref_checked(&outer_v, N),
+					N,
+				);
+				compute_singular_vectors(
+					Some(um.as_mut().try_as_col_major_mut().unwrap()),
+					Some(
+						vm.as_mut()
+							.try_as_col_major_mut()
+							.unwrap()
+							.as_shape_mut(N, N),
+					),
+					zhat_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					diag_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					perm,
+					outer_perm,
+					&col_perm_v,
+					actual_n,
+					shifts_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					mus_col
+						.as_ref()
+						.try_as_col_major()
+						.unwrap()
+						.as_row_shape(N),
+					par,
+				);
+				let mut ub = Vec::with_capacity((n + 1) * (n + 1));
+				let mut vb = Vec::with_capacity(n * n);
+				for j in 0..n + 1 {
+					for i in 0..n + 1 {
+						ub.push(um[(i, j)].bits());
+					}
 				}
-			}
-			for j in 0..n {
-				for i in 0..n {
-					vb.push(vm[(i, j)].bits());
+				for j in 0..n {
+					for i in 0..n {
+						vb.push(vm[(i, j)].bits());
+					}
 				}
+				(ub, vb)
+			};
+			let vectors_seq = run_vectors(Par::Seq);
+			let roots_bits = |r: &(Vec<T>, Vec<T>, Vec<T>)| {
+				r.0.iter()
+					.chain(r.1.iter())
+					.chain(r.2.iter())
+					.map(|x| x.bits())
+					.collect::<Vec<_>>()
+			};
+			let weights_bits = |w: &Vec<T>| {
+				w.iter().map(|x| x.bits()).collect::<Vec<_>>()
+			};
+			let roots_seq_bits = roots_bits(&(s_seq, shifts_seq, mus_seq));
+			let weights_seq_bits = weights_bits(&zhat_seq);
+			for threads in [2usize, 3, 8] {
+				let (roots, weights, vectors) =
+					crate::team::with_team(threads, |mut par| {
+						assert!(
+							bidiag_svd_roots_width::<T>(&par, n, m) >= 2
+								&& bidiag_svd_weights_width::<T>(
+									&par, n, m,
+								) >= 2
+								&& bidiag_svd_vectors_width::<T>(
+									&par, n, m,
+								) >= 2
+						);
+						(
+							run_roots(par.reborrow()),
+							run_weights(par.reborrow()),
+							run_vectors(par),
+						)
+					});
+				assert!(
+					roots_bits(&roots) == roots_seq_bits,
+					"roots differ at {threads} threads, trailing {trailing}"
+				);
+				assert!(
+					weights_bits(&weights) == weights_seq_bits,
+					"weights differ at {threads} threads, trailing {trailing}"
+				);
+				assert!(
+					vectors == vectors_seq,
+					"vectors differ at {threads} threads, trailing {trailing}"
+				);
 			}
-			(ub, vb)
-		};
-		let vectors_seq = run_vectors(Par::Seq);
-		let roots_bits = |r: &(Vec<T>, Vec<T>, Vec<T>)| {
-			r.0.iter()
-				.chain(r.1.iter())
-				.chain(r.2.iter())
-				.map(|x| x.bits())
-				.collect::<Vec<_>>()
-		};
-		let weights_bits =
-			|w: &Vec<T>| w.iter().map(|x| x.bits()).collect::<Vec<_>>();
-		let roots_seq_bits = roots_bits(&(s_seq, shifts_seq, mus_seq));
-		let weights_seq_bits = weights_bits(&zhat_seq);
-		for threads in [2usize, 3, 8] {
-			let (roots, weights, vectors) =
-				crate::team::with_team(threads, |mut par| {
-					assert!(
-						bidiag_svd_roots_width::<T>(&par, n, m) >= 2
-							&& bidiag_svd_weights_width::<T>(&par, n, m) >= 2
-							&& bidiag_svd_vectors_width::<T>(&par, n, m) >= 2
-					);
-					(
-						run_roots(par.reborrow()),
-						run_weights(par.reborrow()),
-						run_vectors(par),
-					)
-				});
-			assert!(
-				roots_bits(&roots) == roots_seq_bits,
-				"roots differ at {threads} threads"
-			);
-			assert!(
-				weights_bits(&weights) == weights_seq_bits,
-				"weights differ at {threads} threads"
-			);
-			assert!(
-				vectors == vectors_seq,
-				"vectors differ at {threads} threads"
-			);
 		}
 	}
 	#[cfg(feature = "threadteam")]

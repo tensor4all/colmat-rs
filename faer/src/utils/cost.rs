@@ -367,17 +367,17 @@ pub struct Rates {
 	pub bidiag_svd_dc: Rate,
 	/// The secular-equation roots of one bidiagonal SVD merge (`bidiag_svd`'s
 	/// `compute_singular_values`): all `n` roots of a merge with `m` nonzero entries of `col0`,
-	/// per `n + m^2` (the `n` roots and `m^2` pole work for the `m` nonzero entries). The Zen 5
+	/// per `m^2` pole work for the `m` nonzero entries. The Zen 5
 	/// value comes from an evo worker (Ryzen AI 9 HX 470, boost on, observed 3.3 GHz, scaled to
 	/// the 2.0 GHz row clock), median over the merge nodes of n = 1024 (f64, one thread). The
 	/// M5 value is derived by the `bidiag_svd_dc` ratio (53.0 / 152.9), not measured. Real types
 	/// only (the complex value repeats the real one).
 	pub bidiag_svd_roots: Rate,
 	/// The weight repair of one bidiagonal SVD merge (`bidiag_svd`'s `perturb_col0`), per
-	/// `n + m^2`; same source and derivation as [`bidiag_svd_roots`](Self::bidiag_svd_roots).
+	/// `m^2`; same source and derivation as [`bidiag_svd_roots`](Self::bidiag_svd_roots).
 	pub bidiag_svd_weights: Rate,
 	/// The singular-vector construction of one bidiagonal SVD merge (`bidiag_svd`'s
-	/// `compute_singular_vectors`), per `n + m (n + m)` (the `m` complete columns, each reading
+	/// `compute_singular_vectors`), per `m (n + m)` (the `m` complete columns, each reading
 	/// the `n` rows for the two norms and the `m` permuted poles); same source and derivation as
 	/// [`bidiag_svd_roots`](Self::bidiag_svd_roots).
 	pub bidiag_svd_vectors: Rate,
