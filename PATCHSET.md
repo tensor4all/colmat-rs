@@ -180,6 +180,23 @@ upstream `faer`.
 
 ## Pending SVD experiment
 
+- **EXPERIMENT (local shared-host scan; quiet-host acceptance pending)**: the
+  divide-and-conquer bidiagonal SVD merge's three independent loops (roots, weights,
+  vectors in `faer/src/linalg/svd/bidiag_svd.rs`) take the merge's `Par` and split over
+  contiguous item blocks, one section each, at widths from `cost::par_width_upto` with the
+  new `bidiag_svd_roots`, `bidiag_svd_weights` and `bidiag_svd_vectors` rates (`m^2`,
+  `m^2` and `m (n + m)` units, capped by the `m` non-deflated poles). Results are bitwise
+  identical at `Par::Seq` and every width; tests
+  `merge_loops_are_bitwise_identical_f64` and `_f32` cover teams of 2, 3 and 8 and a
+  deflated tail. The vector updates in `bidiag_in_place` and the reduction matvecs are
+  unchanged (owner's scope in [#508](https://github.com/tensor4all/colmat-rs/issues/508)).
+  Local `evo-w7` paired release scan (`f62ce33d` vs `59f3ca8c`, f64 thin SVD, 1/2/3/4T,
+  shared host): stage minima unchanged at 1T and improved at 2-4T, e.g. n = 1024 roots
+  15.3 -> 8.9 ms at 4T, weights 2.7 -> 1.6 ms, vectors 9.4 -> 5.1 ms; whole-call median
+  130.5 -> 120.7 ms at 4T. The rates are scaled from a boost-on evo slot, the M5 values
+  are derived, and the `evo2` quiet-host before/after rows and 64-core scaling remain
+  open. [Record](docs/worklogs/2026-12-30-svd-dc-merge-parallel-508.md).
+
 - **EXPERIMENT (draft)**: small-n thin SVD. The bidiagonal QR leaf's bulge chase builds its
   rotations as `p / r`, `-q / r` with an unscaled `r = sqrt(p^2 + q^2)`
   (`bidiag_svd::sweep_givens`, native f32/f64 inside a safe range, `make_givens` otherwise). The divide-and-conquer merge's secular-equation sums run in SIMD lanes for native

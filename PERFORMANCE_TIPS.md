@@ -235,6 +235,17 @@ poles, not the original dimension, when estimating their work. The experimental
 repair-only whole-call ratio was 0.7502; portability and 64-core acceptance are
 still unverified (`docs/worklogs/2026-11-14-eigh-parallel-repair.md`).
 
+## A merge loop's width follows its non-deflated poles, not the matrix size
+
+The divide-and-conquer SVD merge has three loops whose items are independent: the
+secular-equation roots, the weight repair and the singular-vector columns. Their work is
+`m^2`, `m^2` and `m (n + m)` in the `m` nonzero entries of `col0`, not `n^2`: a heavily
+deflated merge has few expensive items even at a large `n`, and splitting by `n` alone
+dispatches work no thread can use. The width gate is capped by `m` and uses the same
+cost-model rule as the EVD's secular roots; each loop opens one section over contiguous
+items, and the result stays bitwise equal for every width because no arithmetic is shared
+between items (`docs/worklogs/2026-12-30-svd-dc-merge-parallel-508.md`).
+
 ## Match the harness's leading dimension before reading a boundary cell
 
 `Mat` pads its column stride to a multiple of 8 elements, so a probe built on `Mat::from_fn`
