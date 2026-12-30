@@ -5,6 +5,19 @@ is a lesson that cost a measurement to learn; the worklog it cites has the numbe
 `docs/worklogs/` holds the history of each change, `PATCHSET.md` what the fork carries today; this
 file holds what carries over to the next change.
 
+## A row split fragments a column-major matvec's columns
+
+A column-major matvec that splits rows gives each participant `m / width` rows of every column:
+a short chunk separated by the leading dimension, repeated `k` times. For a large square block
+this loses to splitting columns, where each participant streams whole contiguous columns and the
+reduction is only `m * width` elements. Measured on the `f64` column-major triangular solve at
+`k = 1` (Zen 5, Ryzen AI 9 HX 470): the 512-row top product of `n = 1024` moved the 4T solve from
+71.3 to 59.7 us, and the 768/384 products of `n = 1536` from 274.7 to 200.8 us (4T) and 219.5 to
+124.2 us (8T) when the large square blocks switched to the column split. Small squares (`n = 512`,
+256-row products) and `n = 768`'s 384-row block with `ld = 768` still preferred the row split, so
+the gate is a size and column-span threshold, not every square; tall and wide (`m != k`) products
+keep the row split (`docs/worklogs/2026-12-29-triangular-solve-f-order-column-split-512.md`).
+
 ## Measure the breakdown before designing
 
 Two design reviews of the blocked bidiagonalisation did not predict either of the two effects that

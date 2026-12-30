@@ -1042,6 +1042,25 @@ mod matvec_rowmajor {
 mod matvec_colmajor {
 	use super::*;
 	use crate::col::ColMut;
+
+	/// From this many rows a square (`m == k`) column-major product streams whole columns in
+	/// parallel instead of splitting rows: the row split fragments each participant's columns
+	/// into `m / width`-row slices, which stops paying once the block is large (`colmat-rs#512`).
+	///
+	/// Measured on the `f64` column-major triangular solve (`k = 1`, upper, order F) on Zen 5
+	/// (Ryzen AI 9 HX 470), row split / column split medians of 81 calls at 4T and 8T: `n = 512`
+	/// (products up to 256): 21.9/23.6 and 22.1/22.8 us; `n = 768` (top product 384, `ld = 768`,
+	/// column span 2.25 MiB): 47.5/40.5 and 37.8/38.7 us (row still wins at 8T); `n = 1024`
+	/// (top product 512, `ld = 1024`, span 4 MiB): 71.5/59.3 and 54.6/54.0 us; `n = 1536`
+	/// (top product 768 and two 384 with `ld = 1536`, span 4.5 MiB): 276.6/208.3 and 218.6/123.2
+	/// us. The 384-row child is therefore switched to the column split only when its columns
+	/// span at least 4 MiB, which keeps `n = 768` unchanged.
+	const SQUARE_COLUMN_SPLIT_MIN: usize = 512;
+	/// A 384-row square product takes the column split when `k * col_stride * size_of::<T>()`
+	/// reaches this span (see the table above: 2.25 MiB row split won at 8T, 4 MiB and 4.5 MiB
+	/// column split won at both 4T and 8T).
+	const LARGE_SPAN_SQUARE_COLUMN_SPLIT_MIN: usize = 384;
+	const LARGE_SPAN_SQUARE_COLUMN_SPLIT_BYTES: usize = 4 * 1024 * 1024;
 	#[cfg(feature = "rayon")]
 	use dyn_stack::StackReq;
 
@@ -1322,10 +1341,14 @@ mod matvec_colmajor {
 		};
 		// Split rows when the destination can give every participant at least four cache lines
 		// of rows: each participant then owns disjoint cache lines of `dst` and walks the K
-		// columns in order, with no partial buffer and no reduction (colmat-rs#43). When `m` is
-		// narrower than that, prefer the column split (contiguous column streaming, zero false
-		// sharing, followed by a parallel row-chunk or binary-tree reduction); if the column split
-		// does not pay (e.g. `K == 1` or small `K`), fall back to a row split capped at `m`.
+		// columns in order, with no partial buffer and no reduction (colmat-rs#43). Tall and wide
+		// products (`m != k`) keep that split. A square product instead streams whole columns
+		// from 512 rows, or from 384 rows when its columns span at least 4 MiB, whose row split
+		// fragmented each participant's columns into `m / width`-row slices and measured slower
+		// than the column split on Zen 5 at 4T and 8T (colmat-rs#512; the scan is beside
+		// `SQUARE_COLUMN_SPLIT_MIN`). Below those sizes the square row split still wins, and when
+		// the column split does not pay (e.g. `K == 1` or small `K`), fall back to a row split
+		// capped at `m`.
 		let m = *lhs.nrows();
 		let k = *lhs.ncols();
 		let elem_size = core::mem::size_of::<T>();
@@ -1335,9 +1358,17 @@ mod matvec_colmajor {
 			1
 		};
 		let min_row_slice = cl_elems.saturating_mul(4);
+		let square_column_split = m == k
+			&& (m >= SQUARE_COLUMN_SPLIT_MIN
+				|| (m >= LARGE_SPAN_SQUARE_COLUMN_SPLIT_MIN
+					&& k.saturating_mul(lhs.col_stride().unsigned_abs())
+						.saturating_mul(elem_size)
+						>= LARGE_SPAN_SQUARE_COLUMN_SPLIT_BYTES));
 		let (width, row_split) = if width < 2 {
 			(1, false)
-		} else if m >= min_row_slice.saturating_mul(width) {
+		} else if !(m == k && square_column_split)
+			&& m >= min_row_slice.saturating_mul(width)
+		{
 			(width, true)
 		} else {
 			match column_split_width::<T>(&par, m, k, width) {
@@ -4342,8 +4373,9 @@ mod tests {
 
 	/// Exercises the column-split parallel binary-tree reduction, the column-split parallel
 	/// row-chunk reduction, and the cache-line-aligned row split (including an unaligned
-	/// destination subslice) across `f64`/`c64` and `Accum::Replace`/`Accum::Add`, checking
-	/// agreement with `Par::Seq` and bitwise repeatability at a pinned width (colmat-rs#43).
+	/// destination subslice), plus the square size/span gates and wide products, across
+	/// `f64`/`f32`/`c64` and `Accum::Replace`/`Accum::Add`, checking agreement with `Par::Seq`
+	/// and bitwise repeatability at a pinned width (colmat-rs#43, #512).
 	#[cfg(feature = "threadteam")]
 	#[test]
 	fn matvec_colmajor_parallel_tree_and_row_chunk_reductions() {
@@ -4375,9 +4407,9 @@ mod tests {
 			RowSplit,
 		}
 
-		// Each scalar type uses shapes that deterministically hit all four regimes on every
-		// host class (including Generic / AVX2 where `matvec` is 0.1 ns/elem for f64 and
-		// 0.34 ns/elem for c64, and `PAYS * min_team_section_ns()` is 1800 ns):
+		// Each scalar type uses shapes that deterministically hit every regime on every host
+		// class (including Generic / AVX2 where `matvec` is 0.1 ns/elem for f64, 0.05 for f32,
+		// and 0.34 ns/elem for c64, and `PAYS * min_team_section_ns()` is 1800 ns):
 		// 1. Small `m = 4, k = 16384` at width 7: column split + binary-tree reduction.
 		// 2. Medium `m = 64, k = 1024` at width 7: column split (`m < min_row_slice * 7`);
 		//    `64 * 7` elements are below the section floor on every host, so the tree again.
@@ -4386,20 +4418,33 @@ mod tests {
 		//      `700 * 32 * 0.1 = 2240 ns >= 1800 ns`).
 		//    - c64 (`min_row_slice = 16`, `16 * 32 = 512`): `m = 450` (`450 < 512`,
 		//      `450 * 32 * 0.34 = 4896 ns >= 1800 ns`).
-		// 4. Wide `m = 300, k = 128` at width 7: cache-line-aligned row split.
-		for (m, k, width, path) in [
-			(4usize, 16384usize, team_width, Path::Tree),
-			(64, 1024, team_width, Path::Tree),
-			(700, 1024, 32, Path::RowChunk),
-			(300, 128, team_width, Path::RowSplit),
+		// 4. Small square `m = 256, k = 256` at width 7: cache-line-aligned row split.
+		// 5. Large square `m = 512, k = 512` at width 7: column split + binary-tree reduction.
+		// 6. Tall `m = 300, k = 128` at width 7: cache-line-aligned row split.
+		// 7. Wide `m = 300, k = 1024` at width 7: cache-line-aligned row split.
+		// 8. Square `m = 384, k = 384` with `col_stride = 768` (span 2.25 MiB < 4 MiB):
+		//    cache-line-aligned row split.
+		// 9. Square `m = 384, k = 384` with `col_stride = 1536` (span 4.5 MiB >= 4 MiB):
+		//    column split + binary-tree reduction.
+		for (m, k, stride, width, path) in [
+			(4usize, 16384usize, 4, team_width, Path::Tree),
+			(64, 1024, 64, team_width, Path::Tree),
+			(700, 1024, 700, 32, Path::RowChunk),
+			(256, 256, 256, team_width, Path::RowSplit),
+			(512, 512, 512, team_width, Path::Tree),
+			(300, 128, 300, team_width, Path::RowSplit),
+			(300, 1024, 300, team_width, Path::RowSplit),
+			(384, 384, 768, team_width, Path::RowSplit),
+			(384, 384, 1536, team_width, Path::Tree),
 		] {
 			let team = make_team(width);
 			let mut exec = team.exec(width);
 			// non-dyadic values of mixed magnitude: every change of summation order rounds
 			// differently somewhere
-			let lhs_f64 = Mat::<f64>::from_fn(m, k, |i, j| {
+			let lhs_parent_f64 = Mat::<f64>::from_fn(stride, k, |i, j| {
 				(((i * 7 + j * 13) % 29) as f64 - 14.0) / 7.0
 			});
+			let lhs_f64 = lhs_parent_f64.as_ref().subrows(0, m);
 			let rhs_f64 = Mat::<f64>::from_fn(k, 1, |j, _| {
 				(((j * 5 + 3) % 19) as f64 - 9.0) / 3.0
 					* [1.0, 1.0e3, 1.0e-3][(j * 7 / k) % 3]
@@ -4412,14 +4457,7 @@ mod tests {
 					let mut buf = init.clone();
 					// Start at row 1 to exercise non-zero cache-line alignment offset.
 					let dst = buf.as_mut().subrows_mut(1, m);
-					matmul(
-						dst,
-						beta,
-						lhs_f64.as_ref(),
-						rhs_f64.as_ref(),
-						1.75,
-						par,
-					);
+					matmul(dst, beta, lhs_f64, rhs_f64.as_ref(), 1.75, par);
 					buf
 				};
 				let want = run_f64(Par::Seq);
@@ -4460,7 +4498,7 @@ mod tests {
 							matmul(
 								part.as_mut(),
 								Accum::Replace,
-								lhs_f64.as_ref().subcols(lo, len),
+								lhs_f64.subcols(lo, len),
 								rhs_f64.as_ref().subrows(lo, len),
 								1.75,
 								Par::Seq,
@@ -4514,20 +4552,26 @@ mod tests {
 		}
 
 		// Complex64 checks for each regime with its own qualifying row-chunk shape.
-		for (m, k, width, path) in [
-			(4usize, 16384usize, team_width, Path::Tree),
-			(64, 1024, team_width, Path::Tree),
-			(450, 1024, 32, Path::RowChunk),
-			(300, 128, team_width, Path::RowSplit),
+		for (m, k, stride, width, path) in [
+			(4usize, 16384usize, 4, team_width, Path::Tree),
+			(64, 1024, 64, team_width, Path::Tree),
+			(450, 1024, 450, 32, Path::RowChunk),
+			(256, 256, 256, team_width, Path::RowSplit),
+			(512, 512, 512, team_width, Path::Tree),
+			(300, 128, 300, team_width, Path::RowSplit),
+			(300, 1024, 300, team_width, Path::RowSplit),
+			(384, 384, 384, team_width, Path::RowSplit),
+			(384, 384, 768, team_width, Path::Tree),
 		] {
 			let team = make_team(width);
 			let mut exec = team.exec(width);
-			let lhs_c64 = Mat::<c64>::from_fn(m, k, |i, j| {
+			let lhs_parent_c64 = Mat::<c64>::from_fn(stride, k, |i, j| {
 				c64::new(
 					(((i * 3 + j * 11) % 23) as f64 - 11.0) / 7.0,
 					(((i * 5 + j * 7) % 17) as f64 - 8.0) / 9.0,
 				)
 			});
+			let lhs_c64 = lhs_parent_c64.as_ref().subrows(0, m);
 			let rhs_c64 = Mat::<c64>::from_fn(k, 1, |j, _| {
 				c64::new(
 					(((j * 7 + 1) % 13) as f64 - 6.0) / 3.0,
@@ -4543,7 +4587,7 @@ mod tests {
 					matmul(
 						dst.as_mut(),
 						beta,
-						lhs_c64.as_ref(),
+						lhs_c64,
 						rhs_c64.as_ref(),
 						c64::new(1.5, -0.5),
 						par,
@@ -4588,7 +4632,7 @@ mod tests {
 							matmul(
 								part.as_mut(),
 								Accum::Replace,
-								lhs_c64.as_ref().subcols(lo, len),
+								lhs_c64.subcols(lo, len),
 								rhs_c64.as_ref().subrows(lo, len),
 								c64::new(1.5, -0.5),
 								Par::Seq,
@@ -4632,6 +4676,124 @@ mod tests {
 					st.split.iter().skip(2).sum::<usize>(),
 					expected_sections,
 					"unexpected extra parallel sections for c64 m={m} k={k} ({path:?}): {st:?}"
+				);
+			}
+		}
+
+		// Single-precision coverage of the new dispatch branches (square gate, wide row
+		// split, and the 4 MiB span boundary with its element-width scaling). `f32` has
+		// `min_row_slice = 64`, so the row-split cases use `m = 448` at width 7 and the
+		// 384-row span boundary at width 5; its 4-byte elements double the span strides.
+		for (m, k, stride, width, path) in [
+			(448usize, 448usize, 448, team_width, Path::RowSplit),
+			(512, 512, 512, team_width, Path::Tree),
+			(448, 1024, 448, team_width, Path::RowSplit),
+			(384, 384, 1536, 5, Path::RowSplit),
+			(384, 384, 3072, 5, Path::Tree),
+		] {
+			let team = make_team(width);
+			let mut exec = team.exec(width);
+			let lhs_parent_f32 = Mat::<f32>::from_fn(stride, k, |i, j| {
+				(((i * 7 + j * 13) % 29) as f32 - 14.0) / 7.0
+			});
+			let lhs_f32 = lhs_parent_f32.as_ref().subrows(0, m);
+			let rhs_f32 = Mat::<f32>::from_fn(k, 1, |j, _| {
+				(((j * 5 + 3) % 19) as f32 - 9.0) / 3.0
+					* [1.0, 1.0e3, 1.0e-3][(j * 7 / k) % 3]
+			});
+			for beta in [Accum::Replace, Accum::Add] {
+				let init = Mat::<f32>::from_fn(m + 1, 1, |i, _| {
+					(i as f32) * 0.5 - 3.0
+				});
+				let run_f32 = |par: Par| {
+					let mut buf = init.clone();
+					let dst = buf.as_mut().subrows_mut(1, m);
+					matmul(dst, beta, lhs_f32, rhs_f32.as_ref(), 1.75, par);
+					buf
+				};
+				let want = run_f32(Par::Seq);
+				let (got1, got2, st) = exec
+					.team(|team| {
+						let mut par = Par::Team(team);
+						stats::enable(true);
+						let _ = stats::take();
+						let g1 = run_f32(par.reborrow());
+						stats::enable(false);
+						let st = stats::take();
+						let g2 = run_f32(par);
+						(g1, g2, st)
+					})
+					.expect("a team token");
+				let bits = |a: &Mat<f32>| {
+					(0..a.nrows())
+						.map(|i| a[(i, 0)].to_bits())
+						.collect::<alloc::vec::Vec<_>>()
+				};
+				assert_eq!(
+					bits(&got1),
+					bits(&got2),
+					"f32 m={m} k={k} not bitwise repeatable"
+				);
+				let expected = if path == Path::RowSplit {
+					want.clone()
+				} else {
+					let partials = (0..width)
+						.map(|t| {
+							let (lo, len) =
+								crate::utils::thread::par_split_indices(
+									k, t, width,
+								);
+							let mut part = Mat::<f32>::zeros(m, 1);
+							matmul(
+								part.as_mut(),
+								Accum::Replace,
+								lhs_f32.subcols(lo, len),
+								rhs_f32.as_ref().subrows(lo, len),
+								1.75,
+								Par::Seq,
+							);
+							(0..m).map(|i| part[(i, 0)]).collect()
+						})
+						.collect::<alloc::vec::Vec<alloc::vec::Vec<f32>>>();
+					let mut expected = init.clone();
+					for i in 0..m {
+						let column = partials.iter().map(|p| p[i]);
+						let old =
+							(beta == Accum::Add).then(|| init[(i + 1, 0)]);
+						expected[(i + 1, 0)] = match path {
+							Path::Tree => {
+								let root =
+									pairwise(column.collect(), |a, b| a + b);
+								old.map_or(root, |old| old + root)
+							},
+							Path::RowChunk => old
+								.into_iter()
+								.chain(column)
+								.reduce(|a, b| a + b)
+								.unwrap(),
+							Path::RowSplit => unreachable!(),
+						};
+					}
+					expected
+				};
+				assert_eq!(
+					bits(&got1),
+					bits(&expected),
+					"f32 m={m} k={k} ({path:?}) order"
+				);
+				let expected_sections = match path {
+					Path::RowChunk => 2,
+					Path::Tree | Path::RowSplit => 1,
+				};
+				assert_eq!(
+					st.split[width.min(16)],
+					expected_sections,
+					"expected {expected_sections} team dispatches at width {width} for f32 m={m} k={k} ({path:?}): {st:?}"
+				);
+				assert_eq!(
+					st.split.iter().skip(2).sum::<usize>(),
+					expected_sections,
+					"unexpected extra parallel sections for f32 m={m} k={k} ({path:?}): {st:?}"
 				);
 			}
 		}
