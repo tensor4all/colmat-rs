@@ -343,19 +343,16 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 					* T[(ilast, ilast)].mul_real(&bscale).recip();
 				let abi22 = &ad22 - &u12 * &ad21;
 				let abi12 = &ad12 - &u12 * &ad11;
-				let g = abi12.sqrt() * ad21.sqrt();
-				if g == zero() {
+				let g2 = &abi12 * &ad21;
+				if g2 == zero() {
 					shift = abi22;
 				} else {
-					let x = (&ad11 - &abi22)
-						.mul_real(from_f64::<T::Real>(0.5));
-					let mut y = (&x * &x + &g * &g).sqrt();
-					if x.real() * y.real() + x.imag() * y.imag()
-						< zero()
-					{
+					let x = (&ad11 - &abi22).mul_real(from_f64::<T::Real>(0.5));
+					let mut y = (&x * &x + &g2).sqrt();
+					if x.real() * y.real() + x.imag() * y.imag() < zero() {
 						y = -y;
 					}
-					shift = &abi22 - &g * &g * (&x + &y).recip();
+					shift = &abi22 - &g2 * (&x + &y).recip();
 				}
 			} else {
 				// stagnation: ten sweeps since the last deflation did not shrink
