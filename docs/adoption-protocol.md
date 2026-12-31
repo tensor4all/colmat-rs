@@ -33,6 +33,13 @@ Then measure the affected families at every declared shape, dtype and order at 4
 cells at 1T, and two or three cells of untouched families as a collateral control - one hour for a
 change like the row-major QR/LU work, more only when a shared helper is involved.
 
+## Asking for a run on evo2
+
+A contributor without access to the quiet host can request an acceptance run on their pull request.
+The copyable request, the order (review of the exact commit first, then the run), where the state and
+the result appear, and what the result means are in
+[Requesting a run on evo2](../README.md#requesting-a-run-on-evo2).
+
 ## Measure once, merge without measuring again
 
 1. Measure the candidate at the revision that will be merged (branch head, clean tree).
