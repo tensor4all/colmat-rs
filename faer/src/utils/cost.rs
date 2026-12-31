@@ -987,6 +987,50 @@ pub(crate) fn par_width_time_upto_region(
 	}
 }
 
+/// The least serial work (ns, model units) each participant of a block Householder apply must keep
+/// for its column split to run wider than [`max_region_width`]. It separates the two evo2 cases of
+/// colmat-rs#518 at 16 participants: the `1024 x 64` apply of a 64-column basis (37 us each) lost
+/// 9 to 10 % when it was capped at 8, while the thin `Q` of a `1024 x 64` QR (16-column blocks,
+/// 11 us each) gained from the cap. The value between them is a choice, not a measured crossover.
+const BLOCK_APPLY_WIDE_SHARE_NS: usize = 32_000;
+
+/// The least bytes of one target row a task must own for a target whose columns are not
+/// contiguous to be split wider than [`max_region_width`]: two 64-byte lines. Neighbouring tasks
+/// write the same lines of every row below that; the row-major `1024 x 64` f64 apply gives each
+/// of 16 tasks 32 bytes and took 1.41 times its 8-task time on evo2 (colmat-rs#518).
+const BLOCK_APPLY_ROW_CHUNK_BYTES: usize = 128;
+
+/// The region width of a block Householder apply that splits the `k` columns of its target in one
+/// section, `estimate` its serial time ([`block_apply_estimate`]).
+///
+/// It is [`par_width_time_upto_region`], except that a large apply may pass the
+/// [`max_region_width`] cap: up to the uncapped width while every participant keeps
+/// [`BLOCK_APPLY_WIDE_SHARE_NS`] of work and, when the target's columns are not contiguous
+/// (`contiguous_cols` false), [`BLOCK_APPLY_ROW_CHUNK_BYTES`] of each row.
+pub(crate) fn block_apply_width<T: crate::ComplexField>(
+	par: &crate::Par,
+	estimate: Duration,
+	k: usize,
+	contiguous_cols: bool,
+) -> usize {
+	let width = par_width_time_upto_region(par, estimate, 1, usize::MAX);
+	let share = (estimate.as_nanos() / BLOCK_APPLY_WIDE_SHARE_NS as u128)
+		.min(usize::MAX as u128) as usize;
+	let limit = if contiguous_cols {
+		share
+	} else {
+		share.min(
+			k.saturating_mul(core::mem::size_of::<T>())
+				/ BLOCK_APPLY_ROW_CHUNK_BYTES,
+		)
+	};
+	// the second search runs only for an apply large enough to use its answer
+	if width < 2 || limit <= width || par.degree() <= width {
+		return width;
+	}
+	Ord::max(width, par_width_time_upto(par, estimate, 1, limit))
+}
+
 /// The width in `2..=cap` that minimises the predicted parallel cost
 /// `sections * D(w) + estimate / w + (w - 1) * per_task_ns` over the widths at which the region
 /// [`pays_at`] `D(w)` (with the per-task term omitted when `sections == 0`), or 1 when no width
@@ -2120,6 +2164,58 @@ mod tests {
 				par_width::<f64>(&par, 10_000_000, rate::matvec(), 1),
 				1
 			);
+		});
+	}
+
+	/// A large block apply on the default row passes the `max_region_width` cap when its target's
+	/// columns are contiguous or its row chunks are whole lines; a small one and a row-major one
+	/// with narrow chunks keep the cap (colmat-rs#518).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn block_apply_width_passes_the_cap_for_large_shares_only() {
+		let cap = super::max_region_width(usize::MAX);
+		let width = cap + 1;
+		let large = Duration::from_millis(50);
+		let small = Duration::from_nanos(
+			(super::BLOCK_APPLY_WIDE_SHARE_NS * width - 1) as u64,
+		);
+		let line_cols = super::BLOCK_APPLY_ROW_CHUNK_BYTES / 8;
+		crate::utils::team::with_team(width, |par| {
+			let w = |est, k, contiguous| {
+				super::block_apply_width::<f64>(&par, est, k, contiguous)
+			};
+			let capped =
+				|est| super::par_width_time_upto_region(&par, est, 1, usize::MAX);
+			assert_eq!(capped(large), cap);
+			assert_eq!(w(large, width, true), width);
+			assert_eq!(w(large, line_cols * width, false), width);
+			assert_eq!(w(large, line_cols * width - 1, false), cap);
+			assert_eq!(w(small, width, true), capped(small));
+		});
+		assert_eq!(
+			super::block_apply_width::<f64>(&crate::Par::Seq, large, 64, true),
+			1
+		);
+	}
+
+	/// The two evo2 cells behind the rule, at 16 participants of the `x86_64-avx512` row: the
+	/// `1024 x 64` f64 apply runs 16 wide on a column-major target and 8 wide on a row-major one,
+	/// and the 16-column blocks of a thin `Q` stay at 8 (colmat-rs#518).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn block_apply_width_of_the_evo2_cells() {
+		if HostClass::detect() != HostClass::X86_64Avx512 {
+			return;
+		}
+		crate::utils::team::with_team(16, |par| {
+			let w = |n, contiguous| {
+				let est = super::block_apply_estimate::<f64>(1024, n, 64);
+				super::block_apply_width::<f64>(&par, est, 64, contiguous)
+			};
+			assert_eq!(w(64, true), 16);
+			assert_eq!(w(64, false), 8);
+			assert_eq!(w(16, true), 8);
+			assert_eq!(w(16, false), 8);
 		});
 	}
 

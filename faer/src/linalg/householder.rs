@@ -987,14 +987,18 @@ fn apply_block_householder_on_the_left_in_place_generic<
 			);
 			// the split: the widest number of tasks (at most `K`) that pays for its one section;
 			// the region: the widest width that pays, shared out among the tasks
-			let tasks = crate::utils::cost::par_width_time_upto_region(
-				&par, est, 1, n_tasks,
+			// (a large apply may pass the region cap, see `block_apply_width`)
+			let width = crate::utils::cost::block_apply_width::<T>(
+				&par,
+				est,
+				K.unbound(),
+				matrix.row_stride().unsigned_abs() == 1,
 			);
-			let width = crate::utils::cost::par_width_time_upto_region(
+			let tasks = crate::utils::cost::par_width_time_upto(
 				&par,
 				est,
 				1,
-				usize::MAX,
+				Ord::min(n_tasks, width),
 			);
 			#[cfg(feature = "par-trace")]
 			#[cfg(feature = "rayon")]
