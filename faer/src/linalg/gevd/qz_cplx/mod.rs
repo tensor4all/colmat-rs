@@ -3,6 +3,15 @@ use super::gen_hessenberg::{make_givens, rot, trot};
 use crate::internal_prelude::*;
 use equator::assert;
 use linalg::matmul::matmul;
+#[cfg(test)]
+thread_local! {
+	static TEST_QZ_MAXIT: core::cell::Cell<Option<usize>> =
+		const { core::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn take_test_qz_maxit() -> Option<usize> {
+	TEST_QZ_MAXIT.with(|limit| limit.replace(None))
+}
 /// `H[(k, k - 1)]` is negligible: below the global tolerance `atol`
 /// (`ulp * norm_max`), or below the local one of LAPACK >= 3.10 `zlaqz0`,
 /// `max(safmin, ulp * (|H[k, k]| + |H[k - 1, k - 1]|))`, which the blocked
@@ -83,6 +92,8 @@ fn hessenberg_to_qz_unblocked<T: ComplexField>(
 	}
 	let mut iiter = 0usize;
 	let maxit = 30 * (ihi + 1 - ilo);
+	#[cfg(test)]
+	let maxit = take_test_qz_maxit().unwrap_or(maxit);
 	let mut eshift = zero::<T>();
 	let anorm = H.rb().get(ilo..ihi + 1, ilo..ihi + 1).norm_max();
 	let bnorm = T.rb().get(ilo..ihi + 1, ilo..ihi + 1).norm_max();
@@ -982,7 +993,7 @@ fn aggressive_early_deflation<T: ComplexField>(
 	mut par: Par,
 	params: GeneralizedSchurParams,
 	stack: &mut MemStack,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
 	let n = A.nrows();
 	let ulp = eps::<T::Real>();
 	let safmin = min_positive::<T::Real>();
@@ -1011,7 +1022,7 @@ fn aggressive_early_deflation<T: ComplexField>(
 		m.fill(zero());
 		m.diagonal_mut().column_vector_mut().fill(one());
 	}
-	hessenberg_to_qz_blocked(
+	if !hessenberg_to_qz_blocked(
 		0,
 		jw - 1,
 		A.rb_mut().submatrix_mut(kwtop, kwtop, jw, jw),
@@ -1024,7 +1035,9 @@ fn aggressive_early_deflation<T: ComplexField>(
 		par.reborrow(),
 		params,
 		stack,
-	);
+	) {
+		return None;
+	}
 	let mut kwbot;
 	if kwtop == ilo || s == zero() {
 		kwbot = kwtop.wrapping_sub(1);
@@ -1177,7 +1190,7 @@ fn aggressive_early_deflation<T: ComplexField>(
 		matmul(work.rb_mut(), Accum::Replace, M.rb(), zc.rb(), one(), par);
 		M.copy_from(&work);
 	}
-	(ns, nd)
+	Some((ns, nd))
 }
 /// computes the layout of the workspace required to compute a complex matrix
 /// pair's QZ decomposition, assuming the pair is already in generalized
@@ -1554,15 +1567,14 @@ fn hessenberg_to_qz_blocked<T: ComplexField>(
 				nw = istop + 1 - istart2;
 			}
 		}
-		let (n_undeflated, n_deflated);
-		{
+		let (n_undeflated, n_deflated) = {
 			let (mut QC, stack) =
 				unsafe { linalg::temp_mat_uninit::<T, _, _>(nw, nw, stack) };
 			let mut QC = QC.as_mat_mut();
 			let (mut ZC, stack) =
 				unsafe { linalg::temp_mat_uninit::<T, _, _>(nw, nw, stack) };
 			let mut ZC = ZC.as_mat_mut();
-			(n_undeflated, n_deflated) = aggressive_early_deflation(
+			let Some(deflated) = aggressive_early_deflation(
 				eigvals_only,
 				istart2,
 				istop,
@@ -1578,8 +1590,11 @@ fn hessenberg_to_qz_blocked<T: ComplexField>(
 				par.reborrow(),
 				params,
 				stack,
-			);
-		}
+			) else {
+				return false;
+			};
+			deflated
+		};
 		if n_deflated > 0 {
 			istop = istop.wrapping_sub(n_deflated);
 			ld = 0;
@@ -1809,6 +1824,55 @@ mod tests {
 				check_unblocked_zero_chase(to_c32(&A), to_c32(&B), zero_at);
 			}
 		}
+	}
+	/// tensor4all/colmat-rs#522: the AED inner QZ's convergence flag was ignored.
+	/// Cap the inner unblocked QZ at zero iterations; the AED must report failure
+	/// instead of treating the window as converged and finishing with `true`.
+	#[test]
+	fn aed_propagates_inner_qz_nonconvergence() {
+		let n = 15usize;
+		let mut a = Mat::<c64>::zeros(n, n);
+		let mut b = Mat::<c64>::zeros(n, n);
+		for j in 0..n {
+			for i in 0..n {
+				if i == j {
+					a[(i, j)] = c64::new(1.0 + i as f64, 0.0);
+					b[(i, j)] = c64::new(2.0, 0.0);
+				} else if i == j + 1 {
+					a[(i, j)] = c64::new(0.5, 0.0);
+				} else if i < j {
+					a[(i, j)] = c64::new(0.01 * (i + j) as f64, 0.01);
+					b[(i, j)] = c64::new(0.01, 0.0);
+				}
+			}
+		}
+		let mut q = Mat::<c64>::identity(n, n);
+		let mut z = Mat::<c64>::identity(n, n);
+		let mut alpha = Col::<c64>::zeros(n);
+		let mut beta = Col::<c64>::zeros(n);
+		let mut params: GeneralizedSchurParams = colmat::auto!(c64);
+		params.blocking_threshold = 15;
+		let mut mem = MemBuffer::new(hessenberg_to_qz_scratch::<c64>(
+			n,
+			ParShape::Seq,
+			params,
+		));
+		TEST_QZ_MAXIT.with(|limit| limit.set(Some(0)));
+		let converged = hessenberg_to_qz_blocked(
+			0,
+			n - 1,
+			a.as_mut(),
+			b.as_mut(),
+			Some(q.as_mut()),
+			Some(z.as_mut()),
+			alpha.as_mut(),
+			beta.as_mut(),
+			false,
+			Par::Seq,
+			params,
+			MemStack::new(&mut mem),
+		);
+		assert!(!converged, "AED must propagate a non-converged inner QZ");
 	}
 	#[test]
 	fn test_qz_cplx_blocked() {
