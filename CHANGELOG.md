@@ -2,6 +2,14 @@
 
 Numbers are tensor4all/colmat-rs issues or PRs.
 
+## Fixed
+
+- `generalized_eigen` on complex pencils could return `NoConvergence` for regular
+  pencils with a repeated eigenvalue: the complex QZ Wilkinson shift now forms
+  `g2 = abi12*ad21` and the root from the diagonal difference instead of
+  `t1^2 + ad12*ad21 - ad11*ad22`, avoiding the cancellation that amplified rounding
+  error through the square root (#520).
+
 ## Performance
 
 - `self_adjoint_generalized_eigen` and `self_adjoint_generalized_eigenvalues` now use the

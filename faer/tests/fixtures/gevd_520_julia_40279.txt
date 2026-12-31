@@ -1,6 +1,8 @@
 # Pencils from JuliaLang/LinearAlgebra.jl test/schur.jl, testset "Generalized Schur convergence"
 # (issue JuliaLang/julia#40279), commit de754fda09da2f8cea325687c317f985e77dbd3d (2026-12-28).
-# Stored as sparse real triplets; all entries in the source ComplexF64 arrays are real.
+# Source: https://github.com/JuliaLang/LinearAlgebra.jl/blob/de754fda09da2f8cea325687c317f985e77dbd3d/test/schur.jl
+# License: MIT (JuliaLang/LinearAlgebra.jl).
+# Adapted to sparse real triplets; all entries in the source ComplexF64 arrays are real.
 # Format: pencil n, then for a and b: nnz followed by 0-based `i j value` lines.
 5
 16

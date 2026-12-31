@@ -4,14 +4,18 @@
 //! that order turned into an O(sqrt(eps) |lambda|) shift error through the
 //! square root, and the iteration returned `NoConvergence`.
 //!
-//! The shift now forms `g = sqrt(abi12)*sqrt(ad21)` and the root from the
-//! diagonal difference `x = (ad11 - abi22)/2`, `y = sqrt(x^2 + g^2)`, choosing
-//! the sign of `y` by `Re(x * conj(y)) >= 0`. This file checks:
+//! The shift now forms `g2 = abi12*ad21` directly and the root from the
+//! diagonal difference `x = (ad11 - abi22)/2`, `y = sqrt(x^2 + g2)`, choosing
+//! the sign of `y` by `Re(x * conj(y)) >= 0`, and `shift = abi22 - g2/(x + y)`
+//! (`abi22` when `g2 == 0`). This file checks:
 //!
 //! - the 2x2 c64 reproduction from the issue, in c64 and c32;
 //! - a small seeded sweep of `A = N W`, `B = W` with `N` normal and every
-//!   eigenvalue doubled, for n = 2, 4, 6 and n = 20 (above the blocked-path
-//!   threshold), in c64 and c32;
+//!   eigenvalue doubled, for n = 2, 4, 6 and 20, in c64 and c32; these sizes
+//!   are below the default QZ blocking threshold (75), so they exercise the
+//!   unblocked routine;
+//! - the same doubled-eigenvalue pencils on the blocked QZ path
+//!   (`blocking_threshold = 15`, n = 40) in c64 and c32;
 //! - the five pencils of JuliaLang/julia#40279 (from JuliaLang/LinearAlgebra.jl
 //!   `test/schur.jl`, testset "Generalized Schur convergence"), stored as
 //!   sparse real triplets in `tests/fixtures/gevd_520_julia_40279.txt`;
@@ -19,8 +23,12 @@
 //!
 //! All checks assert convergence and residuals, not exact eigenvalues for the
 //! repeated cases.
+use colmat::diag::Diag;
+use colmat::dyn_stack::{MemBuffer, MemStack};
+use colmat::linalg::evd::ComputeEigenvectors;
+use colmat::linalg::gevd::{GevdParams, gevd_cplx, gevd_scratch};
 use colmat::linalg::solvers::GeneralizedEigen;
-use colmat::{Mat, MatRef, Par, c32, c64};
+use colmat::{Mat, MatRef, Par, ParShape, Spec, c32, c64};
 
 fn rng(s: &mut u64) -> f64 {
 	*s ^= *s << 13;
@@ -58,12 +66,27 @@ fn assert_residuals_c64(
 	tol: f64,
 	label: &str,
 ) {
+	let alpha: Vec<c64> = e.S_a().column_vector().iter().copied().collect();
+	let beta: Vec<c64> = e.S_b().column_vector().iter().copied().collect();
+	assert_residuals_slices_c64(a, b, &alpha, &beta, e.U(), tol, label);
+}
+
+fn assert_residuals_slices_c64(
+	a: &Mat<c64>,
+	b: &Mat<c64>,
+	alpha_vals: &[c64],
+	beta_vals: &[c64],
+	u_mat: MatRef<'_, c64>,
+	tol: f64,
+	label: &str,
+) -> f64 {
 	let n = a.nrows();
 	let an = c64_norm_max(a.as_ref());
 	let bn = c64_norm_max(b.as_ref());
+	let mut worst = 0.0f64;
 	for j in 0..n {
-		let alpha = e.S_a().column_vector()[j];
-		let beta = e.S_b().column_vector()[j];
+		let alpha = alpha_vals[j];
+		let beta = beta_vals[j];
 		assert!(
 			alpha.re.is_finite()
 				&& alpha.im.is_finite()
@@ -71,7 +94,7 @@ fn assert_residuals_c64(
 				&& beta.im.is_finite(),
 			"{label}: non-finite alpha/beta at {j}"
 		);
-		let u = e.U().col(j);
+		let u = u_mat.col(j);
 		let mut un = 0.0f64;
 		let mut r = 0.0f64;
 		for i in 0..n {
@@ -90,8 +113,10 @@ fn assert_residuals_c64(
 			"{label}: zero scale (alpha={alpha:?}, beta={beta:?}, u norm={un})"
 		);
 		let rel = r / scale;
+		worst = worst.max(rel);
 		assert!(rel < tol, "{label}: column {j} residual {rel:e} >= {tol:e}");
 	}
+	worst
 }
 
 fn assert_residuals_c32(
@@ -101,12 +126,27 @@ fn assert_residuals_c32(
 	tol: f32,
 	label: &str,
 ) {
+	let alpha: Vec<c32> = e.S_a().column_vector().iter().copied().collect();
+	let beta: Vec<c32> = e.S_b().column_vector().iter().copied().collect();
+	assert_residuals_slices_c32(a, b, &alpha, &beta, e.U(), tol, label);
+}
+
+fn assert_residuals_slices_c32(
+	a: &Mat<c32>,
+	b: &Mat<c32>,
+	alpha_vals: &[c32],
+	beta_vals: &[c32],
+	u_mat: MatRef<'_, c32>,
+	tol: f32,
+	label: &str,
+) -> f32 {
 	let n = a.nrows();
 	let an = c32_norm_max(a.as_ref());
 	let bn = c32_norm_max(b.as_ref());
+	let mut worst = 0.0f32;
 	for j in 0..n {
-		let alpha = e.S_a().column_vector()[j];
-		let beta = e.S_b().column_vector()[j];
+		let alpha = alpha_vals[j];
+		let beta = beta_vals[j];
 		assert!(
 			alpha.re.is_finite()
 				&& alpha.im.is_finite()
@@ -114,7 +154,7 @@ fn assert_residuals_c32(
 				&& beta.im.is_finite(),
 			"{label}: non-finite alpha/beta at {j}"
 		);
-		let u = e.U().col(j);
+		let u = u_mat.col(j);
 		let mut un = 0.0f32;
 		let mut r = 0.0f32;
 		for i in 0..n {
@@ -133,8 +173,10 @@ fn assert_residuals_c32(
 			"{label}: zero scale (alpha={alpha:?}, beta={beta:?}, u norm={un})"
 		);
 		let rel = r / scale;
+		worst = worst.max(rel);
 		assert!(rel < tol, "{label}: column {j} residual {rel:e} >= {tol:e}");
 	}
+	worst
 }
 
 /// `A = N W`, `B = W`, `N = Q diag(lambda) Q^H` with every eigenvalue doubled.
@@ -189,7 +231,13 @@ fn issue_2x2_example_converges_c64_and_c32() {
 	let e = am
 		.generalized_eigen(&bm, Par::Seq)
 		.expect("c64 2x2 repeated-eigenvalue pencil");
-	assert_residuals_c64(&am, &bm, &e, 1e-13, "issue 2x2 c64");
+	assert_residuals_c64(
+		&am,
+		&bm,
+		&e,
+		32.0 * 2.0 * f64::EPSILON,
+		"issue 2x2 c64",
+	);
 	for j in 0..2 {
 		let got = e.S_a().column_vector()[j] / e.S_b().column_vector()[j];
 		// LAPACK values quoted in the issue: 0.5 + 0.6999999999999994i and
@@ -218,8 +266,8 @@ fn issue_2x2_example_converges_c64_and_c32() {
 
 #[test]
 fn doubled_eigenvalue_sweep_c64_converges_and_residuals() {
-	// 8 deterministic pencils per size. n = 20 is above the blocked-path
-	// threshold (15), so it exercises the AED/multishift route too.
+	// Deterministic pencils per size, all below the default blocking threshold
+	// (75), so this exercises the unblocked routine.
 	for n in [2usize, 4, 6, 20] {
 		let cases = if n == 20 { 4 } else { 8 };
 		for seed in 0..cases {
@@ -236,7 +284,7 @@ fn doubled_eigenvalue_sweep_c64_converges_and_residuals() {
 				&a,
 				&b,
 				&e,
-				1e-10,
+				32.0 * n as f64 * f64::EPSILON,
 				&format!("c64 doubled n={n} seed={seed}"),
 			);
 		}
@@ -261,10 +309,109 @@ fn doubled_eigenvalue_sweep_c32_converges_and_residuals() {
 				&a,
 				&b,
 				&e,
-				1e-3,
+				32.0 * n as f32 * f32::EPSILON,
 				&format!("c32 doubled n={n} seed={seed}"),
 			);
 		}
+	}
+}
+
+#[test]
+fn doubled_eigenvalue_blocked_path_c64_converges_and_residuals() {
+	// blocking_threshold = 15 (the floor in hessenberg_to_qz_blocked) puts
+	// n = 40 on the blocked path; the default threshold is 75.
+	// Seed 0 hits NoConvergence on the pre-fix shift.
+	let n = 40usize;
+	let mut params: GevdParams = colmat::auto!(c64);
+	params.schur.blocking_threshold = 15;
+	let params = Spec::new(params);
+	for seed in 0..4u64 {
+		let (a, b) =
+			doubled_pencil_c64(n, 0xDEADBEEFCAFEu64 + n as u64 + seed * 0x1000);
+		let mut a_work = a.clone();
+		let mut b_work = b.clone();
+		let mut s = Diag::<c64>::zeros(n);
+		let mut beta = Diag::<c64>::zeros(n);
+		let mut u = Mat::<c64>::zeros(n, n);
+		let mut mem = MemBuffer::new(gevd_scratch::<c64>(
+			n,
+			ComputeEigenvectors::No,
+			ComputeEigenvectors::Yes,
+			ParShape::Seq,
+			params,
+		));
+		gevd_cplx(
+			a_work.as_mut(),
+			b_work.as_mut(),
+			s.as_mut(),
+			beta.as_mut(),
+			None,
+			Some(u.as_mut()),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap_or_else(|err| panic!("c64 blocked n={n} seed={seed}: {err:?}"));
+		let alpha: Vec<c64> = s.column_vector().iter().copied().collect();
+		let beta: Vec<c64> = beta.column_vector().iter().copied().collect();
+		assert_residuals_slices_c64(
+			&a,
+			&b,
+			&alpha,
+			&beta,
+			u.as_ref(),
+			32.0 * n as f64 * f64::EPSILON,
+			&format!("c64 blocked n={n} seed={seed}"),
+		);
+	}
+}
+
+#[test]
+fn doubled_eigenvalue_blocked_path_c32_converges_and_residuals() {
+	// Same n = 40 and blocking_threshold = 15 as the c64 blocked test.
+	// These deterministic seeds hit NoConvergence on the pre-fix shift.
+	let n = 40usize;
+	let mut params: GevdParams = colmat::auto!(c32);
+	params.schur.blocking_threshold = 15;
+	let params = Spec::new(params);
+	for seed in [18u64, 58, 80, 90] {
+		let (a, b) =
+			doubled_pencil_c32(n, 0xDEADBEEFCAFEu64 + n as u64 + seed * 0x1000);
+		let mut a_work = a.clone();
+		let mut b_work = b.clone();
+		let mut s = Diag::<c32>::zeros(n);
+		let mut beta = Diag::<c32>::zeros(n);
+		let mut u = Mat::<c32>::zeros(n, n);
+		let mut mem = MemBuffer::new(gevd_scratch::<c32>(
+			n,
+			ComputeEigenvectors::No,
+			ComputeEigenvectors::Yes,
+			ParShape::Seq,
+			params,
+		));
+		gevd_cplx(
+			a_work.as_mut(),
+			b_work.as_mut(),
+			s.as_mut(),
+			beta.as_mut(),
+			None,
+			Some(u.as_mut()),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			params,
+		)
+		.unwrap_or_else(|err| panic!("c32 blocked n={n} seed={seed}: {err:?}"));
+		let alpha: Vec<c32> = s.column_vector().iter().copied().collect();
+		let beta: Vec<c32> = beta.column_vector().iter().copied().collect();
+		assert_residuals_slices_c32(
+			&a,
+			&b,
+			&alpha,
+			&beta,
+			u.as_ref(),
+			32.0 * n as f32 * f32::EPSILON,
+			&format!("c32 blocked n={n} seed={seed}"),
+		);
 	}
 }
 
@@ -316,12 +463,13 @@ fn julia_40279_five_pencils_converge_and_residuals() {
 			.unwrap_or_else(|err| {
 				panic!("Julia #40279 pencil {k} (n={}): {err:?}", a.nrows())
 			});
+		let n = a.nrows();
 		assert_residuals_c64(
 			a,
 			b,
 			&e,
-			1e-9,
-			&format!("Julia #40279 pencil {k} n={}", a.nrows()),
+			32.0 * n as f64 * f64::EPSILON,
+			&format!("Julia #40279 pencil {k} n={n}"),
 		);
 	}
 }
@@ -341,7 +489,13 @@ fn distinct_eigenvalues_match_closed_form_c64_and_c32() {
 	let a = &normal * &w;
 	let e = GeneralizedEigen::<f64>::new(a.as_ref(), w.as_ref(), Par::Seq)
 		.expect("distinct-eigenvalue c64 pencil");
-	assert_residuals_c64(&a, &w, &e, 1e-12, "distinct c64");
+	assert_residuals_c64(
+		&a,
+		&w,
+		&e,
+		32.0 * n as f64 * f64::EPSILON,
+		"distinct c64",
+	);
 	let mut matched = vec![false; n];
 	for j in 0..n {
 		let got = e.S_a().column_vector()[j] / e.S_b().column_vector()[j];
@@ -373,7 +527,13 @@ fn distinct_eigenvalues_match_closed_form_c64_and_c32() {
 	let a = &normal * &w;
 	let e = GeneralizedEigen::<f32>::new(a.as_ref(), w.as_ref(), Par::Seq)
 		.expect("distinct-eigenvalue c32 pencil");
-	assert_residuals_c32(&a, &w, &e, 1e-4, "distinct c32");
+	assert_residuals_c32(
+		&a,
+		&w,
+		&e,
+		32.0 * n as f32 * f32::EPSILON,
+		"distinct c32",
+	);
 	let mut matched = vec![false; n];
 	for j in 0..n {
 		let got = e.S_a().column_vector()[j] / e.S_b().column_vector()[j];

@@ -30,7 +30,7 @@ Line numbers are those of 0.24.4.
 
 ## How the fork fixed it
 
-The QZ returns a convergence flag, and the driver maps it to `NoConvergence` (tensor4all/colmat-rs#356). An exceptional shift then removed the stall itself (tensor4all/colmat-rs#358). Test: `faer/tests/gevd_352_qz_stall_sweep.rs`.
+The QZ returns a convergence flag, and the driver maps it to `NoConvergence` (tensor4all/colmat-rs#356). An exceptional shift was added for the stall (tensor4all/colmat-rs#358), but repeated eigenvalues still stalled through the shift cancellation recorded in [faer-088](../faer-088-qz-complex-repeated-shift/) (tensor4all/colmat-rs#520). Test: `faer/tests/gevd_352_qz_stall_sweep.rs`.
 
 ## Affected versions
 
