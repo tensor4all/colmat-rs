@@ -1,14 +1,15 @@
-# Unreleased
+# colmat 0.37.2
 
-Numbers are tensor4all/colmat-rs issues or PRs.
+Released 2027-01-01 (Asia/Tokyo). Changes since `colmat` 0.37.1 (tag `v0.37.1`). Numbers are
+tensor4all/colmat-rs issues or PRs; each change has its row in `PATCHSET.md`.
 
 ## Performance
 
-- The sequential rank-one kernel behind a one-column block Householder apply updates a complex target
-  four vectors per iteration instead of one (#526). The one-vector loop was 40 bytes of code on AVX2,
-  so its speed depended on where the linker placed it: on a Ryzen AI 9 HX 470, `tlinalg`'s one-lane
-  `compact_factor` of a `c64` 512x64 matrix varied by 3 % between links of the same objects. Results
-  are unchanged bit for bit, and real types keep their loop. No API change.
+- The sequential rank-one kernel behind a one-column block Householder apply now updates a complex
+  target four vectors per iteration instead of one (#526). The one-vector loop was 40 bytes of code
+  on AVX2, so its speed depended on where the linker placed it: on a Ryzen AI 9 HX 470, `tlinalg`'s
+  one-lane `compact_factor` of a `c64` 512x64 matrix varied by 3 % between links of the same objects.
+  Results are unchanged bit for bit, and real types keep their loop. No API change.
 
 # colmat 0.37.1
 
