@@ -920,20 +920,10 @@ pub(crate) fn derived_floor_units<T: crate::ComplexField>(
 /// uncapped run), and every width at or below the cap is unchanged. GEMM is not capped: it
 /// opens one region per call, so the median is what it pays, and it reads 396 GFLOP/s at width
 /// 18 on the same host.
+///
+/// On `x86_64-avx512` the cap is for small regions only: a region whose participants each keep
+/// [`REGION_WIDE_SHARE_NS`] of work per section passes it ([`region_width_cap`]).
 pub(crate) fn max_region_width(degree: usize) -> usize {
-	/// The largest measured width of the host class's dispatch row, as
-	/// `threadteam::DispatchCosts::for_class` states it: `x86_64-avx512` is measured to 8,
-	/// `x86_64-avx2` to 64, every other class to 6.
-	fn largest_measured_width() -> usize {
-		match HostClass::detect() {
-			HostClass::X86_64Avx512 => 8,
-			HostClass::X86_64Avx2 => 64,
-			HostClass::X86_64Scalar
-			| HostClass::Aarch64Apple
-			| HostClass::Aarch64
-			| HostClass::Generic => 6,
-		}
-	}
 	// `x86_64-avx512` stops at its last measured anchor (8): above it the dispatch row is a
 	// linear extrapolation, and at 16 participants a factorization region's repeated sections
 	// were slower than at 4 and 8 (colmat-rs#513). Other classes keep one doubling past their
@@ -943,6 +933,53 @@ pub(crate) fn max_region_width(degree: usize) -> usize {
 		_ => 2,
 	};
 	degree.min(largest_measured_width() * factor)
+}
+
+/// The largest measured width of the host class's dispatch row, as
+/// `threadteam::DispatchCosts::for_class` states it: `x86_64-avx512` is measured to 8,
+/// `x86_64-avx2` to 64, every other class to 6.
+fn largest_measured_width() -> usize {
+	match HostClass::detect() {
+		HostClass::X86_64Avx512 => 8,
+		HostClass::X86_64Avx2 => 64,
+		HostClass::X86_64Scalar
+		| HostClass::Aarch64Apple
+		| HostClass::Aarch64
+		| HostClass::Generic => 6,
+	}
+}
+
+/// The widest width the regions of partial-pivoting LU may run at, whatever their size: twice the
+/// largest measured width of the dispatch row (16 on `x86_64-avx512`), see [`max_region_width`].
+pub(crate) fn max_lu_region_width() -> usize {
+	largest_measured_width() * 2
+}
+
+/// The least serial work (ns, model units) each participant must keep in each section of a region
+/// for the region to run wider than [`max_region_width`] on `x86_64-avx512`.
+///
+/// What the cap guards against is a cost per section (the extrapolated dispatch row and its tail),
+/// so it must not bind where that cost is small against the work: with a cap of 8 at every size,
+/// `lu f64` at 16 participants lost 36 % at n = 4096 and 8 % at n = 2048 on evo2 (colmat-rs#518).
+const REGION_WIDE_SHARE_NS: u64 = 32_000;
+
+/// The width cap of a repeated-section region of serial time `estimate` with `sections` sections,
+/// among `cap` participants of a team with the host class's default dispatch row:
+/// [`max_region_width`], or on `x86_64-avx512` the widest width at which every participant keeps
+/// [`REGION_WIDE_SHARE_NS`] per section when that is wider. The other host classes have no
+/// measurement of a large region past their cap that pays (on `aarch64-apple` LU lost up to
+/// n = 2048 there), so their cap holds at every size.
+#[cfg(feature = "threadteam")]
+fn region_width_cap(estimate: Duration, sections: u32, cap: usize) -> usize {
+	let small = max_region_width(cap);
+	if small == cap || HostClass::detect() != HostClass::X86_64Avx512 {
+		return small;
+	}
+	let share = u128::from(REGION_WIDE_SHARE_NS)
+		* u128::from(Ord::max(sections, 1));
+	let wide =
+		(estimate.as_nanos() / share).min(usize::MAX as u128) as usize;
+	Ord::max(small, Ord::min(cap, wide))
 }
 
 /// The uncapped width search of [`par_width_by`] among the widths up to `max` (a region that
@@ -965,7 +1002,7 @@ pub(crate) fn par_width_time_upto(
 }
 
 /// [`par_width_time_upto`] for a repeated-section factorization, Householder or EVD region: the
-/// width is capped at [`max_region_width`] when the team carries the host class's default
+/// width is capped at [`region_width_cap`] when the team carries the host class's default
 /// dispatch row, whose measured anchors [`max_region_width`] describes. A caller-supplied
 /// dispatch row is left uncapped: it may have measured anchors of its own (the extreme-scale
 /// row-split and dispatch-boundary tests).
@@ -1013,7 +1050,12 @@ pub(crate) fn block_apply_width<T: crate::ComplexField>(
 	k: usize,
 	contiguous_cols: bool,
 ) -> usize {
-	let width = par_width_time_upto_region(par, estimate, 1, usize::MAX);
+	let width = par_width_time_upto_region(
+		par,
+		estimate,
+		1,
+		block_apply_base_width(par),
+	);
 	let share = (estimate.as_nanos() / BLOCK_APPLY_WIDE_SHARE_NS as u128)
 		.min(usize::MAX as u128) as usize;
 	let limit = if contiguous_cols {
@@ -1029,6 +1071,22 @@ pub(crate) fn block_apply_width<T: crate::ComplexField>(
 		return width;
 	}
 	Ord::max(width, par_width_time_upto(par, estimate, 1, limit))
+}
+
+/// The limit of [`block_apply_width`] before its own exemption: [`max_region_width`] on
+/// `x86_64-avx512` with the default dispatch row, where [`region_width_cap`] would let a large
+/// apply pass whatever the layout of its target; none elsewhere.
+fn block_apply_base_width(par: &crate::Par) -> usize {
+	match par {
+		#[cfg(feature = "threadteam")]
+		crate::Par::Team(team)
+			if team.dispatch_costs()
+				== threadteam::DispatchCosts::host_default() =>
+		{
+			max_region_width(usize::MAX)
+		},
+		_ => usize::MAX,
+	}
 }
 
 /// The width in `2..=cap` that minimises the predicted parallel cost
@@ -1129,7 +1187,7 @@ fn par_width_team_impl(
 		return 1;
 	}
 	if region_cap && costs == threadteam::DispatchCosts::host_default() {
-		cap = max_region_width(cap);
+		cap = region_width_cap(estimate, sections, cap);
 	}
 	let per_task_ns = min_cost.as_nanos().min(u64::MAX as u128) as f64;
 	// A team without a multi-node term prices a width from the table alone; read it from the
