@@ -866,7 +866,8 @@ fn apply_block_householder_on_the_left_in_place_generic<
 				let N = rhs.nrows();
 				let K = rhs.ncols();
 				let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), N);
-				let indices = simd.batch_indices::<4>();
+				let indices = simd.indices();
+				let indices4 = simd.batch_indices::<4>();
 				for idx in K.indices() {
 					let col0 = rhs0.rb_mut().at_mut(idx);
 					let mut col = rhs.rb_mut().col_mut(idx);
@@ -889,18 +890,27 @@ fn apply_block_householder_on_the_left_in_place_generic<
 					*col0 += k;
 					let k = simd.splat(k);
 
-					// four vectors per iteration: a one-vector loop is so short that its speed
-					// depends on where the linker puts it (3 % of a one-lane c64 panel on Zen 5)
-					simd_iter!(for (_IDX, i) in [indices; 4] {
-						let mut a = simd.read(col.rb(), i);
-						let b = simd.read(essential.rb(), i);
-						if const { CONJ } {
-							a = simd.conj_mul_add(b, k, a);
-						} else {
-							a = simd.mul_add(b, k, a);
-						}
-						simd.write(col.rb_mut(), i, a);
-					});
+					// complex: four vectors per iteration. A one-vector loop is 40 bytes of code on
+					// AVX2, and it runs slower when the linker puts it across a 64-byte line (3 %
+					// of a one-lane c64 panel on Zen 5).
+					if const { T::IS_REAL } {
+						simd_iter!(for i in [indices] {
+							let a = simd.read(col.rb(), i);
+							let b = simd.read(essential.rb(), i);
+							simd.write(col.rb_mut(), i, simd.mul_add(b, k, a));
+						});
+					} else {
+						simd_iter!(for (_IDX, i) in [indices4; 4] {
+							let mut a = simd.read(col.rb(), i);
+							let b = simd.read(essential.rb(), i);
+							if const { CONJ } {
+								a = simd.conj_mul_add(b, k, a);
+							} else {
+								a = simd.mul_add(b, k, a);
+							}
+							simd.write(col.rb_mut(), i, a);
+						});
+					}
 				}
 			}
 		}
