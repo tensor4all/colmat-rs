@@ -21,8 +21,13 @@
   running copy of the kernel started at 48 modulo 64, one of 0.17.1 and one of #173, took 3 % longer than
   the other twelve on both cores used. In them the kernel took about 11 % more time relative to `gemm`,
   whose own placement is the same in every link; that is the whole difference.
-- With the change, `c64` 512x64 no longer separates by link, and it is about 2 % faster than the good links
-  of the old kernel. `f64` 512x64 does not change.
-- Not established: that the evo2 binaries had this placement (the kernel's offset in them was not read), the
-  4096x256 cell (too noisy on this host), other instruction sets, and threaded runs. Upstream was not
-  measured.
+- `c64` 512x64, seven links with the change against seven of #173 without it, alternated: the mean over links
+  is 1.9 % lower, and the range over links falls from 5.1 % to 0.8 %. `f64` 512x64 does not change.
+- `c64` 4096x256 is not repaired by this change: the kernel is about 8 % of that call. The mean over links
+  moves by -0.1 % on one core and +0.8 % on another, inside the range over links (3 to 7 %). Without the
+  change, seven links of #173 and seven of 0.17.1 differ by 0.2 % in the mean while links of one version
+  range over 4 to 5 %, so no slower code was found there; what makes those links differ is not identified.
+- Output bits of `compact_factor` are equal with and without the change, serial in four scalar types and on
+  a team of four in `c64`.
+- Not established: that the evo2 binaries had this placement (the kernel's offset in them was not read),
+  other instruction sets, and the time of threaded runs. Upstream was not measured.
