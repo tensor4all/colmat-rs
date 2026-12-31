@@ -51,7 +51,7 @@
   maximum; shared with other worker builds, load average reached about 21 during the run):
   `main` `f62ce33d` before vs this branch `59f3ca8c`, f64 thin SVD with U and V, paired
   alternating runs, three rounds, median whole-call time and minimum per-stage totals in ms.
-  The input digest was identical before and after in every cell.
+  The output digest was identical before and after in every cell.
 
   | n | T | whole median | whole min | roots | weights | vectors |
   |---:|---:|---:|---:|---:|---:|---:|
@@ -69,10 +69,26 @@
   | 2048 | 4 | 1645.239 -> 1567.134 | 1542.637 -> 1487.329 | 58.165 -> 34.060 | 10.975 -> 7.083 | 37.500 -> 21.207 |
 
   At 1T the three stage totals are unchanged within the shared-host spread; the n = 2048
-  whole-call min moved in the opposite direction from its stage totals and the host load,
-  so it is not attributed to this change. The 8T cells were also measured: n = 512 stage
-  minima 4.128/0.708/2.353 -> 1.406/0.249/0.719 ms, n = 1024 15.360/2.729/9.503 ->
-  5.784/1.090/3.182 ms; the n = 2048 8T whole-call cell was dominated by contention and is
-  not kept. The host was not quiet; the `evo2` quiet-host before/after rows for merge and
-  whole call are to come from the bench lead before merge. Upstream `faer`, MKL/OpenBLAS,
-  more than 8 threads and the M5 rate values were not measured.
+  whole-call median (3812.343 -> 3870.124 ms) and whole-call min moved in the opposite
+  direction from its stage totals and the host load, so they are not attributed to this
+  change. At 2-4T the stage minima and whole-call minima improved; the n = 1024 2T
+  whole-call median moved slightly upward within shared-host noise (210.641 -> 212.718 ms),
+  so whole-call medians are not claimed to improve in every 2-4T cell. The 8T cells were
+  also measured: n = 512 stage minima 4.128/0.708/2.353 -> 1.406/0.249/0.719 ms, n = 1024
+  15.360/2.729/9.503 -> 5.784/1.090/3.182 ms; the n = 2048 8T whole-call cell was dominated
+  by contention and is not kept. Upstream `faer`, MKL/OpenBLAS, more than 8 threads and the
+  M5 rate values were not measured.
+
+- **Quiet-host acceptance (`evo2`, accepted).** `colmat-benchmark` `evo2` (EVO-X2, 16 CPUs,
+  boost off, `performance` governor), `f62ce33d` before against `2b202216` after, thin SVD
+  f64 F, 3 ABBA rounds per arm, 15 cells complete, output digest match in every cell. The
+  rows are recorded in [colmat-benchmark#442](https://github.com/tensor4all/colmat-benchmark/pull/442).
+  Whole-call after/before ratios (below 1 is faster):
+
+  | n | 1T | 2T | 3T | 4T | 8T |
+  |---:|---:|---:|---:|---:|---:|
+  | 512 | 1.000 | 0.938 | 0.897 | 0.841 | 0.739 |
+  | 1024 | 1.000 | 0.965 | 0.938 | 0.897 | 0.820 |
+  | 2048 | 1.000 | 0.981 | 0.964 | 0.950 | 0.885 |
+
+  No case is slower; the owner accepted the result.

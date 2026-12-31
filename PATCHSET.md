@@ -178,9 +178,10 @@ upstream `faer`.
   (`n = 64..512`, `1T thr=16` and `4T`), 2.4x-3.2x faster on `f32`, full `eigh`
   1.20x-1.81x faster. [Design, evidence and limits](docs/worklogs/2026-12-03-eigh-secular-repair-simd-165.md).
 
-## Pending SVD experiment
+## SVD experiment
 
-- **EXPERIMENT (local shared-host scan; quiet-host acceptance pending)**: the
+- **KEEP (accepted; `evo2` quiet-host before/after rows in
+  [colmat-benchmark#442](https://github.com/tensor4all/colmat-benchmark/pull/442))**: the
   divide-and-conquer bidiagonal SVD merge's three independent loops (roots, weights,
   vectors in `faer/src/linalg/svd/bidiag_svd.rs`) take the merge's `Par` and split over
   contiguous item blocks, one section each, at widths from `cost::par_width_upto` with the
@@ -193,9 +194,15 @@ upstream `faer`.
   Local `evo-w7` paired release scan (`f62ce33d` vs `59f3ca8c`, f64 thin SVD, 1/2/3/4T,
   shared host): stage minima unchanged at 1T and improved at 2-4T, e.g. n = 1024 roots
   15.3 -> 8.9 ms at 4T, weights 2.7 -> 1.6 ms, vectors 9.4 -> 5.1 ms; whole-call median
-  130.5 -> 120.7 ms at 4T. The rates are scaled from a boost-on evo slot, the M5 values
-  are derived, and the `evo2` quiet-host before/after rows and 64-core scaling remain
-  open. [Record](docs/worklogs/2026-12-30-svd-dc-merge-parallel-508.md).
+  130.5 -> 120.7 ms at 4T, while the n = 1024 2T and n = 2048 1T whole-call medians moved
+  slightly upward within shared-host noise (210.6 -> 212.7 and 3812.3 -> 3870.1 ms; their
+  stage minima and whole-call minima improved). The rates are scaled from a boost-on evo
+  slot, the M5 values are derived, and 64-core scaling remains open. Quiet-host acceptance:
+  `colmat-benchmark` `evo2` (EVO-X2, 16 CPUs, boost off, `performance` governor),
+  `f62ce33d` before vs `2b202216` after, thin SVD f64 F, after/before whole-call ratios:
+  n = 512 1T 1.000, 2T 0.938, 3T 0.897, 4T 0.841, 8T 0.739; n = 1024 1T 1.000, 2T 0.965,
+  3T 0.938, 4T 0.897, 8T 0.820; n = 2048 1T 1.000, 2T 0.981, 3T 0.964, 4T 0.950, 8T 0.885
+  (no case slower). [Record](docs/worklogs/2026-12-30-svd-dc-merge-parallel-508.md).
 
 - **EXPERIMENT (draft)**: small-n thin SVD. The bidiagonal QR leaf's bulge chase builds its
   rotations as `p / r`, `-q / r` with an unscaled `r = sqrt(p^2 + q^2)`
