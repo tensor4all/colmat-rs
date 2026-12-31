@@ -31,6 +31,16 @@ upstream `faer`.
   width-model simulation from the previous head, not AVX-512 hardware or a
   measurement of the revised cap; quiet-host `evo2` before/after rows are
   pending from the bench lead and no timing claim is made for the revised cap.
+  A large block Householder apply is exempt (`cost::block_apply_width`): its
+  column split may use the uncapped width while every task keeps 32 us of
+  estimated work and, when the target's columns are not contiguous, 128 bytes of
+  each row. At `335fb5f7` the cap had cut the column-major
+  `householder_apply f64 1024x64` split from 16 to 8 tasks at 16 threads and
+  slowed it from 0.0670 to 0.0739 ms (+10.4 %, evo2 job 10454). The rule gives
+  that cell 16 tasks again; the row-major cell and the 16-column blocks of a
+  `1024x64` thin `Q` stay at 8. `evo-w9` (rustc 1.96.0): the lib suite is
+  1202 passed, 0 failed, 207 ignored, clippy clean. The 16-thread time of the
+  repair is **not measured**: the slot has 8 CPUs, so its evo2 rows are pending.
   [Record](docs/worklogs/2026-12-28-self-scaling-region-width.md).
 
 ## Pending: `triangular_solve` column-major large square products stream columns (#512)

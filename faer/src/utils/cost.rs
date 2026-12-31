@@ -2184,8 +2184,9 @@ mod tests {
 			let w = |est, k, contiguous| {
 				super::block_apply_width::<f64>(&par, est, k, contiguous)
 			};
-			let capped =
-				|est| super::par_width_time_upto_region(&par, est, 1, usize::MAX);
+			let capped = |est| {
+				super::par_width_time_upto_region(&par, est, 1, usize::MAX)
+			};
 			assert_eq!(capped(large), cap);
 			assert_eq!(w(large, width, true), width);
 			assert_eq!(w(large, line_cols * width, false), width);
