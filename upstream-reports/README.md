@@ -1,6 +1,6 @@
 # Upstream reports
 
-This list is updated over time. Last updated: 2026-12-26.
+This list is updated over time. Last updated: 2026-12-31.
 
 This directory lists defects that we found while working on a port of `faer` and that also occur in the published upstream crates.
 Each entry was reproduced by running its program against the upstream release named in the table.
@@ -102,6 +102,7 @@ The program prints the expected and the actual value, and exits with status 1 wh
 | [faer-085](faer-085-cg-preconditioner-error-variant/) | Conjugate gradient blames the operator when the preconditioner is indefinite | `faer` 0.24.4 | wrong error | tensor4all/colmat-rs#376 (`cab88695`) | not yet | 2026-12-26 |
 | [faer-086](faer-086-full-piv-lu-accumulator-tie/) | Full pivoting LU keeps the larger row when equal entries fall into different accumulators | `faer` 0.24.4 | wrong tie-break | tensor4all/faer#342 (`828fd9e4`) | not yet | 2026-12-26 |
 | [faer-087](faer-087-complex-mask-load-address/) | The complex SIMD load forms an address outside the allocation for a short tail | `faer-traits` 0.24.0 | undefined behaviour (Miri) | tensor4all/colmat-rs#250 (`3b52f381`) | not yet | 2026-12-26 |
+| [faer-088](faer-088-qz-complex-repeated-shift/) | The complex QZ returns wrong eigenvalues for pencils with repeated eigenvalues | `faer` 0.24.4 | wrong value | [tensor4all/colmat-rs#521](https://github.com/tensor4all/colmat-rs/pull/521) (`382a7d6d`) | not yet | 2026-12-31 |
 | [gemm-001](gemm-001-per-call-allocation/) | Every matrix product allocates on the heap | `gemm` 0.19.0 | heap allocation per call | partly: tensor4all/faer#306 (`fd573f6c`) | not yet | 2026-10-30 |
 | [gemm-x86-001](gemm-x86-001-diag-negative-stride/) | A product with a diagonal gives a wrong value when the left matrix is stored backwards | `private-gemm-x86` 0.1.22 | wrong value | tensor4all/t4a-private-gemm-x86#5 (`84ca6db`) | not yet | 2026-10-29 |
 
@@ -123,6 +124,7 @@ The entry added on 2026-12-21 (`faer-054`) was run from its own directory on 202
 The entry added on 2026-12-22 (`faer-055`) was run from its own directory on 2026-12-22, `cd upstream-reports/faer-055-* && cargo run --locked`, which exits 1 with the four rows in its table. It was then run as the same program against `faer`'s `main` at `0ecd846` (the archive of that commit) as a path dependency, where it exits 1 with the same output. It was run on x86_64 Linux only.
 The 2026-12-26 check of [faer-056](faer-056-gevd-real-qz-bulge/) on macOS aarch64 gave the same maximum distance of `6.896e-3` and exit status 1 on both `faer` 0.24.4 and Codeberg `main` at `0ecd846`. Applying just the fork's one-line QZ change to the latter reduced the distance to `9.093e-14` and gave exit status 0.
 The 31 entries added on 2026-12-26 (`faer-057` to `faer-087`) come from the audit of tensor4all/colmat-rs#489 ([worklog](../docs/worklogs/2026-12-26-upstream-reports-audit-489.md)). The 30 programs other than `faer-087` were run from their own directories with `cargo run --locked` against `faer` 0.24.4, and again as the same program against `faer`'s `main` at `0ecd846` as a path dependency; each exits 1 in both runs with the same output. `faer-087` was run under nightly Miri (2026-12-25) against `faer-traits` 0.24.0 and the same upstream `main`, with the portable 256-bit vector because Miri cannot run the inline assembly of the AVX2 one; it exits 1 on both with the Miri undefined-behaviour report. They were run on x86_64 Linux (AVX2 and FMA) only, with rustc 1.96.0 for the release and 1.100.0 for `main`. `faer-056` is reserved by tensor4all/colmat-rs#488.
+The entry added on 2026-12-31 (`faer-088`) was run from its own directory on 2026-12-31 with `cargo run --locked` against `faer` 0.24.4, and again as the same program against the archive of upstream `main` at `0ecd846` as a path dependency; both exit 1 with the same six-row output. It was run on x86_64 Linux (evo, Ryzen AI 9 HX 470) with rustc 1.96.0.
 
 Each README states, in its first three lines, what goes wrong, for which input and in which version.
 It then gives the command, a table of expected and actual output, the cause with file and line in the upstream source, and how this fork fixed it.
