@@ -9,6 +9,10 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   `g2 = abi12*ad21` and the root from the diagonal difference instead of
   `t1^2 + ad12*ad21 - ad11*ad22`, avoiding the cancellation that amplified rounding
   error through the square root (#520).
+- The blocked complex QZ aggressive-early-deflation step ignored the convergence
+  flag of its inner QZ, so a non-converged deflation window was treated as
+  converged and could be returned as `Ok` with wrong values. It now propagates the
+  failure and `generalized_eigen` returns `NoConvergence` (#522).
 
 ## Performance
 
