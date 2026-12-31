@@ -365,6 +365,24 @@ pub struct Rates {
 	/// constant is the median over `m` 64 to 512 (it is size dependent: 48 to 62 on the M5 fit,
 	/// 145 to 178 on the Zen 5). Real types only (the complex value repeats the real one).
 	pub bidiag_svd_dc: Rate,
+	/// The secular-equation roots of one bidiagonal SVD merge (`bidiag_svd`'s
+	/// `compute_singular_values`): all `n` roots of a merge with `m` nonzero entries of `col0`,
+	/// per `m^2` pole work for the `m` nonzero entries. The Zen 5 value is the n = 1024 f64
+	/// one-thread stage total from a shared `evo-w7` slot (Ryzen AI 9 HX 470, boost on,
+	/// observed about 3.3 GHz), scaled to the table's 2.0 GHz clock; it is a shared-slot
+	/// calibration, not a quiet-host one (see
+	/// `docs/worklogs/2026-12-30-svd-dc-merge-parallel-508.md`). The M5 value is derived by the
+	/// `bidiag_svd_dc` ratio (53.0 / 152.9), not measured. Real types only (the complex value
+	/// repeats the real one).
+	pub bidiag_svd_roots: Rate,
+	/// The weight repair of one bidiagonal SVD merge (`bidiag_svd`'s `perturb_col0`), per
+	/// `m^2`; same source and derivation as [`bidiag_svd_roots`](Self::bidiag_svd_roots).
+	pub bidiag_svd_weights: Rate,
+	/// The singular-vector construction of one bidiagonal SVD merge (`bidiag_svd`'s
+	/// `compute_singular_vectors`), per `m (n + m)` (the `m` complete columns, each reading
+	/// the `n` rows for the two norms and the `m` permuted poles); same source and derivation as
+	/// [`bidiag_svd_roots`](Self::bidiag_svd_roots).
+	pub bidiag_svd_vectors: Rate,
 	/// Divide and conquer symmetric tridiagonal EVD (`tridiag_evd`, eigenvectors on), the whole
 	/// serial solve of size `m` per `m^2`, used as `bidiag_svd_dc` (88 to 102 on the Zen 5 over
 	/// `m` 64 to 512). Real types only.
@@ -424,6 +442,15 @@ impl Rates {
 			tridiag: rmin(a.tridiag, b.tridiag),
 			matvec: rmin(a.matvec, b.matvec),
 			bidiag_svd_dc: rmin(a.bidiag_svd_dc, b.bidiag_svd_dc),
+			bidiag_svd_roots: rmin(a.bidiag_svd_roots, b.bidiag_svd_roots),
+			bidiag_svd_weights: rmin(
+				a.bidiag_svd_weights,
+				b.bidiag_svd_weights,
+			),
+			bidiag_svd_vectors: rmin(
+				a.bidiag_svd_vectors,
+				b.bidiag_svd_vectors,
+			),
 			tridiag_evd_dc: rmin(a.tridiag_evd_dc, b.tridiag_evd_dc),
 			secular_roots: rmin(a.secular_roots, b.secular_roots),
 			triangular_inverse: rmin(
@@ -453,6 +480,9 @@ impl Rates {
 		// mean of matvec_colmajor (0.1743, 0.3373) and matvec_rowmajor (0.1565, 0.5057)
 		matvec: r(0.1654, 0.4215),
 		bidiag_svd_dc: r(152.9, 152.9),
+		bidiag_svd_roots: r(15.0, 15.0),
+		bidiag_svd_weights: r(3.4, 3.4),
+		bidiag_svd_vectors: r(4.2, 4.2),
 		tridiag_evd_dc: r(97.4, 97.4),
 		secular_roots: r(35.2, 35.2),
 		triangular_inverse: r(0.01936, 0.07228),
@@ -478,6 +508,9 @@ impl Rates {
 		tridiag: r(0.339, 1.16),
 		matvec: r(0.1, 0.34),
 		bidiag_svd_dc: r(53.0, 53.0),
+		bidiag_svd_roots: r(5.2, 5.2),
+		bidiag_svd_weights: r(1.2, 1.2),
+		bidiag_svd_vectors: r(1.5, 1.5),
 		tridiag_evd_dc: r(31.0, 31.0),
 		// derived, not measured: 35.2 * 31.0 / 97.4 (see the field)
 		secular_roots: r(11.2, 11.2),
@@ -542,6 +575,9 @@ pub mod rate {
 		tridiag,
 		matvec,
 		bidiag_svd_dc,
+		bidiag_svd_roots,
+		bidiag_svd_weights,
+		bidiag_svd_vectors,
 		tridiag_evd_dc,
 		secular_roots,
 		triangular_inverse,
@@ -1668,7 +1704,7 @@ mod tests {
 	const M5: &Rates = &Rates::AARCH64_APPLE;
 
 	/// Every entry of a row, as `(name, Rate)`.
-	fn entries(rt: &Rates) -> [(&'static str, Rate); 17] {
+	fn entries(rt: &Rates) -> [(&'static str, Rate); 20] {
 		[
 			("gemm_mac", rt.gemm_mac),
 			("gemm_single", rt.gemm_single),
@@ -1681,6 +1717,9 @@ mod tests {
 			("tridiag", rt.tridiag),
 			("matvec", rt.matvec),
 			("bidiag_svd_dc", rt.bidiag_svd_dc),
+			("bidiag_svd_roots", rt.bidiag_svd_roots),
+			("bidiag_svd_weights", rt.bidiag_svd_weights),
+			("bidiag_svd_vectors", rt.bidiag_svd_vectors),
 			("tridiag_evd_dc", rt.tridiag_evd_dc),
 			("secular_roots", rt.secular_roots),
 			("triangular_inverse", rt.triangular_inverse),
