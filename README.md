@@ -112,6 +112,45 @@ Read the [review rules](docs/review-rules.md) first. We are looking for:
 - **Validation**: more of LAPACK's test suites, and reproducers for defects found
   on the way.
 
+### Requesting a run on evo2
+
+The quiet measurement host `evo2` is not open to contributors, and unreviewed
+code is not run on it. The order is fixed: first a code review of the exact
+commit (see [review rules](docs/review-rules.md)), then the run of that commit.
+A maintainer with access to the host (the bench lead) takes the request and
+schedules the run; the request never gives anyone access to the host.
+
+Post this request as a comment on your pull request, filling in each field:
+
+```text
+Request for an evo2 acceptance run
+- PR: <pull request link>
+- Head commit: <full SHA to measure>
+- Baseline commit: <full SHA to compare against>
+- Families: <families from the blast-radius table in docs/adoption-protocol.md>
+- Target cases: <shapes, dtypes, orders and thread counts to measure>
+- Controls: <untouched families or cells to measure alongside them>
+- Local evidence: <what you measured, on which machine, and where the results are>
+```
+
+The state of the request is the comment on the pull request whose heading begins
+with "Measurement on evo2"; it is edited in place as the request waits, runs,
+finishes or fails, and it says when the PR head is no longer the measured
+commit. The result is a separate comment on the same pull request, with the
+measured commits, `fbench verify` and `candidate_compare.py` output, including
+failures.
+
+A new push that changes the measured code needs a new run at the new head; a
+push that only touches documentation leaves the measured paths unchanged and
+does not. Pushing while a run is in progress makes that run's result useless,
+because the head has moved off the measured commit. The measurement is
+acceptable when no measured case is more than 3 % slower than the baseline. If
+one is, the owner decides what happens; an accepted exception is written in the
+merge comment. The merge criteria in
+[docs/adoption-protocol.md](docs/adoption-protocol.md) are unchanged, and the
+harness stays in
+[tensor4all/colmat-benchmark](https://github.com/tensor4all/colmat-benchmark).
+
 ### Software paper: join as a co-author
 
 colmat is part of the tenferro stack, and we plan to submit a software paper on
