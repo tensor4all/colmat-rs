@@ -961,6 +961,11 @@ pub(crate) fn max_lu_region_width() -> usize {
 /// What the cap guards against is a cost per section (the extrapolated dispatch row and its tail),
 /// so it must not bind where that cost is small against the work: with a cap of 8 at every size,
 /// `lu f64` at 16 participants lost 36 % at n = 4096 and 8 % at n = 2048 on evo2 (colmat-rs#518).
+///
+/// The value is a choice between measured cases, not a measured crossover. On evo2 at 16
+/// participants the `1024 x 64` f64 block apply of a 64-column basis (37 us each) lost 9 to 10 %
+/// when it was capped at 8, while the thin `Q` of a `1024 x 64` QR (16-column blocks, 11 us each)
+/// gained from the cap; the regions of `lu c64 1024 x 64` keep at most 8 us each.
 const REGION_WIDE_SHARE_NS: u64 = 32_000;
 
 /// The width cap of a repeated-section region of serial time `estimate` with `sections` sections,
@@ -1024,13 +1029,6 @@ pub(crate) fn par_width_time_upto_region(
 	}
 }
 
-/// The least serial work (ns, model units) each participant of a block Householder apply must keep
-/// for its column split to run wider than [`max_region_width`]. It separates the two evo2 cases of
-/// colmat-rs#518 at 16 participants: the `1024 x 64` apply of a 64-column basis (37 us each) lost
-/// 9 to 10 % when it was capped at 8, while the thin `Q` of a `1024 x 64` QR (16-column blocks,
-/// 11 us each) gained from the cap. The value between them is a choice, not a measured crossover.
-const BLOCK_APPLY_WIDE_SHARE_NS: usize = 32_000;
-
 /// The least bytes of one target row a task must own for a target whose columns are not
 /// contiguous to be split wider than [`max_region_width`]: two 64-byte lines. Neighbouring tasks
 /// write the same lines of every row below that; the row-major `1024 x 64` f64 apply gives each
@@ -1042,7 +1040,7 @@ const BLOCK_APPLY_ROW_CHUNK_BYTES: usize = 128;
 ///
 /// It is [`par_width_time_upto_region`], except that a large apply may pass the
 /// [`max_region_width`] cap: up to the uncapped width while every participant keeps
-/// [`BLOCK_APPLY_WIDE_SHARE_NS`] of work and, when the target's columns are not contiguous
+/// [`REGION_WIDE_SHARE_NS`] of work and, when the target's columns are not contiguous
 /// (`contiguous_cols` false), [`BLOCK_APPLY_ROW_CHUNK_BYTES`] of each row.
 pub(crate) fn block_apply_width<T: crate::ComplexField>(
 	par: &crate::Par,
@@ -1056,7 +1054,7 @@ pub(crate) fn block_apply_width<T: crate::ComplexField>(
 		1,
 		block_apply_base_width(par),
 	);
-	let share = (estimate.as_nanos() / BLOCK_APPLY_WIDE_SHARE_NS as u128)
+	let share = (estimate.as_nanos() / u128::from(REGION_WIDE_SHARE_NS))
 		.min(usize::MAX as u128) as usize;
 	let limit = if contiguous_cols {
 		share
@@ -2235,7 +2233,7 @@ mod tests {
 		let width = cap + 1;
 		let large = Duration::from_millis(50);
 		let small = Duration::from_nanos(
-			(super::BLOCK_APPLY_WIDE_SHARE_NS * width - 1) as u64,
+			super::REGION_WIDE_SHARE_NS * width as u64 - 1,
 		);
 		let line_cols = super::BLOCK_APPLY_ROW_CHUNK_BYTES / 8;
 		crate::utils::team::with_team(width, |par| {
@@ -2243,7 +2241,7 @@ mod tests {
 				super::block_apply_width::<f64>(&par, est, k, contiguous)
 			};
 			let capped = |est| {
-				super::par_width_time_upto_region(&par, est, 1, usize::MAX)
+				super::par_width_time_upto(&par, est, 1, cap)
 			};
 			assert_eq!(capped(large), cap);
 			assert_eq!(w(large, width, true), width);
@@ -2288,7 +2286,12 @@ mod tests {
 		let _turn = crate::utils::team::team_turn();
 		let cap = super::max_region_width(usize::MAX);
 		let width = cap + 1;
-		let est = Duration::from_millis(50);
+		// on `x86_64-avx512` a large region passes the cap, so ask with a small one there
+		let est = if HostClass::detect() == HostClass::X86_64Avx512 {
+			Duration::from_micros(200)
+		} else {
+			Duration::from_millis(50)
+		};
 		let us = Duration::from_micros;
 		let team = Pool::builder()
 			.threads(width)
@@ -2374,6 +2377,31 @@ mod tests {
 			assert_eq!(w, width, "flat custom row was capped to {w}");
 		})
 		.expect("team token");
+	}
+
+	/// On `x86_64-avx512` a region passes the `max_region_width` cap once every participant keeps
+	/// `REGION_WIDE_SHARE_NS` of work per section; on the other classes the cap holds at every
+	/// size (colmat-rs#518).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn region_width_cap_binds_small_regions_only() {
+		let small = super::max_region_width(usize::MAX);
+		let cap = 2 * small;
+		let avx512 = HostClass::detect() == HostClass::X86_64Avx512;
+		for sections in [1, 2, 4] {
+			let share = super::REGION_WIDE_SHARE_NS * u64::from(sections);
+			let at = |w: usize| {
+				let est = Duration::from_nanos(share * w as u64);
+				super::region_width_cap(est, sections, cap)
+			};
+			assert_eq!(at(1), small);
+			assert_eq!(at(small), small);
+			assert_eq!(at(small + 1), if avx512 { small + 1 } else { small });
+			assert_eq!(at(10 * cap), if avx512 { cap } else { small });
+		}
+		assert_eq!(super::region_width_cap(Duration::ZERO, 0, cap), small);
+		// never more than the participants there are
+		assert_eq!(super::region_width_cap(Duration::MAX, 1, 3), 3);
 	}
 
 	/// A region that pays at full width but has lower predicted parallel cost narrower must choose
