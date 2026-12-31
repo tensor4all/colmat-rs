@@ -2406,7 +2406,7 @@ mod tests {
 				for j in 0..3 {
 					let mut dot = zero::<T>();
 					for i in 0..m {
-						dot = dot + conj(&w(i)) * c[(i, j)].clone();
+						dot += conj(&w(i)) * c[(i, j)].clone();
 					}
 					let k = dot * recip(&tau);
 					for i in 0..m {
