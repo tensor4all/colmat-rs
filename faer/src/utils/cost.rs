@@ -980,10 +980,9 @@ fn region_width_cap(estimate: Duration, sections: u32, cap: usize) -> usize {
 	if small == cap || HostClass::detect() != HostClass::X86_64Avx512 {
 		return small;
 	}
-	let share = u128::from(REGION_WIDE_SHARE_NS)
-		* u128::from(Ord::max(sections, 1));
-	let wide =
-		(estimate.as_nanos() / share).min(usize::MAX as u128) as usize;
+	let share =
+		u128::from(REGION_WIDE_SHARE_NS) * u128::from(Ord::max(sections, 1));
+	let wide = (estimate.as_nanos() / share).min(usize::MAX as u128) as usize;
 	Ord::max(small, Ord::min(cap, wide))
 }
 
@@ -2240,9 +2239,7 @@ mod tests {
 			let w = |est, k, contiguous| {
 				super::block_apply_width::<f64>(&par, est, k, contiguous)
 			};
-			let capped = |est| {
-				super::par_width_time_upto(&par, est, 1, cap)
-			};
+			let capped = |est| super::par_width_time_upto(&par, est, 1, cap);
 			assert_eq!(capped(large), cap);
 			assert_eq!(w(large, width, true), width);
 			assert_eq!(w(large, line_cols * width, false), width);

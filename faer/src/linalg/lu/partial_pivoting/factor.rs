@@ -1698,15 +1698,19 @@ mod tests {
 			crate::team::with_team(team, |par| {
 				for n in [1024, 2048, 4096] {
 					let b = n / 2;
-					let w = trailing_update_width::<f64>(&par, derived, b, b, b);
+					let w =
+						trailing_update_width::<f64>(&par, derived, b, b, b);
 					assert_eq!(w, 16, "trailing update of n = {n}");
-					let w = swap_stage_width::<f64>(&par, derived, n, b, b, true);
+					let w =
+						swap_stage_width::<f64>(&par, derived, n, b, b, true);
 					let wide = if n == 1024 { 8 } else { 16 };
 					assert_eq!(w, wide, "swap stage of n = {n}");
 				}
-				let w = trailing_update_width::<c64>(&par, derived, 992, 32, 32);
+				let w =
+					trailing_update_width::<c64>(&par, derived, 992, 32, 32);
 				assert_eq!(w, 8, "lu c64 1024 x 64");
-				let w = swap_stage_width::<f64>(&par, derived, 64, 64, 960, true);
+				let w =
+					swap_stage_width::<f64>(&par, derived, 64, 64, 960, true);
 				assert_eq!(w, 8, "lu f64 64 x 1024");
 			});
 		}
