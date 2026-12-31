@@ -866,7 +866,7 @@ fn apply_block_householder_on_the_left_in_place_generic<
 				let N = rhs.nrows();
 				let K = rhs.ncols();
 				let simd = SimdCtx::<T, S>::new(T::simd_ctx(simd), N);
-				let indices = simd.indices();
+				let indices = simd.batch_indices::<4>();
 				for idx in K.indices() {
 					let col0 = rhs0.rb_mut().at_mut(idx);
 					let mut col = rhs.rb_mut().col_mut(idx);
@@ -889,7 +889,9 @@ fn apply_block_householder_on_the_left_in_place_generic<
 					*col0 += k;
 					let k = simd.splat(k);
 
-					simd_iter!(for i in [indices] {
+					// four vectors per iteration: a one-vector loop is so short that its speed
+					// depends on where the linker puts it (3 % of a one-lane c64 panel on Zen 5)
+					simd_iter!(for (_IDX, i) in [indices; 4] {
 						let mut a = simd.read(col.rb(), i);
 						let b = simd.read(essential.rb(), i);
 						if const { CONJ } {
@@ -2341,6 +2343,81 @@ mod tests {
 		check_f64(64, 8);
 		check_c64(2048, 8);
 		check_c64(64, 8);
+	}
+
+	/// The sequential rank-one kernel against `C - v (v^H C) / tau`, at every remainder of its
+	/// four-vector loop (a `f32` vector holds up to 16 entries).
+	fn check_rank_one_lengths<T: crate::traits::ComplexField>(
+		entry: fn(f64, f64) -> T,
+		eps: f64,
+	) {
+		use super::{
+			apply_block_householder_on_the_left_in_place_scratch,
+			apply_block_householder_on_the_left_in_place_with_conj,
+		};
+		use crate::traits::math_utils::{
+			abs, conj, from_f64, one, recip, zero,
+		};
+		let value = |i: usize, j: usize| {
+			let re = ((7 * i + 3 * j + i * j) % 11) as f64 / 4.0 - 1.1;
+			let im = ((5 * i + 2 * j + 1) % 7) as f64 / 3.0 - 0.9;
+			entry(re, im)
+		};
+		let tau = from_f64::<T>(1.75);
+		let factor = Mat::from_fn(1, 1, |_, _| tau.clone());
+		for m in 1..=130 {
+			let v =
+				Mat::from_fn(
+					m,
+					1,
+					|i, _| if i == 0 { one() } else { value(i, 9) },
+				);
+			let c = Mat::from_fn(m, 3, value);
+			for conj_v in [Conj::No, Conj::Yes] {
+				let w = |i: usize| match conj_v {
+					Conj::No => v[(i, 0)].clone(),
+					Conj::Yes => conj(&v[(i, 0)]),
+				};
+				let mut out = c.clone();
+				let mut mem = MemBuffer::new(
+					apply_block_householder_on_the_left_in_place_scratch::<T>(
+						m, 1, 3,
+					),
+				);
+				apply_block_householder_on_the_left_in_place_with_conj(
+					v.as_ref(),
+					factor.as_ref(),
+					conj_v,
+					out.as_mut(),
+					Par::Seq,
+					MemStack::new(&mut mem),
+				);
+				for j in 0..3 {
+					let mut dot = zero::<T>();
+					for i in 0..m {
+						dot = dot + conj(&w(i)) * c[(i, j)].clone();
+					}
+					let k = dot * recip(&tau);
+					for i in 0..m {
+						let expected = c[(i, j)].clone() - w(i) * k.clone();
+						let err = abs(&(out[(i, j)].clone() - expected));
+						let bound = from_f64::<T::Real>(16.0 * m as f64 * eps);
+						assert!(err <= bound, "m = {m}, ({i}, {j}): {err:?}");
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn rank_one_matches_the_formula_at_every_remainder() {
+		check_rank_one_lengths::<f32>(|re, _| re as f32, f32::EPSILON as f64);
+		check_rank_one_lengths::<f64>(|re, _| re, f64::EPSILON);
+		check_rank_one_lengths::<crate::c32>(
+			|re, im| crate::c32::new(re as f32, im as f32),
+			f32::EPSILON as f64,
+		);
+		check_rank_one_lengths::<crate::c64>(crate::c64::new, f64::EPSILON);
 	}
 
 	/// On both paths the reflector maps its own vector to its negative -- `v^H v = 2 tau` is what
