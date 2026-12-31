@@ -5,6 +5,17 @@ is a lesson that cost a measurement to learn; the worklog it cites has the numbe
 `docs/worklogs/` holds the history of each change, `PATCHSET.md` what the fork carries today; this
 file holds what carries over to the next change.
 
+## Check the full span of a masked vector at the end of a page
+
+A disabled lane can still matter for timing. On a Xeon w9-3595X a
+38 by 8 LU panel with 32 bytes to spare before a 4 KiB boundary took
+1486 ns when the next page was nonresident and 731 ns when resident.
+The active lanes and matrix address were identical. Sweep the distance
+from the column end to a page boundary, check residency outside the
+timer and compare both states at the same address. A different driver
+can hide the effect just by moving the allocation. See the
+[short LU experiment](docs/worklogs/2026-12-29-short-f64-lu.md#masked-tails-at-a-page-boundary).
+
 ## A row split fragments a column-major matvec's columns
 
 A column-major matvec that splits rows gives each participant `m / width` rows of every column:
