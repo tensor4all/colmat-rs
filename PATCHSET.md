@@ -195,8 +195,10 @@ upstream `faer`.
   shared host): stage minima unchanged at 1T and improved at 2-4T, e.g. n = 1024 roots
   15.3 -> 8.9 ms at 4T, weights 2.7 -> 1.6 ms, vectors 9.4 -> 5.1 ms; whole-call median
   130.5 -> 120.7 ms at 4T, while the n = 1024 2T and n = 2048 1T whole-call medians moved
-  slightly upward within shared-host noise (210.6 -> 212.7 and 3812.3 -> 3870.1 ms; their
-  stage minima and whole-call minima improved). The rates are scaled from a boost-on evo
+  slightly upward within shared-host noise (210.6 -> 212.7 and 3812.3 -> 3870.1 ms). For
+  n = 1024 2T its stage minima and whole-call minimum improved; for n = 2048 1T the
+  whole-call minimum also moved upward (3815.4 ms) and is not attributed to this change,
+  and the 1T stage minima are unchanged within spread. The rates are scaled from a boost-on evo
   slot, the M5 values are derived, and 64-core scaling remains open. Quiet-host acceptance:
   `colmat-benchmark` `evo2` (EVO-X2, 16 CPUs, boost off, `performance` governor),
   `f62ce33d` before vs `2b202216` after, thin SVD f64 F, after/before whole-call ratios:
