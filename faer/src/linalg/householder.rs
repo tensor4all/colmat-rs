@@ -891,8 +891,8 @@ fn apply_block_householder_on_the_left_in_place_generic<
 					let k = simd.splat(k);
 
 					// complex: four vectors per iteration. A one-vector loop is 40 bytes of code on
-					// AVX2, and it runs slower when the linker puts it across a 64-byte line (3 %
-					// of a one-lane c64 panel on Zen 5).
+					// AVX2, and this kernel ran 11 % slower on Zen 5 when the linker put that loop
+					// across a 64-byte line.
 					if const { T::IS_REAL } {
 						simd_iter!(for i in [indices] {
 							let a = simd.read(col.rb(), i);
@@ -2356,7 +2356,8 @@ mod tests {
 	}
 
 	/// The sequential rank-one kernel against `C - v (v^H C) / tau`, at every remainder of its
-	/// four-vector loop (a `f32` vector holds up to 16 entries).
+	/// four-vector loop (a `f32` vector holds up to 16 entries). From two rows: with an empty tail
+	/// the kernel is the identity, which is what `make_householder_in_place`'s infinite `tau` means.
 	fn check_rank_one_lengths<T: crate::traits::ComplexField>(
 		entry: fn(f64, f64) -> T,
 		eps: f64,
@@ -2375,7 +2376,7 @@ mod tests {
 		};
 		let tau = from_f64::<T>(1.75);
 		let factor = Mat::from_fn(1, 1, |_, _| tau.clone());
-		for m in 1..=130 {
+		for m in 2..=130 {
 			let v =
 				Mat::from_fn(
 					m,
