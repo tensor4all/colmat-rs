@@ -897,7 +897,7 @@ mod packed_syrk {
 				n.saturating_mul(n).saturating_mul(k) / 2,
 				crate::utils::cost::gemm_ns_per_mac::<T>(),
 			);
-			let width = crate::utils::cost::par_width_team(
+			let width = crate::utils::cost::par_width_team_region(
 				&team, estimate, 1, max_parts,
 			);
 			if width < 2 {

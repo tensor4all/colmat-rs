@@ -1553,19 +1553,19 @@ mod tests {
 	/// inside the cap.
 	#[test]
 	fn par_width_minimises_predicted_cost_over_paying_widths() {
-		use crate::utils::cost::{par_width_time, par_width_time_upto};
+		use crate::utils::cost::par_width_time_upto;
 		let us = StdDuration::from_micros;
 		// 1 us at 2, 2 us at 4, 100 us at 8: 6 us of work pays at 2..=4 (not 5..=8), and width 2
 		// beats widths 3 and 4 on predicted cost (D(w) + 6/w + (w - 1) * per_task).
 		with_row(8, &[(2, us(1)), (4, us(2)), (8, us(100))], |par| {
-			assert_eq!(par_width_time(&par, us(6), 1), 2);
-			assert_eq!(par_width_time(&par, us(5), 1), 2);
-			assert_eq!(par_width_time(&par, us(2), 1), 1);
+			assert_eq!(par_width_time_upto(&par, us(6), 1, usize::MAX), 2);
+			assert_eq!(par_width_time_upto(&par, us(5), 1, usize::MAX), 2);
+			assert_eq!(par_width_time_upto(&par, us(2), 1, usize::MAX), 1);
 			// 350 us pays at 8 (3 * 100 <= 350), yet 4 is much faster than 8:
 			// at 4: 2 + 87.5 + 3 * per_task (~94 us) vs at 8: 100 + 43.75 + 7 * per_task (~154 us).
-			assert_eq!(par_width_time(&par, us(350), 1), 4);
+			assert_eq!(par_width_time_upto(&par, us(350), 1, usize::MAX), 4);
 			// 2000 us: at 8 (100 + 250 + ~10.5 = ~360 us) beats 4 (2 + 500 + ~4.5 = ~506 us).
-			assert_eq!(par_width_time(&par, us(2000), 1), 8);
+			assert_eq!(par_width_time_upto(&par, us(2000), 1, usize::MAX), 8);
 		});
 		// a falling row: 9 us at 4, 1 us at 6 and 8; 3 us pays at 6..=8 (best at 6 with per-task
 		// cost), 3 us inside a cap of 5 pays nowhere, and 9 us inside a cap of 5 pays at 2 only
@@ -1573,12 +1573,12 @@ mod tests {
 			8,
 			&[(2, us(3)), (4, us(9)), (6, us(1)), (8, us(1))],
 			|par| {
-				assert_eq!(par_width_time(&par, us(3), 1), 6);
+				assert_eq!(par_width_time_upto(&par, us(3), 1, usize::MAX), 6);
 				assert_eq!(par_width_time_upto(&par, us(3), 1, 5), 1);
 				assert_eq!(par_width_time_upto(&par, us(9), 1, 5), 2);
 			},
 		);
-		assert_eq!(par_width_time(&Par::Seq, us(1_000_000), 1), 1);
+		assert_eq!(par_width_time_upto(&Par::Seq, us(1_000_000), 1, usize::MAX), 1);
 	}
 
 	/// `with_width` hands the region a sub-team of exactly that width, the whole token at its

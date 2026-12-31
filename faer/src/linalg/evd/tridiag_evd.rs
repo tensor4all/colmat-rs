@@ -710,7 +710,7 @@ fn batch_secular_eq<const N: usize, T: RealField>(
 /// It is a function of `k`, the degree of `par` and the host's cost table only, never of
 /// scheduling. A `Par::Seq` or a one-thread team gives 1.
 fn secular_width<T: RealField>(par: &Par, k: usize) -> usize {
-	crate::utils::cost::par_width_upto::<T>(
+	crate::utils::cost::par_width_upto_region::<T>(
 		par,
 		k.saturating_mul(k),
 		crate::utils::cost::rate::secular_roots(),

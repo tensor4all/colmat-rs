@@ -543,7 +543,8 @@ const SWAP_STAGE_SECTIONS: u32 = 4;
 /// matrix, the last of a tall one): one split of the columns over the whole budget.
 const SWAP_ONE_SIDE_SECTIONS: u32 = 1;
 use crate::utils::cost::{
-	gemm_ns_per_mac, max_region_width, par_width_time_upto, rate, serial_time,
+	gemm_ns_per_mac, max_lu_region_width, par_width_time_upto_region, rate,
+	serial_time,
 };
 use crate::utils::thread::with_width;
 
@@ -569,7 +570,7 @@ fn trailing_update_width<T: ComplexField>(
 				b.saturating_mul(b) / 2 + rows.saturating_mul(b),
 			);
 			// the region also applies the left half's `b` row swaps to its `cols` columns
-			return par_width_time_upto(
+			return par_width_time_upto_region(
 				par,
 				serial_time(macs, gemm_ns_per_mac::<T>())
 					+ serial_time(
@@ -577,7 +578,7 @@ fn trailing_update_width<T: ComplexField>(
 						rate::lu_swap().of::<T>(),
 					),
 				TRAILING_UPDATE_SECTIONS,
-				max_region_width(par.degree()),
+				max_lu_region_width(),
 			);
 		},
 	};
@@ -613,7 +614,7 @@ fn swap_stage_width<T: ComplexField>(
 				1
 			}
 		},
-		ParThreshold::Derived => par_width_time_upto(
+		ParThreshold::Derived => par_width_time_upto_region(
 			par,
 			serial_time(n.saturating_mul(cols), rate::lu_swap().of::<T>()),
 			if one_side {
@@ -621,7 +622,7 @@ fn swap_stage_width<T: ComplexField>(
 			} else {
 				SWAP_STAGE_SECTIONS
 			},
-			max_region_width(par.degree()),
+			max_lu_region_width(),
 		),
 	}
 }
@@ -1266,9 +1267,10 @@ pub struct PartialPivLuParams {
 	/// (2 sections) and the swap stage (4 sections). [`ParThreshold::Fixed`] restores a fixed
 	/// floor, [`ParThreshold::Never`] disables parallelism. The trailing update and the swap
 	/// stage keep separate rules. A derived width is also capped at twice the largest width the
-	/// host's dispatch row measures (`cost::max_region_width`): a factorization opens hundreds of
-	/// sections, and past the row's last anchor a section's cost is an extrapolation that
-	/// misses its tail.
+	/// host's dispatch row measures (`cost::max_lu_region_width`): a factorization opens
+	/// hundreds of sections, and past the row's last anchor a section's cost is an extrapolation
+	/// that misses its tail. On `x86_64-avx512`, with the host's default row, a region too small
+	/// to give every participant 32 us of work per section stops at the last anchor itself (8).
 	pub par_threshold: ParThreshold,
 	/// factor at most this many columns (see
 	/// [rank truncation](PartialPivLuParams#rank-truncation))
@@ -1679,6 +1681,39 @@ mod tests {
 		assert!(!has_generic_strides(64, -1)); // row-major, reversed columns: |col_stride| is 1
 		assert!(!has_generic_strides(-1, 64)); // column-major, reversed rows: |row_stride| is 1
 		assert!(has_generic_strides(-2, -130));
+	}
+	/// The LU regions behind the size rule of the width cap, at 16 participants of the
+	/// `x86_64-avx512` row: the top levels of a large factorization run 16 wide (a cap of 8 cost
+	/// `lu f64` 36 % at n = 4096 and 8 % at n = 2048 on evo2), the regions of the small cells of
+	/// colmat-rs#513 stop at 8, and no LU region passes 16 on a wider team (colmat-rs#518).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn large_lu_regions_pass_the_width_cap() {
+		use crate::utils::cost::HostClass;
+		if HostClass::detect() != HostClass::X86_64Avx512 {
+			return;
+		}
+		let derived = ParThreshold::Derived;
+		for team in [16, 18] {
+			crate::team::with_team(team, |par| {
+				for n in [1024, 2048, 4096] {
+					let b = n / 2;
+					let w =
+						trailing_update_width::<f64>(&par, derived, b, b, b);
+					assert_eq!(w, 16, "trailing update of n = {n}");
+					let w =
+						swap_stage_width::<f64>(&par, derived, n, b, b, true);
+					let wide = if n == 1024 { 8 } else { 16 };
+					assert_eq!(w, wide, "swap stage of n = {n}");
+				}
+				let w =
+					trailing_update_width::<c64>(&par, derived, 992, 32, 32);
+				assert_eq!(w, 8, "lu c64 1024 x 64");
+				let w =
+					swap_stage_width::<f64>(&par, derived, 64, 64, 960, true);
+				assert_eq!(w, 8, "lu f64 64 x 1024");
+			});
+		}
 	}
 	#[cfg(feature = "rayon")]
 	#[test]

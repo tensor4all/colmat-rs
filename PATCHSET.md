@@ -3,6 +3,58 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Region width cap and cached dispatch scan (#513)
+
+- **EXPERIMENT (evo2 acceptance open)**:
+  `max_region_width` stops at the last measured dispatch anchor (8) for
+  `x86_64-avx512` and keeps one doubling past the measured width on the other
+  host classes (12 on `aarch64-apple`/generic/scalar, 128 on `x86_64-avx2`).
+  On `x86_64-avx512` the cap is for small regions only: a region whose
+  participants each keep 32 us of estimated work per section passes it
+  (`cost::region_width_cap`; partial-pivoting LU up to 16, as on `main`).
+  The cap is applied explicitly at the repeated-section factorization,
+  Householder and EVD call sites (`par_width_time_upto_region`,
+  `par_width_upto_region`, `par_width_region`, `par_width_team_region`, and
+  `ParThreshold::Derived`), only when the team carries the host class's default
+  dispatch row; a caller-supplied dispatch row is left uncapped (the #497
+  extreme-scale guard and the dispatch-boundary tests). `par_width_time_upto`,
+  `par_width_upto`, `par_width_team`, matvec/rank-update, `triangular_solve`,
+  sparse matmul, triangular matmul and GEMM stay uncapped as on `main`.
+  `par_width_team` prices candidate widths from the `DispatchCosts` copy it
+  already takes when the team has no multi-node term. Blast radius on
+  `x86_64-avx512`: repeated-section LU/full-pivoting LU/QR/SVD/EVD/Cholesky/
+  Pfaffian/Householder regions below that size cap at 8 instead of 13-16; on
+  other host classes the cap values are unchanged from `main` but now also
+  reach the newly capped repeated-section sites (they can bind on `aarch64-apple` teams wider than 12).
+  Tested on `x86_64-avx512` (`evo-w12`, Ryzen AI 9 HX 470, rustc 1.99.0):
+  `cargo test --profile ci -p colmat --lib` 1200 passed, 0 failed, 207 ignored
+  (including the four tests that failed at the previous head; `utils::cost::tests`
+  33 passed); `cargo clippy --profile ci -p colmat --lib -- -D warnings` clean.
+  The earlier i9-13900HX AVX2 probe with the `x86_64-avx512` model is a
+  width-model simulation from the previous head, not AVX-512 hardware or a
+  measurement of the revised cap; quiet-host `evo2` before/after rows are
+  pending from the bench lead and no timing claim is made for the revised cap.
+  A large block Householder apply is exempt (`cost::block_apply_width`): its
+  column split may use the uncapped width while every task keeps 32 us of
+  estimated work and, when the target's columns are not contiguous, 128 bytes of
+  each row. At `335fb5f7` the cap had cut the column-major
+  `householder_apply f64 1024x64` split from 16 to 8 tasks at 16 threads and
+  slowed it from 0.0670 to 0.0739 ms (+10.4 %, evo2 job 10454). The rule gives
+  that cell 16 tasks again; the row-major cell and the 16-column blocks of a
+  `1024x64` thin `Q` stay at 8. `evo-w9` (rustc 1.96.0): the lib suite is
+  1202 passed, 0 failed, 207 ignored, clippy clean. evo2 confirmed this repair
+  (job 10558, 16 threads: column-major -3 %, row-major -30 %, `qr f64 1024x64`
+  -3 to -25 %), and its guard found the cap of 8 at every size slowing `lu f64`
+  by 35.6 % at n = 4096 (71.6 to 97.1 ms) and 8.3 % at n = 2048 (13.5 to
+  14.7 ms). The size rule above is the repair; it also returns the large steps
+  of full-pivoting LU and of the EVD's tridiagonal reduction to 16.
+  `evo-w6` (rustc 1.99.0): the lib suite is 1204 passed, 0 failed, 207 ignored,
+  clippy clean. With 8 threads on 8 CPUs and the cap set to 4 as a stand-in,
+  a cap at every size cost LU 2048 68 % and the EVD (values) 2048 75 %, the
+  size rule 2 and 4 %. The 16-thread time of the size rule is **not measured**
+  (the slot has 8 CPUs); its evo2 rows are pending.
+  [Record](docs/worklogs/2026-12-28-self-scaling-region-width.md).
+
 ## Pending: `triangular_solve` column-major large square products stream columns (#512)
 
 - **EXPERIMENT (local shared-host paired scan on Ryzen AI 9 HX 470; evo2 quiet-host campaign acceptance open)**:

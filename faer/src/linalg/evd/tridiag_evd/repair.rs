@@ -11,7 +11,7 @@ use super::*;
 const WEIGHT_NS: f64 = 4.456651636027287;
 const VECTOR_NS: f64 = 14.712088373655915;
 fn width(par: &Par, units: usize, jobs: usize, ns: f64) -> usize {
-	crate::utils::cost::par_width_time_upto(
+	crate::utils::cost::par_width_time_upto_region(
 		par,
 		core::time::Duration::from_secs_f64(units as f64 * ns * 1e-9),
 		1,
