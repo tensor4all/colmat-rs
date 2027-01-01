@@ -1,0 +1,49 @@
+chunk idle_after=False w=8 n=32 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 8 })
+  tc_auto        ns/item median    2304 min    2273
+  tc_inner       ns/item median    2294 min    2256
+  tc_outer       ns/item median     880 min     866
+  tc_packed      ns/item median    1157 min    1133
+  colmat_team    ns/item median    2472 min    2434
+  empty16        ns/item median     959 min     930
+chunk idle_after=False w=8 n=64 batch=64 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 8 })
+  tc_auto        ns/item median    8374 min    8020
+  tc_inner       ns/item median    8396 min    7951
+  tc_outer       ns/item median    5636 min    5512
+  tc_packed      ns/item median    7281 min    7029
+  colmat_team    ns/item median    8487 min    7973
+  empty16        ns/item median     697 min     681
+chunk idle_after=False w=8 n=128 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 8 })
+  tc_auto        ns/item median   53732 min   50964
+  tc_inner       ns/item median   54048 min   50427
+  tc_outer       ns/item median   43378 min   42295
+  tc_packed      ns/item median   52281 min   50219
+  colmat_team    ns/item median   54078 min   50839
+  empty16        ns/item median     998 min     974
+chunk idle_after=False w=8 n=64 batch=12 auto route: faer Ok(Faer) | packed Ok(Packed { kind: Spmd, width: 8 })
+  tc_auto        ns/item median    6500 min    6418
+  tc_inner       ns/item median    6486 min    6430
+  tc_outer       ns/item median    7109 min    7030
+  tc_packed      ns/item median   18026 min   17095
+  colmat_team    ns/item median    6769 min    6677
+  empty16        ns/item median    1100 min    1045
+chunk idle_after=True w=8 n=64 batch=9 auto route: faer Ok(Faer) | packed Ok(Packed { kind: Spmd, width: 8 })
+  tc_auto        ns/item median    6543 min    6469
+  tc_inner       ns/item median    6522 min    6448
+  tc_outer       ns/item median    9455 min    9379
+  tc_packed      ns/item median   18224 min   17267
+  colmat_team    ns/item median    6922 min    6838
+  empty16        ns/item median    1250 min    1194
+chunk idle_after=True w=8 n=64 batch=4 auto route: faer Ok(Faer) | packed Ok(Packed { kind: Spmd, width: 8 })
+  tc_auto        ns/item median    6818 min    6735
+  tc_inner       ns/item median    6768 min    6675
+  tc_outer       ns/item median   11033 min   10913
+  tc_packed      ns/item median   18818 min   17776
+  colmat_team    ns/item median    7652 min    7529
+  empty16        ns/item median    2084 min    2004
+chunk idle_after=True w=4 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 4 })
+  tc_auto        ns/item median   11309 min   11208
+  tc_inner       ns/item median   11316 min   11148
+  tc_outer       ns/item median   10513 min   10428
+  tc_packed      ns/item median   12106 min   12032
+  colmat_team    ns/item median   11418 min   11327
+  empty16        ns/item median     660 min     605

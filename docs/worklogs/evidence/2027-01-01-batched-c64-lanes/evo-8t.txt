@@ -1,0 +1,65 @@
+chunk idle_after=False w=8 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 8 })
+  tc_auto        ns/item median    6537 min    6461
+  tc_inner       ns/item median    6518 min    6438
+  tc_outer       ns/item median    5335 min    5289
+  tc_packed      ns/item median    6149 min    6085
+  colmat_team    ns/item median    6714 min    6639
+  empty16        ns/item median     962 min     933
+  grid1x8        ns/item median    6406 min    6321
+  grid2x4        ns/item median    6483 min    6410
+  grid4x2        ns/item median    6417 min    6334
+  grid8x1        ns/item median    6686 min    6432
+  grid1x8_on1    ns/item median   42171 min   41789
+  grid2x4_on1    ns/item median   42837 min   42584
+  grid4x2_on1    ns/item median   42499 min   42027
+  grid8x1_on1    ns/item median   42165 min   41745
+ 
+chunk idle_after=False w=8 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 8 })
+  tc_auto        ns/item median    6494 min    6416
+  tc_inner       ns/item median    6478 min    6402
+  tc_outer       ns/item median    5351 min    5296
+  tc_packed      ns/item median    6143 min    6084
+  colmat_team    ns/item median    6688 min    6609
+  empty16        ns/item median     961 min     921
+  grid1x8        ns/item median    6377 min    6317
+  grid2x4        ns/item median    6413 min    6343
+  grid4x2        ns/item median    6344 min    6275
+  grid8x1        ns/item median    6488 min    6379
+  grid1x8_on1    ns/item median   41857 min   41579
+  grid2x4_on1    ns/item median   42338 min   41900
+  grid4x2_on1    ns/item median   42080 min   41676
+  grid8x1_on1    ns/item median   41924 min   41556
+ 
+chunk idle_after=False w=8 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 8 })
+  tc_auto        ns/item median    6538 min    6448
+  tc_inner       ns/item median    6523 min    6469
+  tc_outer       ns/item median    5339 min    5279
+  tc_packed      ns/item median    6155 min    6092
+  colmat_team    ns/item median    6737 min    6668
+  empty16        ns/item median     960 min     924
+  grid1x8        ns/item median    6432 min    6339
+  grid2x4        ns/item median    6473 min    6398
+  grid4x2        ns/item median    6384 min    6294
+  grid8x1        ns/item median    6727 min    6406
+  grid1x8_on1    ns/item median   41752 min   41301
+  grid2x4_on1    ns/item median   42336 min   41904
+  grid4x2_on1    ns/item median   42097 min   41677
+  grid8x1_on1    ns/item median   41921 min   41442
+ 
+chunk idle_after=False w=8 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 8 })
+  tc_auto        ns/item median    6502 min    6416
+  tc_inner       ns/item median    6498 min    6385
+  tc_outer       ns/item median    5344 min    5283
+  tc_packed      ns/item median    6165 min    6097
+  colmat_team    ns/item median    6733 min    6622
+  empty16        ns/item median    1002 min     962
+  grid1x8        ns/item median    6412 min    6355
+  grid2x4        ns/item median    6480 min    6374
+  grid4x2        ns/item median    6421 min    6347
+  grid8x1        ns/item median    9388 min    6389
+  grid1x8_on1    ns/item median   42068 min   41559
+  grid2x4_on1    ns/item median   42735 min   42284
+  grid4x2_on1    ns/item median   42480 min   42185
+  grid8x1_on1    ns/item median   42136 min   41839
+ 
+chunks 4

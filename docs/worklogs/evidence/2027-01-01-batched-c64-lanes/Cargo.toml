@@ -1,0 +1,20 @@
+[package]
+name = "batched-c64-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+num-complex = "0.4"
+threadteam = "0.7"
+strided-view = "0.19.3"
+tcontract = { path = "../up/tcontract-rs/crates/tcontract" }
+tcontract-exec = { path = "../up/tcontract-rs/crates/tcontract-exec" }
+colmat = { version = "0.37.0", default-features = false, features = ["std", "rayon", "threadteam"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[workspace]

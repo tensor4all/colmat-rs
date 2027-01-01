@@ -1,0 +1,58 @@
+load 10.17 8.66
+w=1 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: Serial, width: 1 })
+  tc_auto        ns/item median   43307 min   42155
+  tc_inner       ns/item median   43372 min   42101
+  tc_outer       ns/item median   43413 min   42240
+  tc_packed      ns/item median   57979 min   53849
+  colmat_team    ns/item median   43015 min   41921
+  empty16        ns/item median       2 min       1
+  grid1x1        ns/item median   43053 min   41930
+  grid1x1_on1    ns/item median   43069 min   41983
+load 10.17 8.66
+w=2 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 2 })
+  tc_auto        ns/item median   22102 min   21402
+  tc_inner       ns/item median   22426 min   21368
+  tc_outer       ns/item median   21347 min   20742
+  tc_packed      ns/item median   26375 min   24333
+  colmat_team    ns/item median   22425 min   21431
+  empty16        ns/item median     500 min     459
+  grid1x2        ns/item median   22058 min   21446
+  grid2x1        ns/item median   22086 min   21264
+  grid1x2_on1    ns/item median   42914 min   41407
+  grid2x1_on1    ns/item median   42393 min   41273
+load 10.15 8.68
+w=4 n=64 batch=16 auto route: faer Ok(Faer) | packed Ok(Packed { kind: BatchLanes, width: 4 })
+  tc_auto        ns/item median   11605 min   11254
+  tc_inner       ns/item median   11639 min   11230
+  tc_outer       ns/item median   10844 min   10432
+  tc_packed      ns/item median   13054 min   12068
+  colmat_team    ns/item median   11837 min   11418
+  empty16        ns/item median     661 min     594
+  grid1x4        ns/item median   11662 min   11344
+  grid2x2        ns/item median   11658 min   11137
+  grid4x1        ns/item median   11785 min   11280
+  grid1x4_on1    ns/item median   43761 min   41809
+  grid2x2_on1    ns/item median   43387 min   41695
+  grid4x1_on1    ns/item median   42196 min   41221
+load 10.63 8.86
+== separate processes, 1 thread each, 2 items each
+processes=1
+solo n=64 items=2 ns/item median 40811 min 40416
+processes=2
+solo n=64 items=2 ns/item median 40851 min 40460
+solo n=64 items=2 ns/item median 40821 min 40410
+processes=4
+solo n=64 items=2 ns/item median 40866 min 40426
+solo n=64 items=2 ns/item median 40856 min 40430
+solo n=64 items=2 ns/item median 40876 min 40446
+solo n=64 items=2 ns/item median 40866 min 40440
+processes=8
+solo n=64 items=2 ns/item median 40896 min 40466
+solo n=64 items=2 ns/item median 40862 min 40416
+solo n=64 items=2 ns/item median 40892 min 40470
+solo n=64 items=2 ns/item median 40876 min 40380
+solo n=64 items=2 ns/item median 40876 min 40460
+solo n=64 items=2 ns/item median 40871 min 40390
+solo n=64 items=2 ns/item median 40886 min 40460
+solo n=64 items=2 ns/item median 40872 min 40386
+load 16.89 10.90
