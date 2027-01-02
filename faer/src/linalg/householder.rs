@@ -212,6 +212,12 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 		None,
 	)
 }
+/// Test-only record of the deep branch's partial count for the `m = 432, n = 32` probe in
+/// `gate_tests::upgrade_factor_deep_chunks_are_capped`; the other deep tests use different
+/// shapes, so the value cannot race with them.
+#[cfg(test)]
+static UPGRADE_DEEP_CHUNKS_PROBE: core::sync::atomic::AtomicUsize =
+	core::sync::atomic::AtomicUsize::new(0);
 /// Elements per partial chunk in the deep branch of [`upgrade_householder_factor`].
 ///
 /// Each partial is an `n x n` column-major block. Its unpadded stride `n * n` is an exact
@@ -220,12 +226,6 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 /// power of two and all chunks alias one L1/L2 set. Rounding the stride up to an odd number of
 /// 64-byte cache lines keeps each partial aligned, adds at most one line plus alignment
 /// padding, and spreads consecutive chunks over the sets (colmat-rs#43 P1).
-/// Test-only record of the deep branch's partial count for the `m = 432, n = 32` probe in
-/// `gate_tests::upgrade_factor_deep_chunks_are_capped`; the other deep tests use different
-/// shapes, so the value cannot race with them.
-#[cfg(test)]
-static UPGRADE_DEEP_CHUNKS_PROBE: core::sync::atomic::AtomicUsize =
-	core::sync::atomic::AtomicUsize::new(0);
 pub(crate) fn upgrade_partial_stride<T: ComplexField>(n: usize) -> usize {
 	let size = core::mem::size_of::<T>();
 	if size == 0 {
@@ -488,8 +488,9 @@ fn upgrade_impl<T: ComplexField>(
 				use rayon::prelude::*;
 				// Cap the number of partials so their volume (`n_chunks * n * n`) does not
 				// swamp the input panel (`rows * n`): `ceil(rows / (2 n))` keeps the partials
-				// to at most about half the panel, with a floor of two so the deep branch
-				// keeps the width its gate asked for (and never more than `threads`).
+				// near half the panel (at most the panel when the floor of two applies at
+				// `rows >= 2 n`), with a floor of two so the deep branch keeps the width its
+				// gate asked for (and never more than `threads`).
 				let n_chunks = Ord::min(
 					threads,
 					rows.div_ceil(2 * n).max(2),
@@ -503,25 +504,26 @@ fn upgrade_impl<T: ComplexField>(
 					);
 				}
 				let mut heap;
+				let _stack_owner;
 				let partials: &mut [T] = match stack {
 					Some(stack) if n_chunks * chunk_stride > 0 => {
-						// SAFETY: every partial's first `n * n` entries are written whole
-						// (`Accum::Replace`) before they are read below; the padding up to
-						// `chunk_stride` is never read
-						let (mut buf, _) = unsafe {
-							temp_mat_uninit::<T, _, _>(
-								chunk_stride,
-								n_chunks,
-								stack,
-							)
-						};
-						let buf = buf.as_mat_mut();
-						// SAFETY: `temp_mat_uninit` allocates `chunk_stride * n_chunks`
-						// elements (`chunk_stride` is a multiple of its alignment unit), and
-						// the owner is dropped at the end of this arm
+						// `temp_mat_zeroed` initializes every element (including the
+						// padding up to `chunk_stride`), so the full slice below is valid.
+						// The owner lives outside the match and is dropped at the end of
+						// this block, after `partials` is last used (like `heap`).
+						let (mut buf, _) = temp_mat_zeroed::<T, _, _>(
+							chunk_stride,
+							n_chunks,
+							stack,
+						);
+						let ptr = buf.as_mat_mut().as_ptr_mut();
+						_stack_owner = buf;
+						// SAFETY: `temp_mat_zeroed` initialized `chunk_stride * n_chunks`
+						// elements at `ptr`; `_stack_owner` keeps them alive until after
+						// `partials` is last used.
 						unsafe {
 							core::slice::from_raw_parts_mut(
-								buf.as_ptr_mut(),
+								ptr,
 								n_chunks * chunk_stride,
 							)
 						}

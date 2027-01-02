@@ -396,16 +396,22 @@ fn parallel_regions_allocate_nothing() {
 				// from the caller's scratch instead of allocating per block
 				// (colmat-rs#43 P1).
 				use colmat::linalg::evd::tridiag;
+				// c64 (not f64) at n = 256 so the upgrade's deep branch is reached on
+				// AVX2 hosts too (colmat-rs#43 P1)
 				let n = 256;
 				let block = colmat::linalg::qr::no_pivoting::factor::recommended_block_size::<
-					f64,
+					colmat::c64,
 				>(n, n);
-				let x = sample(n, n, 43);
-				let a0 = &x + x.transpose();
+				let re = sample(n, n, 43);
+				let im = sample(n, n, 44);
+				let z = Mat::<colmat::c64>::from_fn(n, n, |i, j| {
+					colmat::c64::new(re[(i, j)], im[(i, j)])
+				});
+				let a0 = &z + z.adjoint();
 				let mut a = a0.clone();
-				let mut h = Mat::<f64>::zeros(block, n - 1);
+				let mut h = Mat::<colmat::c64>::zeros(block, n - 1);
 				let mut mem = MemBuffer::new(
-					tridiag::tridiag_in_place_scratch::<f64>(
+					tridiag::tridiag_in_place_scratch::<colmat::c64>(
 						n,
 						par.shape(),
 						Default::default(),

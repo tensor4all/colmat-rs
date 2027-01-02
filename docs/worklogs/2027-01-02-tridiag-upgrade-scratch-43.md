@@ -57,10 +57,20 @@
     ignores the repository's unstable `rustfmt.toml` options); no formatting change is
     included here.
 - The upgrade is algebraically the same, but the cap changes the row partition when it binds
-  (for example `c64 n = 4096`: 60 partials become 15 at 60T), so the last bits of the factor
-  can differ from pre-change `main`; the residuals and the pinned-width bitwise repeatability
-  tests pass. The change also reaches the other `upgrade_householder_factor` callers (QR,
-  Hessenberg, bidiagonal SVD) through the shared deep branch and scratch query.
+  (for example `c64 n = 4096`: the scratch reserves 60 partials at 60T but the call uses at
+  most 16, the first block taking 16), so the last bits of the factor can differ from
+  pre-change `main`; the residuals and the pinned-width bitwise repeatability tests pass.
+  The change also reaches the other `upgrade_householder_factor` callers (QR, Hessenberg,
+  bidiagonal SVD) through the shared deep branch and scratch query.
+- Review round: the stack partials now come from `temp_mat_zeroed` (every element, including
+  the stride padding, is initialized before the typed slice is formed) and the owner is bound
+  outside the `match` so it outlives `partials`; the `no_step_alloc` tridiag check uses `c64`
+  at `n = 256` so it reaches the deep branch on AVX2 hosts too; the cap comment and the
+  stride rustdoc were corrected. The "Count before you time" table was checked by replaying
+  the tridiag block loop's two-stage width gate (`par_width_upto_region` with the host's
+  `gemm_mac` rate and threadteam dispatch row) on `evo-w7` for both host classes
+  (`x86_64-avx512` at 4/8/16T and `x86_64-avx2` at 8/32/60T); the counts match the table in
+  the PR body.
 - **Not measured here:** the before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows
   over `n = 64..4096` f64/c64 (requested from the bench lead and the primerose worker at the
   PR head), and upstream `faer` (not measured).
