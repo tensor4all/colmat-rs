@@ -277,6 +277,66 @@ pub(crate) fn upgrade_householder_factor_with_scratch<T: ComplexField>(
 		Some(stack),
 	)
 }
+/// Storage for the deep branch's per-chunk partials: each chunk's `n * n` prefix is
+/// initialized as `T` and is the only part ever exposed as a typed slice; the stride padding
+/// stays `MaybeUninit`. The owner of the storage (`heap` or the stack buffer) is borrowed for
+/// the lifetime of this value, so the borrow checker keeps it alive until after the partials
+/// are last used, and `Drop` drops the initialized elements for scalars with drop glue.
+#[cfg(feature = "rayon")]
+struct InitializedPartials<'a, T> {
+	storage: &'a mut [core::mem::MaybeUninit<T>],
+	chunk_stride: usize,
+	n2: usize,
+	n_chunks: usize,
+}
+#[cfg(feature = "rayon")]
+impl<'a, T: ComplexField> InitializedPartials<'a, T> {
+	fn new(
+		storage: &'a mut [core::mem::MaybeUninit<T>],
+		n_chunks: usize,
+		chunk_stride: usize,
+		n2: usize,
+	) -> Self {
+		for index in 0..n_chunks {
+			let chunk = &mut storage
+				[index * chunk_stride..index * chunk_stride + n2];
+			for slot in chunk {
+				slot.write(T::zero());
+			}
+		}
+		Self {
+			storage,
+			chunk_stride,
+			n2,
+			n_chunks,
+		}
+	}
+	fn storage_mut(&mut self) -> &mut [core::mem::MaybeUninit<T>] {
+		self.storage
+	}
+}
+#[cfg(feature = "rayon")]
+impl<T> Drop for InitializedPartials<'_, T> {
+	fn drop(&mut self) {
+		if core::mem::needs_drop::<T>() {
+			for index in 0..self.n_chunks {
+				// SAFETY: each chunk's `n * n` prefix was initialized in `new` and is no
+				// longer borrowed; the padding was never initialized as `T`.
+				unsafe {
+					core::ptr::drop_in_place(
+						core::ptr::slice_from_raw_parts_mut(
+							self.storage
+								.as_mut_ptr()
+								.add(index * self.chunk_stride)
+								as *mut T,
+							self.n2,
+						),
+					);
+				}
+			}
+		}
+	}
+}
 /// In-place binary-tree reduction of `n_chunks` column-major `n x n` partial
 /// matrices into `householder_factor`'s strict upper triangle (`O(n^2 * log p)`
 /// parallel depth). Used when `threads` exceeds the `n * (n - 1) / 2` entries
@@ -284,13 +344,14 @@ pub(crate) fn upgrade_householder_factor_with_scratch<T: ComplexField>(
 #[cfg(feature = "rayon")]
 fn reduce_strict_upper_tree<T: ComplexField>(
 	mut householder_factor: MatMut<'_, T>,
-	partials: &mut [T],
+	partials: &mut [core::mem::MaybeUninit<T>],
 	n: usize,
 	n_chunks: usize,
 	chunk_stride: usize,
 	mut par: Par,
 ) {
 	use rayon::prelude::*;
+	let n2 = n * n;
 	let mut active = n_chunks;
 	while active > 1 {
 		let half = active.div_ceil(2);
@@ -304,6 +365,21 @@ fn reduce_strict_upper_tree<T: ComplexField>(
 				.par_chunks_mut(chunk_stride)
 				.zip_eq(right_buf.par_chunks(chunk_stride)),
 			|(dst_part, src_part)| {
+				// SAFETY: each chunk's `n * n` prefix was initialized before the
+				// reduction and the chunks are disjoint; the padding is never exposed
+				// as `T`.
+				let dst_part = unsafe {
+					core::slice::from_raw_parts_mut(
+						dst_part.as_mut_ptr() as *mut T,
+						n2,
+					)
+				};
+				let src_part = unsafe {
+					core::slice::from_raw_parts(
+						src_part.as_ptr() as *const T,
+						n2,
+					)
+				};
 				for col in 1..n {
 					let base = col * n;
 					for row in 0..col {
@@ -314,7 +390,10 @@ fn reduce_strict_upper_tree<T: ComplexField>(
 		);
 		active = half;
 	}
-	let root = &partials[..chunk_stride];
+	// SAFETY: chunk 0's `n * n` prefix was initialized before the reduction.
+	let root = unsafe {
+		core::slice::from_raw_parts(partials.as_ptr() as *const T, n2)
+	};
 	for col in 1..n {
 		let base = col * n;
 		for row in 0..col {
@@ -503,48 +582,50 @@ fn upgrade_impl<T: ComplexField>(
 						core::sync::atomic::Ordering::Relaxed,
 					);
 				}
-				let mut heap;
-				let _stack_owner;
-				let partials: &mut [T] = match stack {
+				let n2 = n * n;
+				let mut heap: alloc::vec::Vec<core::mem::MaybeUninit<T>>;
+				let storage: &mut [core::mem::MaybeUninit<T>] = match stack {
 					Some(stack) if n_chunks * chunk_stride > 0 => {
-						// `temp_mat_zeroed` initializes every element (including the
-						// padding up to `chunk_stride`), so the full slice below is valid.
-						// The owner lives outside the match and is dropped at the end of
-						// this block, after `partials` is last used (like `heap`).
-						let (mut buf, _) = temp_mat_zeroed::<T, _, _>(
-							chunk_stride,
-							n_chunks,
-							stack,
+						let align = crate::mat::matown::align_for(
+							core::mem::size_of::<T>(),
+							core::mem::align_of::<T>(),
+							core::mem::needs_drop::<T>(),
 						);
-						let ptr = buf.as_mat_mut().as_ptr_mut();
-						_stack_owner = buf;
-						// SAFETY: `temp_mat_zeroed` initialized `chunk_stride * n_chunks`
-						// elements at `ptr`; `_stack_owner` keeps them alive until after
-						// `partials` is last used.
-						unsafe {
-							core::slice::from_raw_parts_mut(
-								ptr,
-								n_chunks * chunk_stride,
-							)
-						}
+						let (buf, _) = stack.make_aligned_uninit::<T>(
+							n_chunks * chunk_stride,
+							align,
+						);
+						buf
 					},
 					_ => {
-						heap = alloc::vec![
-							T::zero();
-							n_chunks * chunk_stride
-						];
+						heap = alloc::vec::Vec::with_capacity(
+							n_chunks * chunk_stride,
+						);
+						heap.resize_with(
+							n_chunks * chunk_stride,
+							core::mem::MaybeUninit::uninit,
+						);
 						&mut heap
 					},
 				};
+				// Initializes each chunk's `n * n` prefix and borrows the owner (`heap`
+				// or the stack buffer) for as long as the partials are used.
+				let mut partials = InitializedPartials::new(
+					storage,
+					n_chunks,
+					chunk_stride,
+					n2,
+				);
 				let source = basis_bot;
 				crate::utils::thread::with_width(
 					par,
 					n_chunks,
 					|mut par| {
+						let storage = partials.storage_mut();
 						crate::utils::thread::for_each(
 							par.reborrow(),
 							n_chunks,
-							partials
+							storage
 								.par_chunks_mut(chunk_stride)
 								.enumerate(),
 							|(index, part)| {
@@ -553,11 +634,18 @@ fn upgrade_impl<T: ComplexField>(
 										rows, index, n_chunks,
 									);
 								let hi = lo + len;
+								// SAFETY: `part[..n2]` is the initialized `n * n` prefix of
+								// this chunk; the stride padding is not exposed.
+								let part = &mut part[..n2];
+								let part = unsafe {
+									core::slice::from_raw_parts_mut(
+										part.as_mut_ptr() as *mut T,
+										n2,
+									)
+								};
 								let mut part =
 									MatMut::from_column_major_slice_mut(
-										&mut part[..n * n],
-										n,
-										n,
+										part, n, n,
 									);
 								matmul_with_conj(
 									part.rb_mut(),
@@ -581,7 +669,7 @@ fn upgrade_impl<T: ComplexField>(
 						//   the `n_chunks` partials (`O(n^2 * log p)` tail) and add the root.
 						let upper_len = n * n.saturating_sub(1) / 2;
 						if upper_len >= n_chunks {
-							let parts: &[T] = &partials[..];
+							let parts: &[core::mem::MaybeUninit<T>] = storage;
 							let factor = householder_factor
 								.rb_mut()
 								.submatrix_mut(0, 0, n, n);
@@ -624,8 +712,15 @@ fn upgrade_impl<T: ComplexField>(
 										for index in 0..n_chunks {
 											let base = index * chunk_stride
 												+ col * n + row;
-											let src =
-												&parts[base..base + take];
+											// SAFETY: `base..base + take` lies in chunk
+											// `index`'s initialized `n * n` prefix.
+											let src = unsafe {
+												core::slice::from_raw_parts(
+													parts.as_ptr().add(base)
+														as *const T,
+													take,
+												)
+											};
 											for r in 0..take {
 												dst[r] += &src[r];
 											}
@@ -639,7 +734,7 @@ fn upgrade_impl<T: ComplexField>(
 						} else if upper_len > 0 {
 							reduce_strict_upper_tree(
 								householder_factor.rb_mut(),
-								partials,
+								storage,
 								n,
 								n_chunks,
 								chunk_stride,
@@ -3087,14 +3182,20 @@ mod gate_tests {
 			for n_chunks in [7usize, 8] {
 				for stride in [6usize * 6, 6usize * 6 + 3] {
 					let k = 6usize;
-					let mut partials =
-						alloc::vec![0.0f64; n_chunks * stride];
+					let mut partials: alloc::vec::Vec<
+						core::mem::MaybeUninit<f64>,
+					> = alloc::vec::Vec::with_capacity(n_chunks * stride);
+					partials.resize_with(
+						n_chunks * stride,
+						core::mem::MaybeUninit::uninit,
+					);
 					for c in 0..n_chunks {
 						for col in 0..k {
 							for row in 0..k {
-								partials[c * stride + col * k + row] =
+								partials[c * stride + col * k + row].write(
 									((c * 13 + col * 5 + row * 3) % 19) as f64
-										- 9.0;
+										- 9.0,
+								);
 							}
 						}
 					}
@@ -3111,8 +3212,11 @@ mod gate_tests {
 					for c in 0..n_chunks {
 						for col in 1..k {
 							for row in 0..col {
-								want[(row, col)] +=
-									partials[c * stride + col * k + row];
+								// SAFETY: every `k * k` chunk prefix was written above.
+								want[(row, col)] += unsafe {
+									partials[c * stride + col * k + row]
+										.assume_init()
+								};
 							}
 						}
 					}

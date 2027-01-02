@@ -42,35 +42,42 @@
 
 ## Verification conclusions and constraints
 
-- Local release checks on `evo-w7` (12-core shared slot, `rustc 1.96.0`, `OMP_NUM_THREADS=4`,
-  `CARGO_BUILD_JOBS=4`):
-  - `cargo test -p colmat --release --lib linalg::evd`: 235 passed, 0 failed, 64 ignored.
-  - `cargo test -p colmat --release --lib householder::gate_tests::upgrade`: all 6 passed,
-    including the new cap probe and the padded-stride / tree-stride tests.
-  - `cargo test -p colmat --release --lib lapack_self_adjoint_evd_parallel -- --ignored`:
-    4 dtypes passed (54 calls each, 0 diagnostics; the CHKST `AV-VD` residual ratio bound 60
-    is checked in each case).
-  - `cargo test -p colmat --release --test no_step_alloc`: passed, including the new
+- Final-head checks on `evo-w7` (12-core shared slot, `rustc 1.96.0`, `OMP_NUM_THREADS=4`,
+  `CARGO_BUILD_JOBS=4`, default test profile):
+  - `cargo test -p colmat --lib 'householder::gate_tests'`: 16 passed, 0 failed.
+  - `cargo test -p colmat --lib 'linalg::evd'`: 235 passed, 0 failed, 64 ignored.
+  - `cargo test -p colmat --lib 'linalg::svd'`: 207 passed, 0 failed, 33 ignored.
+  - `cargo test -p colmat --lib 'linalg::qr'`: 66 passed, 0 failed, 8 ignored.
+  - `cargo test -p colmat --test no_step_alloc`: 1 passed, 0 failed, including the new
     `tridiag_in_place` zero-allocation check (fails on `main` where the upgrade allocates).
+  - `cargo test -p colmat --test public_householder_upgrade`: 7 passed, 0 failed.
+  - `cargo test -p colmat --doc`: 129 passed, 0 failed.
   - `cargo clippy -p colmat --all-targets -- -D warnings`: clean.
   - `cargo fmt --check` reports pre-existing workspace differences on `main` (stable rustfmt
     ignores the repository's unstable `rustfmt.toml` options); no formatting change is
     included here.
+- Earlier head (before the storage rewrite) also ran release `linalg::evd` (235 passed,
+  64 ignored) and `lapack_self_adjoint_evd_parallel -- --ignored` (4 dtypes, CHKST residual
+  bound 60); those were not rerun after the storage-only change.
 - The upgrade is algebraically the same, but the cap changes the row partition when it binds
   (for example `c64 n = 4096`: the scratch reserves 60 partials at 60T but the call uses at
   most 16, the first block taking 16), so the last bits of the factor can differ from
   pre-change `main`; the residuals and the pinned-width bitwise repeatability tests pass.
   The change also reaches the other `upgrade_householder_factor` callers (QR, Hessenberg,
   bidiagonal SVD) through the shared deep branch and scratch query.
-- Review round: the stack partials now come from `temp_mat_zeroed` (every element, including
-  the stride padding, is initialized before the typed slice is formed) and the owner is bound
-  outside the `match` so it outlives `partials`; the `no_step_alloc` tridiag check uses `c64`
-  at `n = 256` so it reaches the deep branch on AVX2 hosts too; the cap comment and the
-  stride rustdoc were corrected. The "Count before you time" table was checked by replaying
-  the tridiag block loop's two-stage width gate (`par_width_upto_region` with the host's
-  `gemm_mac` rate and threadteam dispatch row) on `evo-w7` for both host classes
-  (`x86_64-avx512` at 4/8/16T and `x86_64-avx2` at 8/32/60T); the counts match the table in
-  the PR body.
+- Review round: the deep branch's partials now live in `MaybeUninit<T>` storage. Each
+  chunk's `n * n` prefix is initialized with `T::zero()` and is the only region ever exposed
+  as a typed slice (the matmul destination, the reduction sources and the tree reduction);
+  the stride padding stays `MaybeUninit` and is never referenced as `T`. The owner (`heap` or
+  the stack buffer) is borrowed by `InitializedPartials` for the whole use, so the borrow
+  checker keeps it alive across the parallel sections, and its `Drop` drops the initialized
+  elements for scalars with drop glue. The `no_step_alloc` tridiag check uses `c64` at
+  `n = 256` so it reaches the deep branch on AVX2 hosts too; the cap comment and the stride
+  rustdoc were corrected. The "Count before you time" table was checked by replaying the
+  tridiag block loop's two-stage width gate (`par_width_upto_region` including the sub-team
+  retry and region width cap, with the host's `gemm_mac` rate and threadteam dispatch row)
+  on `evo-w7` for both host classes (`x86_64-avx512` at 4/8/16T and `x86_64-avx2` at
+  8/32/60T); the counts match the table in the PR body.
 - **Not measured here:** the before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows
   over `n = 64..4096` f64/c64 (requested from the bench lead and the primerose worker at the
   PR head), and upstream `faer` (not measured).
