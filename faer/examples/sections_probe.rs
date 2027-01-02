@@ -7,7 +7,7 @@
 //! ```sh
 //! cargo build --release --locked -p colmat --example sections_probe
 //! target/release/examples/sections_probe [--threads 12,16] [--rounds 40] [--launches 500]
-//!     [--gap-us 0]
+//!     [--gap-us 0] [--lib-n 512]
 //! ```
 //!
 //! The team is `colmat::team::with_team(T)`. Every launch is timed on its own, from the leader's
@@ -19,8 +19,12 @@
 //!   the partial sums;
 //! - `trsm32`: one section; `L X = B` with `L` 32x32 and 48 right hand sides, each participant
 //!   solves its own `48 / T` columns with colmat's sequential solve (copying them in first);
-//! - `lib_trsm256`: colmat's own `solve_lower_triangular_in_place` on the team, 256x256 with 64
-//!   right hand sides. Colmat picks the sections and their widths; the `routes` line prints them.
+//! - `lib_trsm`: colmat's own `solve_lower_triangular_in_place` on the team, `--lib-n` square with
+//!   64 right hand sides, a tenth of the launches. Colmat picks
+//!   the sections and their widths; the `routes` line prints them as `width:count`. At the default
+//!   size one of its 15 sections is full width at 12 and at 16 threads on the `x86_64-avx512` row
+//!   and the others are 10 wide or less (flat in both builds), so expect a small difference here.
+//!   Below 320 no section reaches 12 participants.
 //!
 //! The dot and the 32x32 solve force their section: colmat runs both sequentially at these sizes,
 //! so through the library they would time no section at all.
@@ -39,9 +43,8 @@ use threadteam::TeamExec;
 const DOT: usize = 1024;
 const TRI: usize = 32;
 const RHS: usize = 48;
-const LIB_N: usize = 256;
 const LIB_K: usize = 64;
-const KINDS: [&str; 4] = ["empty", "dot1024", "trsm32", "lib_trsm256"];
+const KINDS: [&str; 4] = ["empty", "dot1024", "trsm32", "lib_trsm"];
 
 /// One participant's result, on lines of its own.
 #[repr(align(128))]
@@ -85,7 +88,7 @@ fn rhs(n: usize, k: usize) -> Mat<f64> {
 }
 
 impl Data {
-	fn new(threads: usize) -> Self {
+	fn new(threads: usize, lib_n: usize) -> Self {
 		let x: Vec<f64> = (0..DOT).map(|i| (i % 7) as f64 + 1.0).collect();
 		let y: Vec<f64> = (0..DOT).map(|i| (i % 5) as f64 - 1.0).collect();
 		Self {
@@ -97,9 +100,9 @@ impl Data {
 			l: lower(TRI),
 			b: rhs(TRI, RHS),
 			w: Mat::zeros(TRI, RHS),
-			lib_l: lower(LIB_N),
-			lib_b: rhs(LIB_N, LIB_K),
-			lib_w: Mat::zeros(LIB_N, LIB_K),
+			lib_l: lower(lib_n),
+			lib_b: rhs(lib_n, LIB_K),
+			lib_w: Mat::zeros(lib_n, LIB_K),
 		}
 	}
 }
@@ -258,11 +261,17 @@ fn busy(gap: Duration) {
 	}
 }
 
-fn measure(threads: usize, rounds: usize, launches: usize, gap_us: u64) {
+fn measure(
+	threads: usize,
+	rounds: usize,
+	launches: usize,
+	gap_us: u64,
+	lib_n: usize,
+) {
 	let gap = Duration::from_micros(gap_us);
 	colmat::team::with_team(threads, |mut par| {
 		println!("cpus threads={threads} {}", cpus(par.reborrow(), threads));
-		let mut d = Data::new(threads);
+		let mut d = Data::new(threads, lib_n);
 
 		// untimed: the results are right, and what the library solve dispatches
 		for kind in 0..KINDS.len() {
@@ -271,14 +280,14 @@ fn measure(threads: usize, rounds: usize, launches: usize, gap_us: u64) {
 		let r = residual(d.l.as_ref(), d.w.as_ref(), d.b.as_ref());
 		assert!(r < 1e-12, "trsm32 residual {r:e}");
 		let r = residual(d.lib_l.as_ref(), d.lib_w.as_ref(), d.lib_b.as_ref());
-		assert!(r < 1e-11, "lib_trsm256 residual {r:e}");
+		assert!(r < 1e-11, "lib_trsm residual {r:e}");
 		stats::take();
 		stats::enable(true);
 		launch(KINDS.len() - 1, &mut d, par.reborrow());
 		stats::enable(false);
 		let s = stats::take();
 		println!(
-			"routes threads={threads} kind=lib_trsm256 run={} split={} width={}",
+			"routes threads={threads} kind=lib_trsm n={lib_n} run={} split={} width={}",
 			bins(&s.run),
 			bins(&s.split),
 			bins(&s.width)
@@ -291,6 +300,12 @@ fn measure(threads: usize, rounds: usize, launches: usize, gap_us: u64) {
 		for round in 0..rounds {
 			for k in 0..KINDS.len() {
 				let kind = (round + k) % KINDS.len();
+				// the library solve is some hundred times longer than one section
+				let launches = if kind == KINDS.len() - 1 {
+					launches.div_ceil(10)
+				} else {
+					launches
+				};
 				for _ in 0..launches / 10 + 1 {
 					busy(gap);
 					launch(kind, &mut d, par.reborrow());
@@ -331,6 +346,7 @@ fn main() {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	let mut threads = vec![12usize, 16];
 	let (mut rounds, mut launches, mut gap_us) = (40usize, 500usize, 0u64);
+	let mut lib_n = 512usize;
 	for pair in args.chunks(2) {
 		let [key, v] = pair else {
 			panic!("option {} needs a value", pair[0]);
@@ -343,6 +359,7 @@ fn main() {
 			"--rounds" => rounds = v.parse().expect("rounds"),
 			"--launches" => launches = v.parse().expect("launches"),
 			"--gap-us" => gap_us = v.parse().expect("gap-us"),
+			"--lib-n" => lib_n = v.parse().expect("lib-n"),
 			other => panic!("unknown option {other}"),
 		}
 	}
@@ -352,6 +369,6 @@ fn main() {
 	);
 	println!("threadteam {}", threadteam_source());
 	for t in threads {
-		measure(t, rounds, launches, gap_us);
+		measure(t, rounds, launches, gap_us, lib_n);
 	}
 }
