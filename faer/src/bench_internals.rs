@@ -144,3 +144,21 @@ pub(crate) fn x86_gemm_forced_avx2() -> bool {
 pub(crate) fn count_x86_gemm(avx512: bool) {
 	x86_isa::bump(avx512)
 }
+
+/// Block Householder apply route counts on the calling thread (`tensor4all/colmat-rs#40`),
+/// for non-timed route probes such as `examples/householder_route_probe.rs`.
+///
+/// Returns `(row_splits, col_splits, last_row_tasks)`: cumulative row-split and column-split
+/// apply counts on this thread, plus the `row_tasks` used by the most recent row-split apply
+/// (or `0` after [`reset_block_apply_last_row_tasks`]).
+#[cfg(all(feature = "rayon", feature = "std"))]
+pub fn block_apply_route_counts() -> (usize, usize, usize) {
+	crate::linalg::householder::block_apply_route_counts()
+}
+
+/// Clears the calling thread's `last_row_tasks` counter before measuring one block Householder
+/// apply in a route probe (`tensor4all/colmat-rs#40`).
+#[cfg(all(feature = "rayon", feature = "std"))]
+pub fn reset_block_apply_last_row_tasks() {
+	crate::linalg::householder::reset_block_apply_last_row_tasks()
+}
