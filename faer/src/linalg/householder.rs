@@ -1127,16 +1127,17 @@ fn apply_block_householder_on_the_left_in_place_generic<
 		// Which dimension of the target the tasks share. A column task reads the whole basis, so the
 		// column split moves `2 * n_tasks * M * N` elements of `V`; a row task reads only its own
 		// rows of `V`, so the row split moves `2 * M * N` whatever the task count
-		// (tensor4all/colmat-rs#40), and pays `n_tasks` partials of `V^H C` (`N x K`) written,
-		// summed and read back by every task instead. Both sides grow with `n_tasks * N`, times
-		// `M` for one and `K` for the other: the rows are split while the target is much deeper
-		// than it is wide. Row tasks intersecting the unit-triangular top `N` rows slice
-		// `essentials_top` into its lower rectangular and diagonal triangular blocks, so `M /
-		// n_tasks < N` does not fall back to the column split. The split takes three sections where
-		// the column split takes one. A small basis stays in cache however many tasks read it, so
-		// it keeps the column split (`ROW_SPLIT_MIN_BASIS_BYTES`).
+		// (tensor4all/colmat-rs#40), and pays `row_tasks` partials of `V^H C` (`N x K`) written,
+		// summed and read back by every task instead. Both sides grow with the task count times `N`,
+		// against `M` for one and `K` for the other: the rows are split while the target is deep,
+		// each row task keeps at least `max(ROW_SPLIT_MIN_ROWS, K)` rows, and the three-section
+		// row split's predicted cost (including per-task basis slice and partial streaming) beats
+		// the column split's. Row tasks intersecting the unit-triangular top `N` rows slice
+		// `essentials_top` into its lower rectangular and diagonal triangular blocks, so
+		// `M / row_tasks < N` does not fall back to the column split. A small basis stays in cache
+		// however many tasks read it, so it keeps the column split (`ROW_SPLIT_MIN_BASIS_BYTES`).
 		#[cfg(feature = "std")]
-		let split_rows = should_split_rows::<T>(
+		let row_tasks = row_split_tasks::<T>(
 			M.unbound(),
 			N.unbound(),
 			K.unbound(),
@@ -1144,10 +1145,10 @@ fn apply_block_householder_on_the_left_in_place_generic<
 			&par,
 		);
 		#[cfg(not(feature = "std"))]
-		let split_rows = false;
+		let row_tasks: Option<usize> = None;
 		if n_tasks <= 1 {
 			func((tmp.as_dyn_cols_mut(), matrix.as_dyn_cols_mut()), par);
-		} else if split_rows {
+		} else if let Some(row_tasks) = row_tasks {
 			#[cfg(all(feature = "rayon", feature = "std"))]
 			apply_row_split(
 				essentials_top.as_dyn_rows().as_dyn_cols(),
@@ -1158,16 +1159,21 @@ fn apply_block_householder_on_the_left_in_place_generic<
 				row_major_tmp,
 				tmp.as_dyn_rows_mut().as_dyn_cols_mut(),
 				matrix.as_dyn_rows_mut().as_dyn_cols_mut(),
-				n_tasks,
-				split_width,
+				row_tasks,
+				row_tasks,
 				par,
 			);
 			#[cfg(not(all(feature = "rayon", feature = "std")))]
-			unreachable!("no parallel route in this build")
+			{
+				let _ = row_tasks;
+				unreachable!("no parallel route in this build")
+			}
 		} else {
 			#[cfg(feature = "rayon")]
 			{
 				use rayon::prelude::*;
+				#[cfg(all(test, feature = "std"))]
+				COL_SPLITS.with(|count| count.set(count.get() + 1));
 				crate::utils::thread::with_width(par, split_width, |par| {
 					crate::utils::thread::for_each_with_par(
 						par,
@@ -1208,32 +1214,74 @@ const ROW_SPLIT_MIN_DEPTH: usize = 4;
 /// | 16384x256 / 256 | 32 MiB | 0.61 | 0.84 |
 #[cfg(feature = "std")]
 const ROW_SPLIT_MIN_BASIS_BYTES: usize = 1 << 20;
-/// Whether the block apply splits rows rather than columns for an `m x n` basis on an `m x k`
-/// target with `n_tasks` tasks.
+/// Minimum rows per row task in [`apply_row_split`]: one GEMM depth/row panel (`256` rows).
+/// Each row task contracts `m / row_tasks` rows into an `n x k` partial of `V^H C` and updates
+/// `m / row_tasks` rows of `C`. Below this height (and below `k`, where `row_tasks * n * k`
+/// partials exceed the `m * n` basis `V`), the partial-reduction traffic and shallow-panel
+/// overhead outweigh the saved basis re-reads (tensor4all/colmat-rs#40).
 #[cfg(feature = "std")]
-fn should_split_rows<T: ComplexField>(
+const ROW_SPLIT_MIN_ROWS: usize = 256;
+/// Number of row tasks for [`apply_row_split`] on an `m x n` basis and `m x k` target when the
+/// column split would run `col_tasks` tasks, or `None` to keep the column split.
+///
+/// The row-task budget is limited so each task owns at least `max(ROW_SPLIT_MIN_ROWS, k)` rows
+/// (keeping GEMM panels deep enough and total partials `row_tasks * n * k <= m * n`), then
+/// narrowed by the cost model for three sections (`par_width_time_upto_region`). The row split is
+/// taken only when its predicted parallel time (three-section compute/dispatch plus per-task basis
+/// slice and partial-reduction streaming) is below the column split's (one-section compute/dispatch
+/// plus full-basis re-reads per task).
+#[cfg(feature = "std")]
+fn row_split_tasks<T: ComplexField>(
 	m: usize,
 	n: usize,
 	k: usize,
-	n_tasks: usize,
+	col_tasks: usize,
 	par: &Par,
-) -> bool {
-	n_tasks > 1
-		&& m.saturating_mul(n)
+) -> Option<usize> {
+	let col_tasks = col_tasks.min(par.degree());
+	if col_tasks <= 1
+		|| m.saturating_mul(n)
 			.saturating_mul(core::mem::size_of::<T>())
-			>= ROW_SPLIT_MIN_BASIS_BYTES
-		&& m >= ROW_SPLIT_MIN_DEPTH.saturating_mul(k)
-		&& crate::utils::cost::par_width_time_upto_region(
-			par,
-			crate::utils::cost::block_apply_estimate::<T>(m, n, k),
-			3,
-			n_tasks,
-		) > 1
+			< ROW_SPLIT_MIN_BASIS_BYTES
+		|| m < ROW_SPLIT_MIN_DEPTH.saturating_mul(k)
+	{
+		return None;
+	}
+	let min_rows = ROW_SPLIT_MIN_ROWS.max(k);
+	let max_row_tasks = (m / min_rows).min(col_tasks);
+	if max_row_tasks < 2 {
+		return None;
+	}
+	let est = crate::utils::cost::block_apply_estimate::<T>(m, n, k);
+	let row_tasks = crate::utils::cost::par_width_time_upto_region(
+		par,
+		est,
+		3,
+		max_row_tasks,
+	);
+	if row_tasks < 2 {
+		return None;
+	}
+	let stream_ns = crate::utils::cost::rate::matvec().of::<T>();
+	let col_cost =
+		crate::utils::cost::par_predicted_cost_ns(par, est, 1, col_tasks)
+			+ 2.0 * m.saturating_mul(n) as f64 * stream_ns;
+	let rows_per_task = m.div_ceil(row_tasks);
+	let row_cost =
+		crate::utils::cost::par_predicted_cost_ns(par, est, 3, row_tasks)
+			+ (2.0 * rows_per_task.saturating_mul(n) as f64
+				+ 3.0 * n.saturating_mul(k) as f64)
+				* stream_ns;
+	(row_cost < col_cost).then_some(row_tasks)
 }
 #[cfg(all(test, feature = "rayon", feature = "std"))]
 std::thread_local! {
 	/// row-split applies started by this thread, so a test can tell which route it took
 	static ROW_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+	/// column-split applies started by this thread
+	static COL_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+	/// task count of the most recent row-split apply on this thread
+	static LAST_ROW_TASKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 /// the row-split form of the block apply:`tmp = V^H matrix` as one partial per row task, then
 /// the partials summed and solved against the factor over `tmp`'s columns, then
@@ -1265,7 +1313,10 @@ fn apply_row_split<T: ComplexField>(
 	};
 	use rayon::prelude::*;
 	#[cfg(test)]
-	ROW_SPLITS.with(|count| count.set(count.get() + 1));
+	{
+		ROW_SPLITS.with(|count| count.set(count.get() + 1));
+		LAST_ROW_TASKS.with(|last| last.set(n_tasks));
+	}
 	let mut tmp = tmp;
 	let mut matrix = matrix;
 	let m = matrix.nrows();
@@ -1275,8 +1326,13 @@ fn apply_row_split<T: ComplexField>(
 	let req = temp_mat_scratch::<T>(rows, cols * n_tasks);
 	crate::linalg::matmul::with_thread_panel(req, |mem| {
 		let stack = MemStack::new(mem);
+		// SAFETY: every element of each task's partial is written before section 2 reads it:
+		// `lo >= n` overwrites all `n` rows via `Accum::Replace`, and `lo < n` overwrites
+		// `0..lo` and `lo..top_end` via `Accum::Replace` and explicitly zeroes `top_end..n`
+		// before any `bot_len > 0` accumulation. (`temp_mat_uninit` initializes elements when
+		// `needs_drop::<T>()`, so raw writes are only used when `!needs_drop::<T>()`.)
 		let (mut partials, _) =
-			temp_mat_zeroed::<T, _, _>(rows, cols * n_tasks, stack);
+			unsafe { temp_mat_uninit::<T, _, _>(rows, cols * n_tasks, stack) };
 		let mut partials = partials.as_mat_mut();
 		with_width(par, split_width, |mut par| {
 			// `partial_i = V_i^H matrix_i`
@@ -1325,22 +1381,43 @@ fn apply_row_split<T: ComplexField>(
 								inner.reborrow(),
 							);
 						}
-						triangular::matmul_with_conj(
-							part.rb_mut().subrows_mut(lo, top_len),
-							BlockStructure::Rectangular,
-							Accum::Replace,
-							essentials_top
-								.submatrix(lo, lo, top_len, top_len)
-								.transpose(),
-							BlockStructure::UnitTriangularUpper,
-							conj,
-							top,
-							BlockStructure::Rectangular,
-							Conj::No,
-							one(),
-							inner.reborrow(),
-						);
-						// Rows `top_end..n` remain zero from `temp_mat_zeroed`.
+						if top_len > 0 {
+							triangular::matmul_with_conj(
+								part.rb_mut().subrows_mut(lo, top_len),
+								BlockStructure::Rectangular,
+								Accum::Replace,
+								essentials_top
+									.submatrix(lo, lo, top_len, top_len)
+									.transpose(),
+								BlockStructure::UnitTriangularUpper,
+								conj,
+								top,
+								BlockStructure::Rectangular,
+								Conj::No,
+								one(),
+								inner.reborrow(),
+							);
+						}
+						if top_end < n {
+							let mut tail =
+								part.rb_mut().subrows_mut(top_end, n - top_end);
+							if const { core::mem::needs_drop::<T>() } {
+								tail.fill(zero());
+							} else {
+								for j in 0..tail.ncols() {
+									for i in 0..tail.nrows() {
+										// SAFETY: `i < tail.nrows()`, `j < tail.ncols()`,
+										// `tail` is uniquely borrowed by this task, and
+										// `!needs_drop::<T>()`, so a raw write initializes
+										// uninit memory without forming `&mut T`.
+										unsafe {
+											tail.ptr_inbounds_at_mut(i, j)
+												.write(zero());
+										}
+									}
+								}
+							}
+						}
 						if bot_len > 0 {
 							matmul_with_conj(
 								part,
@@ -2690,15 +2767,18 @@ mod gate_tests {
 		});
 	}
 
-	/// When `M / n_tasks < N`, row tasks slice the unit-triangular `essentials_top` block
-	/// (tasks strictly inside `0..N`, strictly interior `0 < lo < hi < N`, straddling `N`, and
-	/// `M == N` with empty `essentials_bot`) instead of falling back to the column split
-	/// (tensor4all/colmat-rs#40).
+	/// When `M / row_tasks < N` (while still giving every row task at least `ROW_SPLIT_MIN_ROWS`
+	/// rows), row tasks slice the unit-triangular `essentials_top` block (tasks strictly inside
+	/// `0..N`, strictly interior `0 < lo < hi < N`, straddling `N`, and `M == N` with empty
+	/// `essentials_bot`) instead of falling back to the column split (tensor4all/colmat-rs#40).
 	#[test]
 	#[cfg(all(feature = "rayon", feature = "std"))]
 	fn block_apply_row_split_splits_top_triangle_agrees_with_serial() {
 		crate::team::with_team(4, |mut par| {
-			for (m, n, k) in [(771, 257, 67), (515, 389, 67), (512, 512, 64)] {
+			for (m, n, k) in
+				[(1027, 389, 67), (1024, 512, 64), (1024, 1024, 64)]
+			{
+				core::assert!(m / 4 >= ROW_SPLIT_MIN_ROWS);
 				core::assert!(m / 4 < n);
 				check_row_split_shape::<f64>(m, n, k, par.reborrow(), |x| x);
 				check_row_split_shape::<c64>(m, n, k, par.reborrow(), |x| {
@@ -2708,9 +2788,14 @@ mod gate_tests {
 		});
 	}
 
-	/// Issue #40's 32T/64T grid shapes (`M / n_tasks < N`) pass `should_split_rows`, and
-	/// `apply_row_split` agrees with `Par::Seq` when run with 32 or 64 row tasks on a 4-thread
-	/// CI team.
+	/// Issue #40's high-task-count selection and top-triangle slicing:
+	/// - `16384x256` keeps the row split through 32T and 60T (and `16384x384` keeps it at 60T
+	///   with `M / row_tasks < N`, slicing `essentials_top`).
+	/// - `4096x256` and `4096x96` keep the row split at 4T/8T/16T (at least `ROW_SPLIT_MIN_ROWS`
+	///   rows per task) and return to the column split at 32T and 60T when limiting row tasks no
+	///   longer pays against the wider column split.
+	/// - `apply_row_split` agrees with `Par::Seq` when run with 32 or 64 row tasks on a 4-thread
+	///   CI team (exercising both `lo >= n` and `lo < n` with `top_end < n`).
 	#[test]
 	#[cfg(all(feature = "rayon", feature = "std"))]
 	fn block_apply_row_split_high_task_count_grid() {
@@ -2850,21 +2935,92 @@ mod gate_tests {
 			}
 		}
 
+		#[cfg(feature = "threadteam")]
+		{
+			use core::time::Duration;
+			use threadteam::{DispatchCosts, HostClass, Pool};
+			let _turn = crate::utils::team::team_turn();
+			let avx2_costs = DispatchCosts::for_class(HostClass::X86_64Avx2);
+			for threads in [16usize, 32, 60] {
+				let team = Pool::builder()
+					.threads(threads)
+					.acquire_timeout(Duration::from_secs(30))
+					.dispatch_costs(avx2_costs)
+					.build()
+					.unwrap()
+					.into_team(threads)
+					.expect("an idle pool");
+				let mut exec = team.exec(threads);
+				exec.team(|t| {
+					let par = Par::Team(t);
+					// `16384x256` stays on the row split across 16T/32T/60T, and `16384x384`
+					// stays on the row split at 60T with `m / row_tasks < n`.
+					core::assert_eq!(
+						row_split_tasks::<f64>(16384, 256, 256, threads, &par),
+						Some(threads),
+						"f64 16384x256 at {threads}T"
+					);
+					core::assert_eq!(
+						row_split_tasks::<c64>(16384, 256, 256, threads, &par),
+						Some(threads),
+						"c64 16384x256 at {threads}T"
+					);
+					core::assert_eq!(
+						row_split_tasks::<f64>(16384, 384, 256, threads, &par),
+						Some(threads),
+						"f64 16384x384 at {threads}T"
+					);
+					if threads == 16 {
+						for (m, n, k) in
+							[(4096, 256, 256), (4096, 96, 96), (4096, 96, 160)]
+						{
+							core::assert_eq!(
+								row_split_tasks::<f64>(m, n, k, threads, &par),
+								Some(16),
+								"f64 ({m}, {n}, {k}) at 16T"
+							);
+							core::assert_eq!(
+								row_split_tasks::<c64>(m, n, k, threads, &par),
+								Some(16),
+								"c64 ({m}, {n}, {k}) at 16T"
+							);
+						}
+					} else {
+						// At 32T and 60T, `4096x256` and `4096x96` are limited to 16 row tasks
+						// by `ROW_SPLIT_MIN_ROWS`, which does not pay against 32T/60T columns.
+						for (m, n, k) in
+							[(4096, 256, 256), (4096, 96, 96), (4096, 96, 160)]
+						{
+							core::assert_eq!(
+								row_split_tasks::<f64>(m, n, k, threads, &par),
+								None,
+								"f64 ({m}, {n}, {k}) at {threads}T"
+							);
+							core::assert_eq!(
+								row_split_tasks::<c64>(m, n, k, threads, &par),
+								None,
+								"c64 ({m}, {n}, {k}) at {threads}T"
+							);
+						}
+					}
+				})
+				.expect("a team token");
+			}
+		}
+
 		crate::team::with_team(4, |mut par| {
-			for (m, n, k, n_tasks) in [
-				(4096, 256, 256, 32),
-				(4096, 256, 256, 64),
-				(4096, 96, 160, 64),
-				(4032, 64, 192, 64),
-			] {
-				core::assert!(m / n_tasks < n);
-				core::assert!(
-					should_split_rows::<f64>(m, n, k, n_tasks, &par),
-					"f64 should_split_rows false for ({m}, {n}, {k}) at {n_tasks} tasks"
+			for (m, n, k) in
+				[(4096, 256, 256), (4096, 96, 96), (16384, 256, 256)]
+			{
+				core::assert_eq!(
+					row_split_tasks::<f64>(m, n, k, 4, &par),
+					Some(4),
+					"f64 ({m}, {n}, {k}) at 4T"
 				);
-				core::assert!(
-					should_split_rows::<c64>(m, n, k, n_tasks, &par),
-					"c64 should_split_rows false for ({m}, {n}, {k}) at {n_tasks} tasks"
+				core::assert_eq!(
+					row_split_tasks::<c64>(m, n, k, 4, &par),
+					Some(4),
+					"c64 ({m}, {n}, {k}) at 4T"
 				);
 			}
 			check_direct::<f64>(515, 257, 67, 32, par.reborrow(), |x| x);
@@ -2876,6 +3032,112 @@ mod gate_tests {
 				c64::new(x, 0.5 - x * x)
 			});
 		});
+	}
+
+	/// End-to-end route counts (row splits, column splits, and chosen row-task count) for the
+	/// issue #40 keyaki curve (`4096x96`, `4096x256`, `16384x256`, `f64` and `c64`, at 16T/32T/60T
+	/// on the `x86_64-avx2` dispatch row and 4T/8T on the host default team).
+	#[test]
+	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
+	fn block_apply_row_split_curve_route_counts() {
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, HostClass, Pool};
+		let _turn = crate::utils::team::team_turn();
+
+		fn count_block<T: ComplexField>(
+			m: usize,
+			n: usize,
+			k: usize,
+			par: Par<'_>,
+		) -> (usize, usize, usize) {
+			let basis = Mat::<T>::zeros(m, n);
+			let mut factor = Mat::<T>::zeros(n, n);
+			for i in 0..n {
+				factor[(i, i)] = one();
+			}
+			let mut target = Mat::<T>::zeros(m, k);
+			let mut mem = dyn_stack::MemBuffer::new(
+				apply_block_householder_on_the_left_in_place_scratch::<T>(
+					m, n, k,
+				),
+			);
+			let r0 = ROW_SPLITS.with(|c| c.get());
+			let c0 = COL_SPLITS.with(|c| c.get());
+			LAST_ROW_TASKS.with(|last| last.set(0));
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				target.as_mut(),
+				par,
+				MemStack::new(&mut mem),
+			);
+			(
+				ROW_SPLITS.with(|c| c.get()) - r0,
+				COL_SPLITS.with(|c| c.get()) - c0,
+				LAST_ROW_TASKS.with(|last| last.get()),
+			)
+		}
+
+		let shapes = [
+			("4096x96", 4096usize, 96usize, 96usize),
+			("4096x256", 4096, 256, 256),
+			("16384x256", 16384, 256, 256),
+		];
+		for &(label, m, n, k) in &shapes {
+			for &threads in &[4usize, 8] {
+				crate::team::with_team(threads, |mut par| {
+					let (rf, cf, rtf) =
+						count_block::<f64>(m, n, k, par.reborrow());
+					let (rc, cc, rtc) = count_block::<c64>(m, n, k, par);
+					core::assert_eq!(
+						(rf, cf, rtf),
+						(1, 0, threads),
+						"f64 {label} {threads}T"
+					);
+					core::assert_eq!(
+						(rc, cc, rtc),
+						(1, 0, threads),
+						"c64 {label} {threads}T"
+					);
+				});
+			}
+			let avx2_costs = DispatchCosts::for_class(HostClass::X86_64Avx2);
+			for &threads in &[16usize, 32, 60] {
+				let team = Pool::builder()
+					.threads(threads)
+					.acquire_timeout(Duration::from_secs(30))
+					.dispatch_costs(avx2_costs)
+					.build()
+					.unwrap()
+					.into_team(threads)
+					.expect("an idle pool");
+				let mut exec = team.exec(threads);
+				exec.team(|mut t| {
+					let (rf, cf, rtf) =
+						count_block::<f64>(m, n, k, Par::Team(t.reborrow()));
+					let (rc, cc, rtc) =
+						count_block::<c64>(m, n, k, Par::Team(t));
+					let expect_row = m / ROW_SPLIT_MIN_ROWS >= threads;
+					let want = if expect_row {
+						(1, 0, threads)
+					} else {
+						(0, 1, 0)
+					};
+					core::assert_eq!(
+						(rf, cf, rtf),
+						want,
+						"f64 {label} {threads}T"
+					);
+					core::assert_eq!(
+						(rc, cc, rtc),
+						want,
+						"c64 {label} {threads}T"
+					);
+				})
+				.expect("a team token");
+			}
+		}
 	}
 
 	#[test]

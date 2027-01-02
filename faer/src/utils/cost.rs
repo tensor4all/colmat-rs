@@ -1122,6 +1122,51 @@ fn block_apply_base_width(par: &crate::Par) -> usize {
 	}
 }
 
+/// Predicted parallel time (nanoseconds) of a region with serial time `estimate` split across
+/// `width` participants in `sections` sections, using [`par_width_by`]'s objective
+/// `sections * D(width) + estimate / width + (width - 1) * per_task_ns`.
+///
+/// Used by the block Householder apply to compare its row split (3 sections, bounded by rows per
+/// task) against its column split (1 section) together with each route's basis and partial
+/// streaming traffic (tensor4all/colmat-rs#40).
+#[cfg(feature = "std")]
+pub(crate) fn par_predicted_cost_ns(
+	par: &crate::Par,
+	estimate: Duration,
+	sections: u32,
+	width: usize,
+) -> f64 {
+	let est_ns = estimate.as_nanos().min(u64::MAX as u128) as f64;
+	let width = width.min(par.degree());
+	let Some(w) = NonZeroUsize::new(width).filter(|w| w.get() >= 2) else {
+		return est_ns;
+	};
+	match par {
+		crate::Par::Seq => f64::INFINITY,
+		#[cfg(feature = "threadteam")]
+		crate::Par::Team(team) => {
+			let d = team.dispatch_cost(w);
+			let min_cost = team
+				.dispatch_costs()
+				.min_cost(threadteam::DispatchKind::Team);
+			if d == Duration::MAX || min_cost == Duration::MAX {
+				return f64::INFINITY;
+			}
+			let d_ns = d.as_nanos().min(u64::MAX as u128) as f64;
+			let per_task_ns = if sections == 0 {
+				0.0
+			} else {
+				min_cost.as_nanos().min(u64::MAX as u128) as f64
+			};
+			f64::from(sections) * d_ns
+				+ est_ns / w.get() as f64
+				+ (w.get() - 1) as f64 * per_task_ns
+		},
+		#[cfg(not(feature = "threadteam"))]
+		_ => f64::INFINITY,
+	}
+}
+
 /// The width in `2..=cap` that minimises the predicted parallel cost
 /// `sections * D(w) + estimate / w + (w - 1) * per_task_ns` over the widths at which the region
 /// [`pays_at`] `D(w)` (with the per-task term omitted when `sections == 0`), or 1 when no width
@@ -2289,6 +2334,30 @@ mod tests {
 			super::block_apply_width::<f64>(&crate::Par::Seq, large, 64, true),
 			1
 		);
+	}
+
+	/// `par_predicted_cost_ns` matches `par_width_by`'s objective at every width, and clamps to
+	/// the token's degree (tensor4all/colmat-rs#40).
+	#[cfg(all(feature = "std", feature = "threadteam"))]
+	#[test]
+	fn par_predicted_cost_ns_matches_par_width_by_objective() {
+		let est = Duration::from_micros(200);
+		assert_eq!(
+			super::par_predicted_cost_ns(&crate::Par::Seq, est, 1, 1),
+			200_000.0
+		);
+		assert_eq!(
+			super::par_predicted_cost_ns(&crate::Par::Seq, est, 1, 4),
+			200_000.0
+		);
+		crate::utils::team::with_team(4, |par| {
+			let d4 = par.shape().dispatch_cost(nz(4)).as_nanos() as f64;
+			let min_ns = par.shape().min_dispatch_cost().as_nanos() as f64;
+			let want = 3.0 * d4 + 200_000.0 / 4.0 + 3.0 * min_ns;
+			let got = super::par_predicted_cost_ns(&par, est, 3, 4);
+			assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+			assert_eq!(super::par_predicted_cost_ns(&par, est, 3, 8), got);
+		});
 	}
 
 	/// The two evo2 cells behind the rule, at 16 participants of the `x86_64-avx512` row: the
