@@ -83,8 +83,8 @@
        `zero_partial` on its own `N x K` partial in parallel before `matmul_with_conj`,
        `triangular::matmul_with_conj`, and `Accum::Add`.
     Every logical element of every partial is therefore initialized before section 1's barrier
-    completes, eliminating the serial 30/60 MiB calling-thread zero pass on `x86_64` AVX2/AVX-512
-    native paths and parallelizing per-task zeroing everywhere else without violating
+    completes, eliminating the serial 30/60 MiB calling-thread zero pass on the `x86_64` AVX2/AVX-512
+    packed GEMM route and parallelizing per-task zeroing everywhere else without violating
     `temp_mat_uninit`'s reference-formation rule.
 - **Rejected: no column split, team GEMM inside each product** (the GEMM shares its packed operand).
   On the issue's grid at 8T it gained up to 22% on `4096x256` and lost up to 15% on `c64` row-major

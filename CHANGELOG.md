@@ -60,9 +60,11 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   split; otherwise the column split is used. Row tasks intersecting the basis' unit-triangular top
   `N` rows slice that block into its lower rectangular and diagonal unit-triangular parts. Partials
   use `temp_mat_uninit` (still full-buffer initialized for types that need drop): `lo >= N`
-  native-scalar tasks write via `matmul_with_conj_uninit` (skipping zeroing on x86_64 AVX2/AVX-512),
-  and `lo < N` tasks and non-native scalars zero-initialize only their own partial in parallel
-  instead of serially zeroing the entire partials buffer on the calling thread. On the row split
+  native-scalar tasks write via `matmul_with_conj_uninit` (skipping zeroing on the x86_64
+  AVX2/AVX-512 packed GEMM route, while still raw-zero-filling per task for zero depth, one-row
+  outputs, qualifying row-major one-column outputs, and other targets), and `lo < N` tasks and
+  non-native scalars zero-initialize only their own partial in parallel instead of serially zeroing
+  the entire partials buffer on the calling thread. On the row split
   each task reads only its own rows of `V`, so `V` traffic does not grow with the task count, and
   results differ from the column split by rounding (partial sums across row tasks).
 - The column-pivoted QR updates four columns of the trailing block per pass instead of one (#469).

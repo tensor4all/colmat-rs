@@ -2756,7 +2756,7 @@ mod gate_tests {
 	/// The row split (tensor4all/colmat-rs#40) computes the serial map: both directions, both
 	/// conjugations, column- and row-major operands, the row-major temporary, and extents that do
 	/// not divide evenly among the tasks. `ROW_SPLITS` shows that the route was taken.
-	#[cfg(all(feature = "rayon", feature = "std"))]
+	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
 	fn check_row_split_shape<T: ComplexField<Real = f64>>(
 		m: usize,
 		n: usize,
@@ -2842,7 +2842,7 @@ mod gate_tests {
 	}
 
 	#[test]
-	#[cfg(all(feature = "rayon", feature = "std"))]
+	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
 	fn block_apply_row_split_agrees_with_serial() {
 		crate::team::with_team(4, |mut par| {
 			check_row_split_shape::<f64>(8195, 33, 67, par.reborrow(), |x| x);
@@ -2857,7 +2857,7 @@ mod gate_tests {
 	/// `0..N`, strictly interior `0 < lo < hi < N`, straddling `N`, and `M == N` with empty
 	/// `essentials_bot`) instead of falling back to the column split (tensor4all/colmat-rs#40).
 	#[test]
-	#[cfg(all(feature = "rayon", feature = "std"))]
+	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
 	fn block_apply_row_split_splits_top_triangle_agrees_with_serial() {
 		crate::team::with_team(4, |mut par| {
 			for (m, n, k) in
@@ -2882,7 +2882,7 @@ mod gate_tests {
 	/// - `apply_row_split` agrees with `Par::Seq` when run with 32 or 64 row tasks on a 4-thread
 	///   CI team (exercising both `lo >= n` and `lo < n` with `top_end < n`).
 	#[test]
-	#[cfg(all(feature = "rayon", feature = "std"))]
+	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
 	fn block_apply_row_split_high_task_count_grid() {
 		fn check_direct<T: ComplexField<Real = f64>>(
 			m: usize,
@@ -3020,7 +3020,6 @@ mod gate_tests {
 			}
 		}
 
-		#[cfg(feature = "threadteam")]
 		{
 			use core::time::Duration;
 			use threadteam::{DispatchCosts, HostClass, Pool};
@@ -3200,7 +3199,7 @@ mod gate_tests {
 	/// column-major), and strided views hit the schoolbook fallback — both form `&mut dst[(i, j)]`
 	/// even on `Accum::Replace` and therefore require initialized partials before the product.
 	#[test]
-	#[cfg(all(feature = "rayon", feature = "std"))]
+	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
 	fn block_apply_row_split_non_native_scalar_agrees_with_serial() {
 		use crate::fx128;
 		use crate::traits::math_utils::{abs, sub};
@@ -3237,7 +3236,9 @@ mod gate_tests {
 			);
 		};
 		// Poison the calling thread's reusable panel with 0xFF (quiet NaN bit pattern for f64/fx128)
-		// before each call so any read of uninitialized partial storage surfaces immediately.
+		// before each call so any read of uninitialized partial storage that affects the result
+		// surfaces immediately (note: poisoning does not by itself detect invalid `&mut T`
+		// reference formation that is overwritten without being read).
 		let poison_panel = |bytes: usize| {
 			let req = dyn_stack::StackReq::new_aligned::<u8>(bytes, 64);
 			crate::linalg::matmul::with_thread_panel(req, |mem| {

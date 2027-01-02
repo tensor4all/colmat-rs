@@ -1163,7 +1163,10 @@ pub(crate) fn par_predicted_cost_ns(
 				+ (w.get() - 1) as f64 * per_task_ns
 		},
 		#[cfg(not(feature = "threadteam"))]
-		_ => f64::INFINITY,
+		_ => {
+			let _ = (sections, w);
+			f64::INFINITY
+		},
 	}
 }
 
