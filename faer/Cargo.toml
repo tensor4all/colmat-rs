@@ -67,7 +67,7 @@ nano-gemm = { version = "0.2.2", default-features = false }
 # 0.1.31 clears the upper vector state (`vzeroupper`) at every Rust-to-assembly call boundary
 # (#32), which packed products (including column-major one-column `matmul_uninit_imp`) left dirty
 # on Zen 5 (tensor4all/tenferro-rs#3042).
-t4a-private-gemm-x86 = { version = "0.1.33", default-features = false, optional = true }
+t4a-private-gemm-x86 = { version = "=0.1.30", default-features = false, optional = true }
 
 [features]
 default = [
@@ -136,7 +136,7 @@ par-trace = []
 # LLT trailing update onto the packed 8x6 SYRK kernel on a CPU its gate refuses, or onto the
 # generic product, and count which ran (#281). Off by default; production dispatch is unchanged
 # until a benchmark sets a route.
-bench-internals = ["std", "t4a-private-gemm-x86?/bench-internals"]
+bench-internals = ["std"] # bisect pin: t4a-private-gemm-x86 0.1.30 has no bench-internals feature
 rand = [
   "num-complex/rand",
   "dep:rand",
