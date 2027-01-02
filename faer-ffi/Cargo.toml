@@ -9,7 +9,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 colmat = { version = "0.37.0", path = "../faer" }
 # the team handle owns a pool (tensor4all/faer#333), so the C boundary names threadteam directly
-threadteam = "^0.7.3"
+threadteam = { git = "https://github.com/tensor4all/threadteam-rs", rev = "218dfad62f7d3758676693671eb28cc51f7e215c" }
 pastey = "0.2.1"
 
 [build-dependencies]
