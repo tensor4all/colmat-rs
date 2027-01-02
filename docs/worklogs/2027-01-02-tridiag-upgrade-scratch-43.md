@@ -17,13 +17,21 @@
   than overrunning the stack. `upgrade_householder_factor_scratch` is the same helper the
   bidiagonal SVD uses, so its size follows the padded stride below.
 - **Cap the partial count.** In `upgrade_impl`'s deep branch the number of partials is
-  `n_chunks = min(threads, max(ceil(rows / (2 * n)), 2))` and the section runs at width
-  `n_chunks`. Each partial is `n * n` elements against a `rows * n` input panel, so the
-  cap keeps the partial volume to about half the panel (at most the panel when the floor of
-  two applies at `rows >= 2 * n`) instead of letting `p` partials swamp it. The floor of two
-  preserves the width the gate's `threads > 1` decision already paid for; no gate or
-  threshold was changed. The row partition and the `0..n_chunks` summation order are still
-  fixed by the chosen width, so results remain bitwise repeatable at a fixed team width.
+  `n_chunks = min(threads, max(ceil(rows / (2 * n)), 2))` for blocks of at least 64 columns,
+  and `n_chunks = threads` below 64 columns; the section runs at that width. Each partial is
+  `n * n` elements against a `rows * n` input panel, so the cap keeps the partial volume to
+  about half the panel (at most the panel when the floor of two applies at `rows >= 2 * n`)
+  instead of letting `p` partials swamp it. The floor of two preserves the width the gate's
+  `threads > 1` decision already paid for; the parallelism gate is unchanged. The row
+  partition and the `0..n_chunks` summation order are still fixed by the chosen width, so
+  results remain bitwise repeatable at a fixed team width. The 64-column floor is
+  size-dependent: block widths `n <= 48` (tridiag `dim = 129..1024` at default params, i.e.
+  the deep cells `n = 256, 512, 1024`, and any QR/Hessenberg/bidiagonal-SVD upgrade call
+  whose block is at most 48) keep the pre-cap width again, while `n = 64, 128, 256` (tridiag
+  `dim >= 1025` and `c64 n = 4096` at block 128) are unchanged from `b9e01e0d`. Below 64
+  columns each partial is at most 36 KiB (`c64 n = 48`), so the cap buys little there; at
+  `f64 n = 1024` (block 48, 8T) it had cut the deep width on 12 of 19 blocks on the evo2
+  table and cost about 0.6 % locally.
 - **Pad the partial stride.** `upgrade_partial_stride::<T>(n)` rounds `n * n` elements up to
   an odd number of 64-byte cache lines (or the scalar alignment if larger), preserving
   alignment. For `n = 128`, f64 goes from 128 KiB to 128 KiB + 64 B and c64 from 256 KiB to
@@ -78,6 +86,33 @@
   retry and region width cap, with the host's `gemm_mac` rate and threadteam dispatch row)
   on `evo-w7` for both host classes (`x86_64-avx512` at 4/8/16T and `x86_64-avx2` at
   8/32/60T); the counts match the table in the PR body.
+- **Cap size threshold and the evo2 `f64 n = 1024 8T` cell.** Local paired release probe
+  on `evo` (`shinaoka-EVO-X1Pro`, AMD Ryzen AI 9 HX 470, `nproc` 8, CPUs 4-11, `performance`
+  governor, boost enabled, default features; `tridiag_in_place` with
+  `recommended_block_size`, warmup 2 and 9 launches per process, median of the per-process
+  medians, quiet window load average ~6.5):
+
+  | cell (8T unless noted) | main ms | b9e01e0d ms | head (cap >= 64) ms |
+  | --- | ---: | ---: | ---: |
+  | f64 n=1024 | 11.335 | 11.781 | 11.671 |
+  | f64 n=1024 1T | 53.295 | 53.100 | 52.699 |
+  | f64 n=512 | 2.651 | 2.609 | 2.622 |
+  | f64 n=256 | 0.795 | 0.788 | 0.784 |
+  | c64 n=1024 | 28.313 | 28.347 | 28.330 |
+  | c64 n=512 | 4.915 | 4.981 | 4.959 |
+  | c64 n=256 | 1.183 | 1.209 | 1.193 |
+
+  The regression reproduces locally (`b9e01e0d` +3.9 % on `f64 n = 1024 8T`), but
+  disabling the cap for block `n = 48` recovers only about 0.6 % (to +3.0 % over `main`):
+  the cap is not the main cause of the remaining delta on this host. The remaining ~3 %
+  persists with the cap off and must come from the other P1 changes (padded stride, stack
+  reuse / `MaybeUninit` zero-fill) or their code layout; it is not removable by the cap
+  setting without changing those. The other affected cells (`f64`/`c64` `n = 256, 512`,
+  `c64 n = 1024`) are within noise of `main`/`b9e01e0d`. The `keyaki c64 n = 4096 60T`
+  path uses block `n = 128`, whose cap and padded stride are unchanged, so its `-13 %`
+  result is unaffected by the size threshold.
 - **Not measured here:** the before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows
   over `n = 64..4096` f64/c64 (requested from the bench lead and the primerose worker at the
-  PR head), and upstream `faer` (not measured).
+  PR head), and upstream `faer` (not measured). The local probe was run in a shared slot
+  with intermittent other-worker load; later windows were too noisy to resolve a 3 % delta,
+  so the table is the quiet window above and indicative only.

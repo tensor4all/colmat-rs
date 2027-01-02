@@ -12,10 +12,12 @@ upstream `faer`.
   `tridiag_in_place_scratch` for the recommended block size (a taller `householder`
   falls back to the heap), so the final compact-factor upgrade allocates no partials per
   block. The deep branch of `upgrade_impl` caps its partial count at
-  `min(threads, max(ceil(rows / (2 n)), 2))` and runs its section at that width, keeping
-  the partial volume near half the input panel without dropping below the gate's
-  two-partial width; no threshold changed. Per-chunk partial stride is rounded up to an
-  odd number of 64-byte cache lines (128x128 f64 128 KiB + 64 B, c64 256 KiB + 64 B),
+  `min(threads, max(ceil(rows / (2 n)), 2))` for blocks of at least 64 columns and keeps
+  `threads` below 64 columns, running its section at that width, keeping the partial
+  volume near half the input panel without dropping below the gate's two-partial width;
+  the 64-column threshold changes block widths `n <= 48` only (the large `n = 128` block
+  of the keyaki `c64 n = 4096` cell is unchanged). Per-chunk partial stride is rounded up to
+  an odd number of 64-byte cache lines (128x128 f64 128 KiB + 64 B, c64 256 KiB + 64 B),
   breaking the exact power-of-two set aliasing while keeping partials aligned; the scratch
   query and the tree reduction use the padded stride. The reduction still sums chunks in
   `0..n_chunks` order and is bitwise repeatable at a fixed width; the cap changes the row

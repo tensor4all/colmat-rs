@@ -212,9 +212,9 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 		None,
 	)
 }
-/// Test-only record of the deep branch's partial count for the `m = 464, n = 64` probe in
-/// `gate_tests::upgrade_factor_deep_chunks_are_capped`; the other deep tests use different
-/// shapes, so the value cannot race with them.
+/// Test-only record of the deep branch's partial count for the `m = 464, n = 64` and
+/// `m = 448, n = 48` probes in `gate_tests::upgrade_factor_deep_chunks_are_capped`; the
+/// other deep tests use different shapes, so the value cannot race with them.
 #[cfg(test)]
 static UPGRADE_DEEP_CHUNKS_PROBE: core::sync::atomic::AtomicUsize =
 	core::sync::atomic::AtomicUsize::new(0);
@@ -581,7 +581,7 @@ fn upgrade_impl<T: ComplexField>(
 				};
 				let chunk_stride = upgrade_partial_stride::<T>(n);
 				#[cfg(test)]
-				if n == 64 && rows == 400 {
+				if rows == 400 && (n == 48 || n == 64) {
 					UPGRADE_DEEP_CHUNKS_PROBE.store(
 						n_chunks,
 						core::sync::atomic::Ordering::Relaxed,
@@ -3461,6 +3461,19 @@ mod gate_tests {
 				.load(core::sync::atomic::Ordering::Relaxed),
 			capped,
 			"the deep branch did not cap its partial count"
+		);
+		// Below 64 columns the cap does not apply: `n = 48` keeps the width-8 team.
+		let (m, n) = (448usize, 48usize);
+		let want = upgrade::<f64>(m, n, Par::Seq);
+		let got = exec
+			.team(|team| upgrade::<f64>(m, n, Par::Team(team)))
+			.expect("a team token");
+		close(want.as_ref(), got.as_ref());
+		assert_eq!(
+			super::UPGRADE_DEEP_CHUNKS_PROBE
+				.load(core::sync::atomic::Ordering::Relaxed),
+			team_width,
+			"a block below 64 columns must keep the gate's width"
 		);
 	}
 
