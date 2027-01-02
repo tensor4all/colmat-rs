@@ -1,5 +1,5 @@
 //! Public mixed-precision products, checked as a downstream crate (colmat-rs#293).
-#![cfg(feature = "std")]
+#![cfg(all(feature = "std", feature = "mixed-gemm"))]
 
 use colmat::linalg::matmul::{MixedRealGemmToF64, mixed_matmul};
 use colmat::prelude::{Reborrow, ReborrowMut};

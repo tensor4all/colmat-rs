@@ -883,6 +883,7 @@ pub(crate) unsafe fn gemm_tiled<E: 'static + Copy + Send + Sync>(
 /// # Safety
 ///
 /// As `gemm::gemm_mixed`.
+#[cfg(feature = "mixed-gemm")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn mixed_gemm_tiled<
 	Lhs: 'static + Copy + Send + Sync,

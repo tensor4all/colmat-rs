@@ -11,6 +11,7 @@ use colmat_traits::{ByRef, ComplexField, Conjugate};
 use core::mem::MaybeUninit;
 use dyn_stack::{MemBuffer, MemStack};
 use equator::assert;
+#[cfg(feature = "mixed-gemm")]
 pub use gemm::MixedRealGemmToF64;
 use pulp::Simd;
 use reborrow::*;
@@ -2205,6 +2206,7 @@ pub fn matmul<
 /// let mut dst = Mat::<f64>::zeros(2, 4);
 /// mixed_matmul(&mut dst, Accum::Replace, &lhs, &rhs, 1.0, Par::Seq);
 /// ```
+#[cfg(feature = "mixed-gemm")]
 #[track_caller]
 #[inline]
 pub fn mixed_matmul<

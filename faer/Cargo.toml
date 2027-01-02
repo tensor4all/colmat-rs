@@ -51,7 +51,7 @@ colmat-traits = { path = "../faer-traits", version = "0.26.0", default-features 
 # Published 0.21.0 includes the mixed real GEMM work from #293 and the >= 0.20.4
 # common-crate allocation fix described in #299. Keeping a crates.io version (rather
 # than a Git revision) is required so colmat can be published to crates.io.
-gemm = { package = "t4a-gemm", version = "0.21", default-features = false }
+gemm = { package = "t4a-gemm", version = "=0.20.1", default-features = false }
 nano-gemm = { version = "0.2.2", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
@@ -137,6 +137,8 @@ par-trace = []
 # generic product, and count which ran (#281). Off by default; production dispatch is unchanged
 # until a benchmark sets a route.
 bench-internals = ["std", "t4a-private-gemm-x86?/bench-internals"]
+# Mixed-precision matmul needs t4a-gemm >= 0.21 (gemm_mixed); off when gemm is pinned to 0.20.1.
+mixed-gemm = []
 rand = [
   "num-complex/rand",
   "dep:rand",
@@ -151,7 +153,7 @@ npy = [
 # `examples/sme_route.rs` prints the SME size gate's own verdict (`sme_thresholds`) next to its
 # timing (#180). Keep this dev-dependency on the same published version as `gemm`, so the probe
 # and library share one gate implementation and there is no duplicate common crate.
-gemm-common = { package = "t4a-gemm-common", version = "0.21", default-features = false }
+gemm-common = { package = "t4a-gemm-common", version = "=0.20.4", default-features = false }
 log = { version = "0.4.29", default-features = false, features = ["std"] }
 aligned-vec = "0.6.4"
 amd = "0.2.2"
