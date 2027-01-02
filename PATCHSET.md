@@ -3,6 +3,31 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Tridiag upgrade scratch, capped partials, padded stride (#43 P1)
+
+- **EXPERIMENT (quiet-host keyaki/evo2 acceptance pending)**:
+  P1 of colmat-rs#43, from the quiet-host `keyaki` analysis in the issue (2027-01-02).
+  `tridiag_in_place` scopes `y`/`w`/`z` to the tridiagonal loop and calls
+  `upgrade_householder_factor_with_scratch` with the caller's stack, sized by
+  `tridiag_in_place_scratch` for the recommended block size (a taller `householder`
+  falls back to the heap), so the final compact-factor upgrade allocates no partials per
+  block. The deep branch of `upgrade_impl` caps its partial count at
+  `min(threads, max(ceil(rows / (2 n)), 2))` and runs its section at that width, keeping
+  the partial volume near half the input panel without dropping below the gate's
+  two-partial width; no threshold changed. Per-chunk partial stride is rounded up to an
+  odd number of 64-byte cache lines (128x128 f64 128 KiB + 64 B, c64 256 KiB + 64 B),
+  breaking the exact power-of-two set aliasing while keeping partials aligned; the scratch
+  query and the tree reduction use the padded stride. The reduction still sums chunks in
+  `0..n_chunks` order and is bitwise repeatable at a fixed width; the cap changes the row
+  partition when it binds, so the upgrade is algebraically the same but not bitwise
+  identical to pre-change `main` at a fixed width. Tests: `householder::gate_tests::upgrade_*`
+  (cap probe, padded stride, tree stride), `evd::tridiag::tests::*`, `no_step_alloc`
+  (tridiag zero-allocation check); local release `linalg::evd` 235 passed, ignored
+  `lapack_self_adjoint_evd_parallel` 4 dtypes passed (CHKST residual bound 60), clippy clean.
+  Before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows over `n = 64..4096`
+  f64/c64 are pending from the bench lead and the primerose worker at the PR head.
+  [Record](docs/worklogs/2027-01-02-tridiag-upgrade-scratch-43.md).
+
 ## Region width cap and cached dispatch scan (#513)
 
 - **EXPERIMENT (evo2 acceptance open)**:

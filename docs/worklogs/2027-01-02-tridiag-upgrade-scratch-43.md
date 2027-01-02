@@ -1,0 +1,66 @@
+# Tridiagonal upgrade scratch reuse, capped partials, padded stride (`#43` P1)
+
+## Decisions
+
+- **Scope and source.** P1 of colmat-rs#43, from the quiet-host `keyaki` analysis in the
+  issue (2027-01-02): `tridiag_in_place`'s final compact-factor upgrade allocated a fresh
+  `n_chunks * n * n` partial buffer per block through `upgrade_householder_factor`
+  (`stack: None`), and the deep branch's reduction walked those partials at an exact
+  power-of-two byte stride. P2 (the cost-weighted triangle split) is a separate change and
+  is not in this record.
+- **Reuse the caller's scratch.** `tridiag_in_place` scopes `y`, `w` and `z` to the
+  tridiagonal loop block and then calls `upgrade_householder_factor_with_scratch` with the
+  same `stack`, so the upgrade allocates nothing per block. `tridiag_in_place_scratch` now
+  returns `any_of(tail, upgrade)` where `upgrade` is sized for
+  `recommended_block_size::<T>(dim, dim)` (what the dense callers give `householder`); a
+  caller with a taller `householder` block falls back to the allocating upgrade path rather
+  than overrunning the stack. `upgrade_householder_factor_scratch` is the same helper the
+  bidiagonal SVD uses, so its size follows the padded stride below.
+- **Cap the partial count.** In `upgrade_impl`'s deep branch the number of partials is
+  `n_chunks = min(threads, max(ceil(rows / (2 * n)), 2))` and the section runs at width
+  `n_chunks`. Each partial is `n * n` elements against a `rows * n` input panel, so the
+  cap keeps the partial volume to about half the panel (at most the panel when the floor of
+  two applies at `rows >= 2 * n`) instead of letting `p` partials swamp it. The floor of two
+  preserves the width the gate's `threads > 1` decision already paid for; no gate or
+  threshold was changed. The row partition and the `0..n_chunks` summation order are still
+  fixed by the chosen width, so results remain bitwise repeatable at a fixed team width.
+- **Pad the partial stride.** `upgrade_partial_stride::<T>(n)` rounds `n * n` elements up to
+  an odd number of 64-byte cache lines (or the scalar alignment if larger), preserving
+  alignment. For `n = 128`, f64 goes from 128 KiB to 128 KiB + 64 B and c64 from 256 KiB to
+  256 KiB + 64 B. The odd line count keeps the chunks spread over L1/L2 sets instead of
+  aliasing one set at the old power-of-two stride. A fixed one-line-plus-rounding pad was
+  chosen over a single odd element (which misaligns the partial starts) and over a
+  conditional pad only for power-of-two blocks (a uniform rule is simpler and harmless on
+  the others). `upgrade_householder_factor_scratch` reserves the padded stride per thread,
+  and `reduce_strict_upper_tree` takes the stride as an argument so its in-place rounds
+  skip the padding.
+- **Rejected:** keeping `n_chunks = threads` and reducing the partials in waves to keep the
+  old row partition bit for bit. It would preserve pre-change rounding exactly, but adds
+  `ceil(threads / cap)` serialized section pairs and still leaves the row split at width
+  `cap`; the approved P1 is the direct cap, and the eigenvalue results stay algebraically
+  the same (see below).
+
+## Verification conclusions and constraints
+
+- Local release checks on `evo-w7` (12-core shared slot, `rustc 1.96.0`, `OMP_NUM_THREADS=4`,
+  `CARGO_BUILD_JOBS=4`):
+  - `cargo test -p colmat --release --lib linalg::evd`: 235 passed, 0 failed, 64 ignored.
+  - `cargo test -p colmat --release --lib householder::gate_tests::upgrade`: all 6 passed,
+    including the new cap probe and the padded-stride / tree-stride tests.
+  - `cargo test -p colmat --release --lib lapack_self_adjoint_evd_parallel -- --ignored`:
+    4 dtypes passed (54 calls each, 0 diagnostics; the CHKST `AV-VD` residual ratio bound 60
+    is checked in each case).
+  - `cargo test -p colmat --release --test no_step_alloc`: passed, including the new
+    `tridiag_in_place` zero-allocation check (fails on `main` where the upgrade allocates).
+  - `cargo clippy -p colmat --all-targets -- -D warnings`: clean.
+  - `cargo fmt --check` reports pre-existing workspace differences on `main` (stable rustfmt
+    ignores the repository's unstable `rustfmt.toml` options); no formatting change is
+    included here.
+- The upgrade is algebraically the same, but the cap changes the row partition when it binds
+  (for example `c64 n = 4096`: 60 partials become 15 at 60T), so the last bits of the factor
+  can differ from pre-change `main`; the residuals and the pinned-width bitwise repeatability
+  tests pass. The change also reaches the other `upgrade_householder_factor` callers (QR,
+  Hessenberg, bidiagonal SVD) through the shared deep branch and scratch query.
+- **Not measured here:** the before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows
+  over `n = 64..4096` f64/c64 (requested from the bench lead and the primerose worker at the
+  PR head), and upstream `faer` (not measured).

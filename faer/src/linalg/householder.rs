@@ -238,7 +238,7 @@ pub(crate) fn upgrade_partial_stride<T: ComplexField>(n: usize) -> usize {
 	);
 	let line_elems = (Ord::max(align, 64) / size).max(1);
 	let lines = (n * n).div_ceil(line_elems);
-	let lines = if lines % 2 == 0 { lines + 1 } else { lines };
+	let lines = if lines.is_multiple_of(2) { lines + 1 } else { lines };
 	lines * line_elems
 }
 /// workspace [`upgrade_householder_factor_with_scratch`] draws from the caller's stack for a
