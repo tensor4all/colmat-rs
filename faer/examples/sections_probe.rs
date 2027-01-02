@@ -20,11 +20,11 @@
 //! - `trsm32`: one section; `L X = B` with `L` 32x32 and 48 right hand sides, each participant
 //!   solves its own `48 / T` columns with colmat's sequential solve (copying them in first);
 //! - `lib_trsm`: colmat's own `solve_lower_triangular_in_place` on the team, `--lib-n` square with
-//!   64 right hand sides, a tenth of the launches. Colmat picks
-//!   the sections and their widths; the `routes` line prints them as `width:count`. At the default
-//!   size one of its 15 sections is full width at 12 and at 16 threads on the `x86_64-avx512` row
-//!   and the others are 10 wide or less (flat in both builds), so expect a small difference here.
-//!   Below 320 no section reaches 12 participants.
+//!   64 right hand sides, a tenth of the launches. Colmat picks the sections and their widths; the
+//!   `routes` line prints them as `width:count`. On the `x86_64-avx512` row the default size opens
+//!   15 sections, one of them full width at 12 and at 16 threads and the others 10 wide or less
+//!   (flat in both builds). `--lib-n 256` opens none of 12 or more: a control on which the two
+//!   builds should agree.
 //!
 //! The dot and the 32x32 solve force their section: colmat runs both sequentially at these sizes,
 //! so through the library they would time no section at all.
