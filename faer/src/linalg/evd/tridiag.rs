@@ -30,12 +30,20 @@ pub fn tridiag_in_place_scratch<T: ComplexField>(
 	par: ParShape,
 	params: Spec<TridiagParams, T>,
 ) -> StackReq {
-	_ = par;
 	_ = params;
-	StackReq::all_of(&[
+	// `y`, `w` and `z` are scoped to the tridiagonal loop and the compact-factor upgrade runs
+	// after it, so the two share the stack. The upgrade scratch covers the recommended block
+	// size (`householder`'s row count in the callers); a taller `householder` falls back to the
+	// upgrade's allocating path.
+	let tail = StackReq::all_of(&[
 		temp_mat_scratch::<T>(dim, 1).array(2),
 		temp_mat_scratch::<T>(dim, par.degree()),
-	])
+	]);
+	let upgrade = householder::upgrade_householder_factor_scratch::<T>(
+		linalg::qr::no_pivoting::factor::recommended_block_size::<T>(dim, dim),
+		par.degree(),
+	);
+	StackReq::any_of(&[tail, upgrade])
 }
 #[allow(clippy::too_many_arguments)] // faer kernel shape, kept flat to match upstream
 fn tridiag_fused_op_simd<T: ComplexField>(
@@ -443,13 +451,14 @@ pub fn tridiag_in_place<T: ComplexField>(
 	if n == 0 {
 		return;
 	}
-	alloca!('stack: {
-		let mut y = unsafe { col![uninit::<T>, n] };
-		let mut w = unsafe { col![uninit::<T>, n] };
-		let mut z = unsafe { mat![uninit::<T>, n, par.degree()] };
-	});
 	{
 		let mut H = H.rb_mut().row_mut(0);
+		// scope `y`, `w` and `z` to the tridiagonal loop so the upgrade below reuses the stack
+		alloca!('stack: {
+			let mut y = unsafe { col![uninit::<T>, n] };
+			let mut w = unsafe { col![uninit::<T>, n] };
+			let mut z = unsafe { mat![uninit::<T>, n, par.degree()] };
+		});
 		for k in 0..n {
 			let (_, A01, A10, A11) = A.rb_mut().split_at_mut(k, k);
 			let (_, _) = A01.split_first_col().unwrap();
@@ -793,6 +802,11 @@ pub fn tridiag_in_place<T: ComplexField>(
 		}
 	}
 	if n > 0 {
+		let dim = n;
+		let upgrade_block_limit =
+			linalg::qr::no_pivoting::factor::recommended_block_size::<T>(
+				dim, dim,
+			);
 		let n = n - 1;
 		let A = A.rb().submatrix(1, 0, n, n);
 		let mut H = H.rb_mut().subcols_mut(0, n);
@@ -803,13 +817,24 @@ pub fn tridiag_in_place<T: ComplexField>(
 			for k in 0..b {
 				H[(k, k)] = H[(0, k)].copy();
 			}
-			householder::upgrade_householder_factor(
-				H.rb_mut(),
-				A.submatrix(j, j, n - j, b),
-				b,
-				1,
-				par.reborrow(),
-			);
+			if b <= upgrade_block_limit {
+				householder::upgrade_householder_factor_with_scratch(
+					H.rb_mut(),
+					A.submatrix(j, j, n - j, b),
+					b,
+					1,
+					par.reborrow(),
+					stack,
+				);
+			} else {
+				householder::upgrade_householder_factor(
+					H.rb_mut(),
+					A.submatrix(j, j, n - j, b),
+					b,
+					1,
+					par.reborrow(),
+				);
+			}
 			j += b;
 		}
 	}

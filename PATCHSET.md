@@ -3,6 +3,42 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Tridiag upgrade scratch, capped partials, padded stride (#43 P1)
+
+- **EXPERIMENT (b9e01e0d measured; quiet-host keyaki/evo2 rows at final head d948f383 pending)**:
+  P1 of colmat-rs#43, from the quiet-host `keyaki` analysis in the issue (2027-01-02).
+  `tridiag_in_place` scopes `y`/`w`/`z` to the tridiagonal loop and calls
+  `upgrade_householder_factor_with_scratch` with the caller's stack, sized by
+  `tridiag_in_place_scratch` for the recommended block size (a taller `householder`
+  falls back to the heap), so the final compact-factor upgrade allocates no partials per
+  block. The deep branch of `upgrade_impl` caps its partial count at
+  `n_chunks = min(threads, max(ceil(rows / (2 * n)), 2))` for `n >= 64` and keeps
+  `n_chunks = threads` for `n < 64`, running its section at that width, keeping the partial
+  volume near half the input panel without dropping below the gate's two-partial width;
+  the 64-column threshold changes block widths `n <= 48` only (the large `n = 128` block
+  of the keyaki `c64 n = 4096` cell is unchanged). Per-chunk partial stride is rounded up to
+  an odd number of 64-byte cache lines (128x128 f64 128 KiB + 64 B, c64 256 KiB + 64 B),
+  breaking the exact power-of-two set aliasing while keeping partials aligned; the scratch
+  query and the tree reduction use the padded stride. The reduction still sums chunks in
+  `0..n_chunks` order and is bitwise repeatable at a fixed width; the cap changes the row
+  partition when it binds, so the upgrade is algebraically the same but not bitwise
+  identical to pre-change `main` at a fixed width. Tests: `householder::gate_tests::upgrade_*`
+  (cap probe, padded stride, tree stride), `evd::tridiag::tests::*`, `no_step_alloc`
+  (tridiag zero-allocation check); local release `linalg::evd` 235 passed, ignored
+  `lapack_self_adjoint_evd_parallel` 4 dtypes passed (CHKST residual bound 60), clippy clean.
+  Local release probe on `evo` at final head 61ccf026: `f64 n = 1024 8T` 11.335 ms main,
+  11.781 ms b9e01e0d, 11.671 ms 61ccf026 (the cap's cost is gone; more cap tuning at
+  `n = 1024` has almost nothing left to recover; the remaining +3 % vs main at this cell has
+  cause not yet isolated, and the reviewer's upgrade-only timing matches main).
+  Owner's 2027-01-02 16:15 JST message (raw rows): at `b9e01e0d`, `keyaki`
+  `c64 n = 4096` at 60T moved 1778 -> 1542 ms (-13 %), and no cell of the 126 is more than
+  3 % slower; the `evo2` repeat at `b9e01e0d` found three of the four doubtful cells fine,
+  with `f64 n = 1024` at 8T moving 12.44 -> 12.96 ms (+4.2 %, all 7 launches). Only the
+  before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows over `n = 64..4096` f64/c64
+  at the new head `d948f383` (code identical to `61ccf026`) are pending from the bench lead
+  and the primerose worker.
+  [Record](docs/worklogs/2027-01-02-tridiag-upgrade-scratch-43.md).
+
 ## Region width cap and cached dispatch scan (#513)
 
 - **EXPERIMENT (evo2 acceptance open)**:

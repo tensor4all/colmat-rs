@@ -212,14 +212,49 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 		None,
 	)
 }
+/// Test-only record of the deep branch's partial count for the `m = 464, n = 64` and
+/// `m = 448, n = 48` probes in `gate_tests::upgrade_factor_deep_chunks_are_capped`; the
+/// other deep tests use different shapes, so the value cannot race with them.
+#[cfg(test)]
+static UPGRADE_DEEP_CHUNKS_PROBE: core::sync::atomic::AtomicUsize =
+	core::sync::atomic::AtomicUsize::new(0);
+/// Elements per partial chunk in the deep branch of [`upgrade_householder_factor`].
+///
+/// Each partial is an `n x n` column-major block. Its unpadded stride `n * n` is an exact
+/// power of two in bytes for the common blocks (`128 x 128` f64 is 128 KiB, c64 256 KiB), so
+/// the reduction reads the same `(row, col)` entry of every chunk at addresses spaced by that
+/// power of two and all chunks alias one L1/L2 set. Rounding the stride up to an odd number of
+/// 64-byte cache lines keeps each partial aligned, adds at most one line plus alignment
+/// padding, and spreads consecutive chunks over the sets (colmat-rs#43 P1).
+pub(crate) fn upgrade_partial_stride<T: ComplexField>(n: usize) -> usize {
+	let size = core::mem::size_of::<T>();
+	if size == 0 {
+		return 0;
+	}
+	let align = crate::mat::matown::align_for(
+		size,
+		core::mem::align_of::<T>(),
+		core::mem::needs_drop::<T>(),
+	);
+	let line_elems = (Ord::max(align, 64) / size).max(1);
+	let lines = (n * n).div_ceil(line_elems);
+	let lines = if lines.is_multiple_of(2) { lines + 1 } else { lines };
+	lines * line_elems
+}
 /// workspace [`upgrade_householder_factor_with_scratch`] draws from the caller's stack for a
-/// factor of `block_size` columns on a team of up to `threads` threads: one `block_size x
-/// block_size` partial per thread
+/// factor of `block_size` columns on a team of up to `threads` threads: one padded
+/// `block_size x block_size` partial per thread
 pub(crate) fn upgrade_householder_factor_scratch<T: ComplexField>(
 	block_size: usize,
 	threads: usize,
 ) -> StackReq {
-	temp_mat_scratch::<T>(block_size * block_size, threads)
+	let stride = upgrade_partial_stride::<T>(block_size);
+	let align = crate::mat::matown::align_for(
+		core::mem::size_of::<T>(),
+		core::mem::align_of::<T>(),
+		core::mem::needs_drop::<T>(),
+	);
+	StackReq::new_aligned::<T>(stride * threads, align)
 }
 /// [`upgrade_householder_factor`] for a factor that is a single block (`block_size` equal to
 /// its size): the per-thread partials of the threaded `V^H V` reduction come from `stack`
@@ -242,6 +277,66 @@ pub(crate) fn upgrade_householder_factor_with_scratch<T: ComplexField>(
 		Some(stack),
 	)
 }
+/// Storage for the deep branch's per-chunk partials: each chunk's `n * n` prefix is
+/// initialized as `T` and is the only part ever exposed as a typed slice; the stride padding
+/// stays `MaybeUninit`. The owner of the storage (`heap` or the stack buffer) is borrowed for
+/// the lifetime of this value, so the borrow checker keeps it alive until after the partials
+/// are last used, and `Drop` drops the initialized elements for scalars with drop glue.
+#[cfg(feature = "rayon")]
+struct InitializedPartials<'a, T> {
+	storage: &'a mut [core::mem::MaybeUninit<T>],
+	chunk_stride: usize,
+	n2: usize,
+	n_chunks: usize,
+}
+#[cfg(feature = "rayon")]
+impl<'a, T: ComplexField> InitializedPartials<'a, T> {
+	fn new(
+		storage: &'a mut [core::mem::MaybeUninit<T>],
+		n_chunks: usize,
+		chunk_stride: usize,
+		n2: usize,
+	) -> Self {
+		for index in 0..n_chunks {
+			let chunk = &mut storage
+				[index * chunk_stride..index * chunk_stride + n2];
+			for slot in chunk {
+				slot.write(T::zero());
+			}
+		}
+		Self {
+			storage,
+			chunk_stride,
+			n2,
+			n_chunks,
+		}
+	}
+	fn storage_mut(&mut self) -> &mut [core::mem::MaybeUninit<T>] {
+		self.storage
+	}
+}
+#[cfg(feature = "rayon")]
+impl<T> Drop for InitializedPartials<'_, T> {
+	fn drop(&mut self) {
+		if core::mem::needs_drop::<T>() {
+			for index in 0..self.n_chunks {
+				// SAFETY: each chunk's `n * n` prefix was initialized in `new` and is no
+				// longer borrowed; the padding was never initialized as `T`.
+				unsafe {
+					core::ptr::drop_in_place(
+						core::ptr::slice_from_raw_parts_mut(
+							self.storage
+								.as_mut_ptr()
+								.add(index * self.chunk_stride)
+								as *mut T,
+							self.n2,
+						),
+					);
+				}
+			}
+		}
+	}
+}
 /// In-place binary-tree reduction of `n_chunks` column-major `n x n` partial
 /// matrices into `householder_factor`'s strict upper triangle (`O(n^2 * log p)`
 /// parallel depth). Used when `threads` exceeds the `n * (n - 1) / 2` entries
@@ -249,26 +344,42 @@ pub(crate) fn upgrade_householder_factor_with_scratch<T: ComplexField>(
 #[cfg(feature = "rayon")]
 fn reduce_strict_upper_tree<T: ComplexField>(
 	mut householder_factor: MatMut<'_, T>,
-	partials: &mut [T],
+	partials: &mut [core::mem::MaybeUninit<T>],
 	n: usize,
 	n_chunks: usize,
+	chunk_stride: usize,
 	mut par: Par,
 ) {
 	use rayon::prelude::*;
-	let stride = n * n;
+	let n2 = n * n;
 	let mut active = n_chunks;
 	while active > 1 {
 		let half = active.div_ceil(2);
 		let pairs = active - half;
-		let (left_buf, right_buf) =
-			partials[..active * stride].split_at_mut(half * stride);
+		let (left_buf, right_buf) = partials[..active * chunk_stride]
+			.split_at_mut(half * chunk_stride);
 		crate::utils::thread::for_each(
 			par.reborrow(),
 			pairs,
-			left_buf[..pairs * stride]
-				.par_chunks_mut(stride)
-				.zip_eq(right_buf.par_chunks(stride)),
+			left_buf[..pairs * chunk_stride]
+				.par_chunks_mut(chunk_stride)
+				.zip_eq(right_buf.par_chunks(chunk_stride)),
 			|(dst_part, src_part)| {
+				// SAFETY: each chunk's `n * n` prefix was initialized before the
+				// reduction and the chunks are disjoint; the padding is never exposed
+				// as `T`.
+				let dst_part = unsafe {
+					core::slice::from_raw_parts_mut(
+						dst_part.as_mut_ptr() as *mut T,
+						n2,
+					)
+				};
+				let src_part = unsafe {
+					core::slice::from_raw_parts(
+						src_part.as_ptr() as *const T,
+						n2,
+					)
+				};
 				for col in 1..n {
 					let base = col * n;
 					for row in 0..col {
@@ -279,7 +390,10 @@ fn reduce_strict_upper_tree<T: ComplexField>(
 		);
 		active = half;
 	}
-	let root = &partials[..stride];
+	// SAFETY: chunk 0's `n * n` prefix was initialized before the reduction.
+	let root = unsafe {
+		core::slice::from_raw_parts(partials.as_ptr() as *const T, n2)
+	};
 	for col in 1..n {
 		let base = col * n;
 		for row in 0..col {
@@ -451,46 +565,89 @@ fn upgrade_impl<T: ComplexField>(
 			#[cfg(feature = "rayon")]
 			{
 				use rayon::prelude::*;
-				// exactly `threads` balanced row ranges (at least four rows each), so the split runs
-				// at the width the gate chose
-				let n_chunks = threads;
-				let mut heap;
-				let partials: &mut [T] = match stack {
-					Some(stack) if n_chunks * n * n > 0 => {
-						// SAFETY: every partial is written whole (`Accum::Replace`) before it is
-						// read below
-						let (mut buf, _) = unsafe {
-							temp_mat_uninit::<T, _, _>(n * n, n_chunks, stack)
-						};
-						let buf = buf.as_mat_mut();
-						// SAFETY: the stack's column-major `n^2 x n_chunks` block is contiguous
-						unsafe {
-							core::slice::from_raw_parts_mut(
-								buf.as_ptr_mut(),
-								n_chunks * n * n,
-							)
-						}
+				// Cap the number of partials so their volume (`n_chunks * n * n`) does not
+				// swamp the input panel (`rows * n`): `ceil(rows / (2 n))` keeps the partials
+				// near half the panel (at most the panel when the floor of two applies at
+				// `rows >= 2 n`), with a floor of two so the deep branch keeps the width its
+				// gate asked for (and never more than `threads`). The cap is only for blocks of
+				// at least 64 columns: below that each partial is at most 36 KiB (c64 n = 48)
+				// and keeping the gate's full width measured better on Zen 5 (`tridiag` f64
+				// n = 1024 at 8T, block 48), while the cap still removes the 60-way partial
+				// volume on the large blocks (`c64 n = 4096` at 60T, block 128).
+				let n_chunks = if n >= 64 {
+					Ord::min(threads, rows.div_ceil(2 * n).max(2))
+				} else {
+					threads
+				};
+				let chunk_stride = upgrade_partial_stride::<T>(n);
+				#[cfg(test)]
+				if rows == 400 && (n == 48 || n == 64) {
+					UPGRADE_DEEP_CHUNKS_PROBE.store(
+						n_chunks,
+						core::sync::atomic::Ordering::Relaxed,
+					);
+				}
+				let n2 = n * n;
+				let mut heap: alloc::vec::Vec<core::mem::MaybeUninit<T>>;
+				let storage: &mut [core::mem::MaybeUninit<T>] = match stack {
+					Some(stack) if n_chunks * chunk_stride > 0 => {
+						let align = crate::mat::matown::align_for(
+							core::mem::size_of::<T>(),
+							core::mem::align_of::<T>(),
+							core::mem::needs_drop::<T>(),
+						);
+						let (buf, _) = stack.make_aligned_uninit::<T>(
+							n_chunks * chunk_stride,
+							align,
+						);
+						buf
 					},
 					_ => {
-						heap = alloc::vec![T::zero(); n_chunks * n * n];
+						heap = alloc::vec::Vec::with_capacity(
+							n_chunks * chunk_stride,
+						);
+						heap.resize_with(
+							n_chunks * chunk_stride,
+							core::mem::MaybeUninit::uninit,
+						);
 						&mut heap
 					},
 				};
+				// Initializes each chunk's `n * n` prefix and borrows the owner (`heap`
+				// or the stack buffer) for as long as the partials are used.
+				let mut partials = InitializedPartials::new(
+					storage,
+					n_chunks,
+					chunk_stride,
+					n2,
+				);
 				let source = basis_bot;
 				crate::utils::thread::with_width(
 					par,
-					threads,
+					n_chunks,
 					|mut par| {
+						let storage = partials.storage_mut();
 						crate::utils::thread::for_each(
 							par.reborrow(),
 							n_chunks,
-							partials.par_chunks_mut(n * n).enumerate(),
+							storage
+								.par_chunks_mut(chunk_stride)
+								.enumerate(),
 							|(index, part)| {
 								let (lo, len) =
 									crate::utils::thread::par_split_indices(
 										rows, index, n_chunks,
 									);
 								let hi = lo + len;
+								// SAFETY: `part[..n2]` is the initialized `n * n` prefix of
+								// this chunk; the stride padding is not exposed.
+								let part = &mut part[..n2];
+								let part = unsafe {
+									core::slice::from_raw_parts_mut(
+										part.as_mut_ptr() as *mut T,
+										n2,
+									)
+								};
 								let mut part =
 									MatMut::from_column_major_slice_mut(
 										part, n, n,
@@ -509,27 +666,27 @@ fn upgrade_impl<T: ComplexField>(
 						);
 						// Reduce the per-chunk partials in parallel over the strict upper
 						// triangle (`upper_len = n * (n - 1) / 2` entries):
-						// - When `upper_len >= threads`, partition `0..upper_len` evenly across
-						//   all `threads` in one parallel section (`O(n^2)` work per thread,
-						//   balanced across the triangular shape and active even when `n < threads`),
+						// - When `upper_len >= n_chunks`, partition `0..upper_len` evenly across
+						//   all `n_chunks` in one parallel section (`O(n^2)` work per thread,
+						//   balanced across the triangular shape and active even when `n < n_chunks`),
 						//   summing chunks in `0..n_chunks` order so the result is bitwise the same.
-						// - When `upper_len < threads`, run an in-place binary-tree reduction over
+						// - When `upper_len < n_chunks`, run an in-place binary-tree reduction over
 						//   the `n_chunks` partials (`O(n^2 * log p)` tail) and add the root.
 						let upper_len = n * n.saturating_sub(1) / 2;
-						if upper_len >= threads {
-							let parts: &[T] = &partials[..];
+						if upper_len >= n_chunks {
+							let parts: &[core::mem::MaybeUninit<T>] = storage;
 							let factor = householder_factor
 								.rb_mut()
 								.submatrix_mut(0, 0, n, n);
 							let factor_ref = factor.rb();
 							crate::utils::thread::for_each(
 								par,
-								threads,
-								(0..threads).into_par_iter(),
+								n_chunks,
+								(0..n_chunks).into_par_iter(),
 								|tid| {
 									let (lo, len) =
 										crate::utils::thread::par_split_indices(
-											upper_len, tid, threads,
+											upper_len, tid, n_chunks,
 										);
 									if len == 0 {
 										return;
@@ -549,7 +706,7 @@ fn upgrade_impl<T: ComplexField>(
 									while rem > 0 {
 										let take = rem.min(col - row);
 										// SAFETY: the linear ranges `[lo, lo + len)` partition
-										// `0..upper_len` disjointly across `tid in 0..threads`,
+										// `0..upper_len` disjointly across `tid in 0..n_chunks`,
 										// so each `(row..row + take, col)` sub-column is disjoint.
 										let mut dst = unsafe {
 											factor_ref
@@ -558,10 +715,17 @@ fn upgrade_impl<T: ComplexField>(
 												.const_cast()
 										};
 										for index in 0..n_chunks {
-											let base =
-												index * n * n + col * n + row;
-											let src =
-												&parts[base..base + take];
+											let base = index * chunk_stride
+												+ col * n + row;
+											// SAFETY: `base..base + take` lies in chunk
+											// `index`'s initialized `n * n` prefix.
+											let src = unsafe {
+												core::slice::from_raw_parts(
+													parts.as_ptr().add(base)
+														as *const T,
+													take,
+												)
+											};
 											for r in 0..take {
 												dst[r] += &src[r];
 											}
@@ -575,9 +739,10 @@ fn upgrade_impl<T: ComplexField>(
 						} else if upper_len > 0 {
 							reduce_strict_upper_tree(
 								householder_factor.rb_mut(),
-								partials,
+								storage,
 								n,
 								n_chunks,
+								chunk_stride,
 								par,
 							);
 						}
@@ -3017,47 +3182,63 @@ mod gate_tests {
 			);
 			close(want_c64.as_ref(), c1.as_ref());
 
-			// Exercise `reduce_strict_upper_tree` directly on odd (7) and even (8) chunks.
+			// Exercise `reduce_strict_upper_tree` directly on odd (7) and even (8) chunks,
+			// with both a contiguous and a padded per-chunk stride.
 			for n_chunks in [7usize, 8] {
-				let k = 6usize;
-				let mut partials =
-					alloc::vec![0.0f64; n_chunks * k * k];
-				for c in 0..n_chunks {
-					for col in 0..k {
-						for row in 0..k {
-							partials[c * k * k + col * k + row] =
-								((c * 13 + col * 5 + row * 3) % 19) as f64
-									- 9.0;
+				for stride in [6usize * 6, 6usize * 6 + 3] {
+					let k = 6usize;
+					let mut partials: alloc::vec::Vec<
+						core::mem::MaybeUninit<f64>,
+					> = alloc::vec::Vec::with_capacity(n_chunks * stride);
+					partials.resize_with(
+						n_chunks * stride,
+						core::mem::MaybeUninit::uninit,
+					);
+					for c in 0..n_chunks {
+						for col in 0..k {
+							for row in 0..k {
+								partials[c * stride + col * k + row].write(
+									((c * 13 + col * 5 + row * 3) % 19) as f64
+										- 9.0,
+								);
+							}
 						}
 					}
-				}
-				let init = Mat::<f64>::from_fn(k, k, |i, j| {
-					if i == j {
-						2.0 + i as f64
-					} else if i < j {
-						(i + 2 * j) as f64 * 0.5
-					} else {
-						-99.0
-					}
-				});
-				let mut want = init.clone();
-				for c in 0..n_chunks {
-					for col in 1..k {
-						for row in 0..col {
-							want[(row, col)] +=
-								partials[c * k * k + col * k + row];
+					let init = Mat::<f64>::from_fn(k, k, |i, j| {
+						if i == j {
+							2.0 + i as f64
+						} else if i < j {
+							(i + 2 * j) as f64 * 0.5
+						} else {
+							-99.0
+						}
+					});
+					let mut want = init.clone();
+					for c in 0..n_chunks {
+						for col in 1..k {
+							for row in 0..col {
+								// SAFETY: every `k * k` chunk prefix was written above.
+								want[(row, col)] += unsafe {
+									partials[c * stride + col * k + row]
+										.assume_init()
+								};
+							}
 						}
 					}
+					let mut got = init.clone();
+					super::reduce_strict_upper_tree(
+						got.as_mut(),
+						&mut partials,
+						k,
+						n_chunks,
+						stride,
+						par.reborrow(),
+					);
+					assert_eq!(
+						got, want,
+						"tree mismatch for n_chunks={n_chunks}, stride={stride}"
+					);
 				}
-				let mut got = init.clone();
-				super::reduce_strict_upper_tree(
-					got.as_mut(),
-					&mut partials,
-					k,
-					n_chunks,
-					par.reborrow(),
-				);
-				assert_eq!(got, want, "tree mismatch for n_chunks={n_chunks}");
 			}
 		});
 	}
@@ -3198,6 +3379,102 @@ mod gate_tests {
 				assert_eq!(bits(&got), bits(&tree(width)), "width {width}");
 			}
 		}
+	}
+
+	/// The partial stride of the deep upgrade branch breaks an exact power-of-two chunk
+	/// stride while keeping every partial aligned (colmat-rs#43 P1).
+	#[test]
+	fn upgrade_partial_stride_breaks_power_of_two_aliasing() {
+		fn check<T: ComplexField>() {
+			let size = core::mem::size_of::<T>();
+			let align = crate::mat::matown::align_for(
+				size,
+				core::mem::align_of::<T>(),
+				core::mem::needs_drop::<T>(),
+			);
+			for n in [9usize, 10, 16, 32, 64, 128, 129] {
+				let stride = super::upgrade_partial_stride::<T>(n);
+				core::assert!(stride >= n * n, "n={n}: stride {stride}");
+				assert_eq!(stride * size % 64, 0, "n={n}: not cache-line aligned");
+				assert_eq!(
+					stride * size % align,
+					0,
+					"n={n}: not scalar aligned"
+				);
+				assert_eq!(
+					(stride * size / 64) % 2,
+					1,
+					"n={n}: chunk stride is an even number of cache lines"
+				);
+				assert_eq!(
+					crate::linalg::padded_col_stride::<T>(stride),
+					stride,
+					"n={n}: temp_mat_uninit would add its own padding"
+				);
+			}
+			let stride = super::upgrade_partial_stride::<T>(128);
+			core::assert!(
+				!stride
+					.saturating_mul(size)
+					.is_power_of_two(),
+				"128 x 128 stride is still a power of two"
+			);
+		}
+		check::<f64>();
+		check::<f32>();
+		check::<c64>();
+		check::<c32>();
+	}
+
+	/// The deep branch caps the partial count at `ceil(rows / (2 n))` (with a floor of two)
+	/// for blocks of at least 64 columns so the partials do not swamp the input panel; with a
+	/// width-8 team, `m = 464, n = 64` caps `n_chunks` at 4 (colmat-rs#43 P1).
+	#[cfg(feature = "threadteam")]
+	#[test]
+	fn upgrade_factor_deep_chunks_are_capped() {
+		use core::time::Duration;
+		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
+		let _gate = crate::utils::team::team_turn();
+		let (m, n, team_width) = (464usize, 64usize, 8usize);
+		let rows = m - n;
+		let want = upgrade::<f64>(m, n, Par::Seq);
+		let d = Duration::from_nanos(1);
+		let costs = DispatchCosts::for_class(threadteam::HostClass::Generic)
+			.with(DispatchKind::Team, WidthCosts::new([d, d, d]));
+		let team = Pool::builder()
+			.threads(team_width)
+			.acquire_timeout(std::time::Duration::from_secs(30))
+			.dispatch_costs(costs)
+			.build()
+			.unwrap()
+			.into_team(team_width)
+			.expect("an idle pool");
+		let mut exec = team.exec(team_width);
+		let got = exec
+			.team(|team| upgrade::<f64>(m, n, Par::Team(team)))
+			.expect("a team token");
+		close(want.as_ref(), got.as_ref());
+		let capped = rows.div_ceil(2 * n).max(2);
+		assert_eq!(capped, 4);
+		assert_eq!(
+			super::UPGRADE_DEEP_CHUNKS_PROBE
+				.load(core::sync::atomic::Ordering::Relaxed),
+			capped,
+			"the deep branch did not cap its partial count"
+		);
+		// Below 64 columns the cap does not apply: `n = 48` keeps the width-8 team.
+		let (m, n) = (448usize, 48usize);
+		let want = upgrade::<f64>(m, n, Par::Seq);
+		let got = exec
+			.team(|team| upgrade::<f64>(m, n, Par::Team(team)))
+			.expect("a team token");
+		close(want.as_ref(), got.as_ref());
+		assert_eq!(
+			super::UPGRADE_DEEP_CHUNKS_PROBE
+				.load(core::sync::atomic::Ordering::Relaxed),
+			team_width,
+			"a block below 64 columns must keep the gate's width"
+		);
 	}
 
 	/// Issue #497: a team one wider than `max_region_width`, whose dispatch row is expensive

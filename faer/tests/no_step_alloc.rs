@@ -391,6 +391,50 @@ fn parallel_regions_allocate_nothing() {
 					"tridiagonal EVD, width {width}: no parallel region"
 				);
 				assert_eq!(allocs, 0, "tridiagonal EVD, width {width}");
+
+				// The tridiagonal reduction's compact-factor upgrade draws its partials
+				// from the caller's scratch instead of allocating per block
+				// (colmat-rs#43 P1).
+				use colmat::linalg::evd::tridiag;
+				// c64 (not f64) at n = 256 so the upgrade's deep branch is reached on
+				// AVX2 hosts too (colmat-rs#43 P1)
+				let n = 256;
+				let block = colmat::linalg::qr::no_pivoting::factor::recommended_block_size::<
+					colmat::c64,
+				>(n, n);
+				let re = sample(n, n, 43);
+				let im = sample(n, n, 44);
+				let z = Mat::<colmat::c64>::from_fn(n, n, |i, j| {
+					colmat::c64::new(re[(i, j)], im[(i, j)])
+				});
+				let a0 = &z + z.adjoint();
+				let mut a = a0.clone();
+				let mut h = Mat::<colmat::c64>::zeros(block, n - 1);
+				let mut mem = MemBuffer::new(
+					tridiag::tridiag_in_place_scratch::<colmat::c64>(
+						n,
+						par.shape(),
+						Default::default(),
+					),
+				);
+				let (allocs, parallel) = counted(|| {
+					a.copy_from(&a0);
+					tridiag::tridiag_in_place(
+						a.as_mut(),
+						h.as_mut(),
+						par.reborrow(),
+						MemStack::new(&mut mem),
+						Default::default(),
+					);
+				});
+				assert!(
+					parallel > 0,
+					"tridiagonalization, width {width}: no parallel region"
+				);
+				assert_eq!(
+					allocs, 0,
+					"tridiagonalization, width {width}: upgrade allocated"
+				);
 			}
 
 			// full pivoting LU: the per-step pivot search (`for_each` over column blocks)
