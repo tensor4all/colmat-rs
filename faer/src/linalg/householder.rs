@@ -212,7 +212,7 @@ pub fn upgrade_householder_factor<T: ComplexField>(
 		None,
 	)
 }
-/// Test-only record of the deep branch's partial count for the `m = 432, n = 32` probe in
+/// Test-only record of the deep branch's partial count for the `m = 464, n = 64` probe in
 /// `gate_tests::upgrade_factor_deep_chunks_are_capped`; the other deep tests use different
 /// shapes, so the value cannot race with them.
 #[cfg(test)]
@@ -569,14 +569,19 @@ fn upgrade_impl<T: ComplexField>(
 				// swamp the input panel (`rows * n`): `ceil(rows / (2 n))` keeps the partials
 				// near half the panel (at most the panel when the floor of two applies at
 				// `rows >= 2 n`), with a floor of two so the deep branch keeps the width its
-				// gate asked for (and never more than `threads`).
-				let n_chunks = Ord::min(
-					threads,
-					rows.div_ceil(2 * n).max(2),
-				);
+				// gate asked for (and never more than `threads`). The cap is only for blocks of
+				// at least 64 columns: below that each partial is at most 36 KiB (c64 n = 48)
+				// and keeping the gate's full width measured better on Zen 5 (`tridiag` f64
+				// n = 1024 at 8T, block 48), while the cap still removes the 60-way partial
+				// volume on the large blocks (`c64 n = 4096` at 60T, block 128).
+				let n_chunks = if n >= 64 {
+					Ord::min(threads, rows.div_ceil(2 * n).max(2))
+				} else {
+					threads
+				};
 				let chunk_stride = upgrade_partial_stride::<T>(n);
 				#[cfg(test)]
-				if n == 32 && rows == 400 {
+				if n == 64 && rows == 400 {
 					UPGRADE_DEEP_CHUNKS_PROBE.store(
 						n_chunks,
 						core::sync::atomic::Ordering::Relaxed,
@@ -3422,15 +3427,15 @@ mod gate_tests {
 	}
 
 	/// The deep branch caps the partial count at `ceil(rows / (2 n))` (with a floor of two)
-	/// so the partials do not swamp the input panel; with a width-8 team, `m = 432, n = 32`
-	/// caps `n_chunks` at 7 (colmat-rs#43 P1).
+	/// for blocks of at least 64 columns so the partials do not swamp the input panel; with a
+	/// width-8 team, `m = 464, n = 64` caps `n_chunks` at 4 (colmat-rs#43 P1).
 	#[cfg(feature = "threadteam")]
 	#[test]
 	fn upgrade_factor_deep_chunks_are_capped() {
 		use core::time::Duration;
 		use threadteam::{DispatchCosts, DispatchKind, Pool, WidthCosts};
 		let _gate = crate::utils::team::team_turn();
-		let (m, n, team_width) = (432usize, 32usize, 8usize);
+		let (m, n, team_width) = (464usize, 64usize, 8usize);
 		let rows = m - n;
 		let want = upgrade::<f64>(m, n, Par::Seq);
 		let d = Duration::from_nanos(1);
@@ -3450,7 +3455,7 @@ mod gate_tests {
 			.expect("a team token");
 		close(want.as_ref(), got.as_ref());
 		let capped = rows.div_ceil(2 * n).max(2);
-		assert_eq!(capped, 7);
+		assert_eq!(capped, 4);
 		assert_eq!(
 			super::UPGRADE_DEEP_CHUNKS_PROBE
 				.load(core::sync::atomic::Ordering::Relaxed),
