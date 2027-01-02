@@ -31,7 +31,8 @@
   `dim >= 1025` and `c64 n = 4096` at block 128) are unchanged from `b9e01e0d`. Below 64
   columns each partial is at most 36 KiB (`c64 n = 48`), so the cap buys little there; at
   `f64 n = 1024` (block 48, 8T) it had cut the deep width on 12 of 19 blocks on the evo2
-  table and cost about 0.6 % locally.
+  table and cost 0.9 % locally at the final head (11.781 -> 11.671 ms). The cap's cost is
+  gone and more cap tuning at `n = 1024` has almost nothing left to recover.
 - **Pad the partial stride.** `upgrade_partial_stride::<T>(n)` rounds `n * n` elements up to
   an odd number of 64-byte cache lines (or the scalar alignment if larger), preserving
   alignment. For `n = 128`, f64 goes from 128 KiB to 128 KiB + 64 B and c64 from 256 KiB to
@@ -102,15 +103,17 @@
   | c64 n=512 | 4.915 | 4.981 | 4.959 |
   | c64 n=256 | 1.183 | 1.209 | 1.193 |
 
-  The regression reproduces locally (`b9e01e0d` +3.9 % on `f64 n = 1024 8T`), but
-  disabling the cap for block `n = 48` recovers only about 0.6 % (to +3.0 % over `main`):
-  the cap is not the main cause of the remaining delta on this host. The remaining ~3 %
-  persists with the cap off and must come from the other P1 changes (padded stride, stack
-  reuse / `MaybeUninit` zero-fill) or their code layout; it is not removable by the cap
-  setting without changing those. The other affected cells (`f64`/`c64` `n = 256, 512`,
-  `c64 n = 1024`) are within noise of `main`/`b9e01e0d`. The `keyaki c64 n = 4096 60T`
-  path uses block `n = 128`, whose cap and padded stride are unchanged, so its `-13 %`
-  result is unaffected by the size threshold.
+  The regression reproduces locally (`b9e01e0d` +3.9 % on `f64 n = 1024 8T`), and the final
+  head recovers 0.9 % (11.781 -> 11.671 ms), so the cap's cost is gone and more cap tuning at
+  `n = 1024` has almost nothing left to recover. The reviewer's upgrade-only timing (final
+  upgrade alone, f64 n=1024, 8T, public heap path) is 0.368 ms main, 0.392 ms at b9e01e0d
+  and 0.371 ms at 61ccf026; that path already includes the padded stride and zero-fill and
+  matches main. Stack reuse inside `tridiag_in_place` was not timed separately. The remaining
+  +3 % vs main at f64 n=1024 8T on evo: cause not yet isolated; evo2 rows at the final head
+  pending; suggested arm: main with scratch buffer enlarged from 81,920 to >= 147,968 bytes.
+  The other affected cells (`f64`/`c64` `n = 256, 512`, `c64 n = 1024`) are within noise of
+  `main`/`b9e01e0d`. The `keyaki c64 n = 4096 60T` path uses block `n = 128`, whose cap and
+  padded stride are unchanged, so its `-13 %` result is unaffected by the size threshold.
 - **Not measured here:** the before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows
   over `n = 64..4096` f64/c64 (requested from the bench lead and the primerose worker at the
   PR head), and upstream `faer` (not measured). The local probe was run in a shared slot

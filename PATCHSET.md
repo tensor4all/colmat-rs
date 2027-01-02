@@ -12,8 +12,8 @@ upstream `faer`.
   `tridiag_in_place_scratch` for the recommended block size (a taller `householder`
   falls back to the heap), so the final compact-factor upgrade allocates no partials per
   block. The deep branch of `upgrade_impl` caps its partial count at
-  `min(threads, max(ceil(rows / (2 n)), 2))` for blocks of at least 64 columns and keeps
-  `threads` below 64 columns, running its section at that width, keeping the partial
+  `n_chunks = min(threads, max(ceil(rows / (2 * n)), 2))` for `n >= 64` and keeps
+  `n_chunks = threads` for `n < 64`, running its section at that width, keeping the partial
   volume near half the input panel without dropping below the gate's two-partial width;
   the 64-column threshold changes block widths `n <= 48` only (the large `n = 128` block
   of the keyaki `c64 n = 4096` cell is unchanged). Per-chunk partial stride is rounded up to
@@ -26,6 +26,10 @@ upstream `faer`.
   (cap probe, padded stride, tree stride), `evd::tridiag::tests::*`, `no_step_alloc`
   (tridiag zero-allocation check); local release `linalg::evd` 235 passed, ignored
   `lapack_self_adjoint_evd_parallel` 4 dtypes passed (CHKST residual bound 60), clippy clean.
+  Local release probe on `evo` at final head 61ccf026: `f64 n = 1024 8T` 11.335 ms main,
+  11.781 ms b9e01e0d, 11.671 ms 61ccf026 (the cap's cost is gone; more cap tuning at
+  `n = 1024` has almost nothing left to recover; the remaining +3 % vs main at this cell has
+  cause not yet isolated, and the reviewer's upgrade-only timing matches main).
   Before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows over `n = 64..4096`
   f64/c64 are pending from the bench lead and the primerose worker at the PR head.
   [Record](docs/worklogs/2027-01-02-tridiag-upgrade-scratch-43.md).
