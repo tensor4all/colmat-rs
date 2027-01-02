@@ -51,7 +51,7 @@
 
 ## Verification conclusions and constraints
 
-- Final-head checks on `evo-w7` (12-core shared slot, `rustc 1.96.0`, `OMP_NUM_THREADS=4`,
+- Final-head checks on `evo-w8` (12-core shared slot, `rustc 1.96.0`, `OMP_NUM_THREADS=4`,
   `CARGO_BUILD_JOBS=4`, default test profile):
   - `cargo test -p colmat --lib 'householder::gate_tests'`: 16 passed, 0 failed.
   - `cargo test -p colmat --lib 'linalg::evd'`: 235 passed, 0 failed, 64 ignored.
@@ -114,8 +114,14 @@
   The other affected cells (`f64`/`c64` `n = 256, 512`, `c64 n = 1024`) are within noise of
   `main`/`b9e01e0d`. The `keyaki c64 n = 4096 60T` path uses block `n = 128`, whose cap and
   padded stride are unchanged, so its `-13 %` result is unaffected by the size threshold.
-- **Not measured here:** the before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows
-  over `n = 64..4096` f64/c64 (requested from the bench lead and the primerose worker at the
-  PR head), and upstream `faer` (not measured). The local probe was run in a shared slot
-  with intermittent other-worker load; later windows were too noisy to resolve a 3 % delta,
-  so the table is the quiet window above and indicative only.
+- **b9e01e0d acceptance rows (owner's 2027-01-02 16:15 JST message, raw rows).** At
+  `b9e01e0d`, `keyaki c64 n = 4096` at 60T went from 1778 to 1542 ms (-13 %), and no cell
+  of the 126 is more than 3 % slower. The `evo2` repeat at `b9e01e0d` found three of the
+  four doubtful cells fine; `f64 n = 1024` at 8T went from 12.44 to 12.96 ms (+4.2 %, all
+  7 launches).
+- **Pending at the final head:** only the before/after `keyaki` (8/32/60T) and `evo2`
+  (1/4/8/16T) rows over `n = 64..4096` f64/c64 at `d948f383` (code identical to
+  `61ccf026`) remain pending from the bench lead and the primerose worker. Upstream `faer`
+  is not measured. The local probe was run in a shared slot with intermittent other-worker
+  load; later windows were too noisy to resolve a 3 % delta, so the table is the quiet
+  window above and indicative only.

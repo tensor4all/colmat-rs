@@ -5,7 +5,7 @@ upstream `faer`.
 
 ## Tridiag upgrade scratch, capped partials, padded stride (#43 P1)
 
-- **EXPERIMENT (quiet-host keyaki/evo2 acceptance pending)**:
+- **EXPERIMENT (b9e01e0d measured; quiet-host keyaki/evo2 rows at final head d948f383 pending)**:
   P1 of colmat-rs#43, from the quiet-host `keyaki` analysis in the issue (2027-01-02).
   `tridiag_in_place` scopes `y`/`w`/`z` to the tridiagonal loop and calls
   `upgrade_householder_factor_with_scratch` with the caller's stack, sized by
@@ -30,8 +30,13 @@ upstream `faer`.
   11.781 ms b9e01e0d, 11.671 ms 61ccf026 (the cap's cost is gone; more cap tuning at
   `n = 1024` has almost nothing left to recover; the remaining +3 % vs main at this cell has
   cause not yet isolated, and the reviewer's upgrade-only timing matches main).
-  Before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows over `n = 64..4096`
-  f64/c64 are pending from the bench lead and the primerose worker at the PR head.
+  Owner's 2027-01-02 16:15 JST message (raw rows): at `b9e01e0d`, `keyaki`
+  `c64 n = 4096` at 60T moved 1778 -> 1542 ms (-13 %), and no cell of the 126 is more than
+  3 % slower; the `evo2` repeat at `b9e01e0d` found three of the four doubtful cells fine,
+  with `f64 n = 1024` at 8T moving 12.44 -> 12.96 ms (+4.2 %, all 7 launches). Only the
+  before/after `keyaki` (8/32/60T) and `evo2` (1/4/8/16T) rows over `n = 64..4096` f64/c64
+  at the new head `d948f383` (code identical to `61ccf026`) are pending from the bench lead
+  and the primerose worker.
   [Record](docs/worklogs/2027-01-02-tridiag-upgrade-scratch-43.md).
 
 ## Region width cap and cached dispatch scan (#513)
