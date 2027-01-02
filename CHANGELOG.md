@@ -52,16 +52,19 @@ Numbers are tensor4all/colmat-rs issues or PRs.
   for `k = n = 2`. AVX2-only and aarch64 hosts keep the routes above.
   Certified `evo2` x86-64 separate-kernel timings (`colmat-benchmark` `data/probes/p281.2-colmat438/`, 1T, `f64`/`c64`, `k, n` in `2..=4`, `m = 64..4096`) confirm `nano_gemm::planless` is 1.26–2.11x (`f64`, `m >= 256`) and 1.36–3.42x (`c64`, `m >= 64`) slower than `private_gemm_x86::gemm`; certified AArch64 timings and full-suite 3% acceptance remain pending (#438).
 - The parallel block Householder apply can now split the target's rows, not its columns (#40, #454).
-  It needs multiple tasks (`n_tasks > 1`), a basis of at least 1 MiB, a target with at least four
-  rows per column, enough rows per row task (`max(256, K)` rows per task, keeping GEMM panels deep
-  enough and total partials `row_tasks * N * K <= M * N`), and a cost comparison showing the
-  three-section row split (including per-task basis slice and partial-reduction streaming) beats the
-  one-section column split; otherwise the column split is used. Row tasks intersecting the basis'
-  unit-triangular top `N` rows slice that block into its lower rectangular and diagonal
-  unit-triangular parts, and only those intersecting tasks zero their unwritten tail rows instead of
-  serially zeroing the entire partials buffer on the calling thread. On the row split each task
-  reads only its own rows of `V`, so `V` traffic does not grow with the task count, and results
-  differ from the column split by rounding (partial sums across row tasks).
+  For an `M x N` basis (unit-triangular top `N` rows) and an `M x K` target, it needs multiple tasks
+  (`n_tasks > 1`), a basis of at least 1 MiB, a deep target (`M >= 4K`), enough rows per row task
+  (`max(256, K)` rows per task: a conservative 256-row heuristic floor and the exact partial-volume
+  bound `row_tasks * N * K <= M * N`), and a cost comparison showing the three-section row split
+  (including per-task basis slice and partial-reduction streaming) beats the one-section column
+  split; otherwise the column split is used. Row tasks intersecting the basis' unit-triangular top
+  `N` rows slice that block into its lower rectangular and diagonal unit-triangular parts. Partials
+  use `temp_mat_uninit` (still full-buffer initialized for types that need drop): `lo >= N`
+  native-scalar tasks write via `matmul_with_conj_uninit` (skipping zeroing on x86_64 AVX2/AVX-512),
+  and `lo < N` tasks and non-native scalars zero-initialize only their own partial in parallel
+  instead of serially zeroing the entire partials buffer on the calling thread. On the row split
+  each task reads only its own rows of `V`, so `V` traffic does not grow with the task count, and
+  results differ from the column split by rounding (partial sums across row tasks).
 - The column-pivoted QR updates four columns of the trailing block per pass instead of one (#469).
   On one AVX2 development host, `c64` 1656x772 takes 190 ms instead of 310 ms on one thread and 70 ms
   instead of 94 ms on eight; certified acceptance is pending. Results differ from the previous release

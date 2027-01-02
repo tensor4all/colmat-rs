@@ -7,11 +7,13 @@
   so each element of `V` is read by one task per product, whatever the task count. The row split
   instead pays one `N x K` partial of `V^H C` per task, summed before the triangular solve, and a
   `N x K` temporary that every task reads in the update.
-- **Chosen by shape, with one size floor.** Rows are split when multiple tasks are used
-  (`n_tasks > 1`), the basis is at least 1 MiB, the target has at least four rows per column, and
-  the cost model says three sections pay. Otherwise the column split stays. The width is still
-  `cost::par_width_time_upto`'s choice for the column split. The floor's table is beside
-  `ROW_SPLIT_MIN_BASIS_BYTES`.
+- **Initial selector (superseded 2027-01-03): chosen by shape, with one size floor.** Initially
+  (`should_split_rows`), rows were split whenever multiple tasks were used (`n_tasks > 1`), the
+  `M x N` basis was at least 1 MiB, the `M x K` target was deep (`M >= 4K`), and the cost model
+  said three sections paid (`par_width_time_upto_region > 1`); it reused `cost::par_width_time_upto`'s
+  column-split `n_tasks` directly with no row-height floor and no comparison against the column
+  split. The floor's table stays beside `ROW_SPLIT_MIN_BASIS_BYTES`. The current selector is
+  `row_split_tasks` below.
 - **Top-triangle slicing removes the `M / n_tasks >= N` fallback cliff (2026-12-23).** Initially
   (#454) `split_rows` required `M / n_tasks >= N` so task 0 held the entire `N x N` unit-triangular
   `essentials_top` block; at 32T/64T that sent `4096x256/256`, `4096x96/160` (64T), and `4032x64`
@@ -40,10 +42,14 @@
   2. `apply_row_split` called `temp_mat_zeroed` for the entire `n_tasks * N * K` partials buffer
      serially on the calling thread (30 MiB f64 / 60 MiB c64 at 60T) even though every `lo >= n`
      task overwrites its entire partial via `Accum::Replace`.
-  `should_split_rows` is now `row_split_tasks -> Option<usize>`:
-  - Each row task must own at least `max(ROW_SPLIT_MIN_ROWS, k)` rows (`ROW_SPLIT_MIN_ROWS = 256`,
-    one GEMM depth/row panel; `.max(k)` ensures `row_tasks * N * K <= M * N`), bounding
-    `max_row_tasks = (m / min_rows).min(col_tasks)`.
+  `should_split_rows` is replaced by `row_split_tasks -> Option<usize>` (current selector, for an
+  `M x N` basis with unit-triangular top `N` rows and an `M x K` target with `M >= 4K`):
+  - Each row task must own at least `max(ROW_SPLIT_MIN_ROWS, K)` rows. `ROW_SPLIT_MIN_ROWS = 256`
+    is a conservative, host-independent heuristic bracketed by keyaki's losing 68–128-row chunks
+    and winning 273+-row chunks — not a general GEMM kernel panel invariant (shared GEMM defines
+    `KC = 128`, `faer/src/linalg/matmul/mod.rs:175`). Combining it as `.max(K)` gives the exact
+    partial-volume bound `row_tasks * N * K <= M * N`, bounding
+    `max_row_tasks = (M / min_rows).min(col_tasks)`.
   - `par_width_time_upto_region(par, est, 3, max_row_tasks)` chooses `row_tasks` for 3 sections.
   - Using `cost::par_predicted_cost_ns` (the same `sections * D(w) + est / w + (w - 1) * min_cost`
     objective as `par_width_by`) plus per-task `V` and partial/tmp streaming priced at
@@ -51,10 +57,35 @@
     when `row_cost < col_cost`:
     - `col_cost = par_predicted_cost_ns(par, est, 1, col_tasks) + 2 * M * N * matvec_ns`
     - `row_cost = par_predicted_cost_ns(par, est, 3, row_tasks) + (2 * ceil(M / row_tasks) * N + 3 * N * K) * matvec_ns`
-    Otherwise the apply returns to the column split.
-  - `apply_row_split` uses `temp_mat_uninit` for `partials` and zeroes only the unwritten
-    `top_end..n` tail rows inside tasks with `lo < n && top_end < n` (in parallel, zero bytes on
-    `lo >= n` tasks).
+    Otherwise the apply returns to the column split. The model does not separately price the
+    `with_width` subteam split when the selected width is narrower than the caller's team.
+  - **Safe uninitialized-partials contract (`apply_row_split`).** `partials` is allocated with
+    `temp_mat_uninit` (which leaves elements uninitialized when `!needs_drop::<T>()`, and still
+    initializes the full buffer with `T::nan_impl` for types that need drop). Neither
+    `as_mat_mut`, `par_col_partition_mut`, nor `transpose_mut` forms `&T`/`&mut T` element
+    references. Inside section 1, each task owns a disjoint `N x K` partial and initializes every
+    logical element before any element reference is formed and before section 2 reads it:
+    1. `lo >= N`, native scalars (`f32`/`f64`/`c32`/`c64`, all `Copy` / `!needs_drop`): converts
+       the task's `part` pointer into `MatUninitMut` and calls `matmul_with_conj_uninit`. Per
+       `matmul_uninit_imp` (`faer/src/linalg/matmul/mod.rs`), on `x86_64` with AVX2/AVX-512 this
+       dispatches directly to `private_gemm_x86::gemm` (or `gemm_team`) with `Accum::Replace`,
+       writing every element through raw pointers without loading `dst` or forming `&mut T` (and
+       raw-zero-filling first for `k == 0`, `m == 1`, or row-major `n == 1`). On non-x86 or
+       scalar x86 targets (where `gemm` / `nano-gemm` do not have an uninitialized-output
+       contract), `matmul_uninit_imp` raw-zero-fills only this task's `N x K` partial in parallel
+       before calling `matmul_with_conj`.
+    2. `lo >= N`, non-native scalars (`fx128`, `cx128`, custom non-SIMD or `needs_drop` types):
+       `matmul_horizontal::matmul_simd` and the schoolbook fallback form `&mut dst[(i, j)]` even on
+       `Accum::Replace`, so each task zero-initializes its own `N x K` partial in parallel via
+       `zero_partial` (raw `ptr.write(zero())` when `!needs_drop::<T>()`, `fill(zero())` when
+       `needs_drop::<T>()`) before calling `matmul_with_conj`.
+    3. `lo < N` (all scalar types — typically only task 0, or 1–2 tasks when `N > 256`): calls
+       `zero_partial` on its own `N x K` partial in parallel before `matmul_with_conj`,
+       `triangular::matmul_with_conj`, and `Accum::Add`.
+    Every logical element of every partial is therefore initialized before section 1's barrier
+    completes, eliminating the serial 30/60 MiB calling-thread zero pass on `x86_64` AVX2/AVX-512
+    native paths and parallelizing per-task zeroing everywhere else without violating
+    `temp_mat_uninit`'s reference-formation rule.
 - **Rejected: no column split, team GEMM inside each product** (the GEMM shares its packed operand).
   On the issue's grid at 8T it gained up to 22% on `4096x256` and lost up to 15% on `c64` row-major
   `4096x64`, short of the row split in most cells.
@@ -64,10 +95,18 @@
 - `linalg::householder::gate_tests::block_apply_row_split_agrees_with_serial`,
   `block_apply_row_split_splits_top_triangle_agrees_with_serial` (`M / row_tasks < N` with at
   least 256 rows per task, including interior top-triangle slices, straddling slices, and `M == N`),
-  `block_apply_row_split_high_task_count_grid`, `block_apply_row_split_curve_route_counts`, and
-  `utils::cost::tests::par_predicted_cost_ns_matches_par_width_by_objective` verify correctness
-  against `Par::Seq` and pin the route counts on `4096x96`, `4096x256`, `16384x256` (`f64`/`c64`,
-  4T/8T on the host default team and 16T/32T/60T on the `x86_64-avx2` dispatch row).
+  `block_apply_row_split_high_task_count_grid` (selector check on `4096x96`, `4096x256`,
+  `16384x256`, `16384x384` — noting that `DispatchCosts::for_class(HostClass::X86_64Avx2)` pins
+  only the high-width dispatch costs, not the host-dependent serial kernel rates in
+  `utils::cost::rates()`), `block_apply_row_split_end_to_end_routes` (lightweight 4T end-to-end
+  route check covering row split, `ROW_SPLIT_MIN_ROWS` fallback, and basis-floor fallback),
+  `block_apply_row_split_non_native_scalar_agrees_with_serial` (`fx128` column-major `lo >= N`
+  hitting `matmul_horizontal`, row-major, strided `row_stride = 2` hitting schoolbook, and
+  end-to-end `4096x16/16` with 0xFF-poisoned panel), and
+  `utils::cost::tests::par_predicted_cost_ns_matches_par_width_by_objective`.
+  The full-size keyaki-curve route-count table (`4096x96`, `4096x256`, `16384x256` at 4T/8T/16T/32T/60T)
+  lives in the non-timed probe `faer/examples/householder_route_probe.rs`
+  (`cargo run --release -p colmat --features bench-internals --example householder_route_probe`).
 - Local indicative rehearsal on `evo` (`Ryzen AI 9 HX 470`, boost on, shared host, interleaved
   median of 9, column-major block apply, branch default vs column-only): `4096x96` 0.71/0.68/0.67
   (`f64`), 0.77/0.86/0.82 (`c64`) at 4T/8T/12T; `4096x256` 0.87/0.59/0.57 (`f64`), 0.93/0.65/0.67

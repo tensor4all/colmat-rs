@@ -1124,18 +1124,20 @@ fn apply_block_householder_on_the_left_in_place_generic<
 				inner_parallelism,
 			);
 		};
-		// Which dimension of the target the tasks share. A column task reads the whole basis, so the
-		// column split moves `2 * n_tasks * M * N` elements of `V`; a row task reads only its own
-		// rows of `V`, so the row split moves `2 * M * N` whatever the task count
-		// (tensor4all/colmat-rs#40), and pays `row_tasks` partials of `V^H C` (`N x K`) written,
-		// summed and read back by every task instead. Both sides grow with the task count times `N`,
-		// against `M` for one and `K` for the other: the rows are split while the target is deep,
-		// each row task keeps at least `max(ROW_SPLIT_MIN_ROWS, K)` rows, and the three-section
-		// row split's predicted cost (including per-task basis slice and partial streaming) beats
-		// the column split's. Row tasks intersecting the unit-triangular top `N` rows slice
-		// `essentials_top` into its lower rectangular and diagonal triangular blocks, so
-		// `M / row_tasks < N` does not fall back to the column split. A small basis stays in cache
-		// however many tasks read it, so it keeps the column split (`ROW_SPLIT_MIN_BASIS_BYTES`).
+		// Which dimension of the target the tasks share. For an `M x N` basis `V` (with a
+		// unit-triangular head of `N` rows) and an `M x K` target `C`, a column task reads the
+		// whole basis, so the column split moves `2 * n_tasks * M * N` elements of `V`; a row task
+		// reads only its own rows of `V`, so the row split moves `2 * M * N` whatever the task
+		// count (tensor4all/colmat-rs#40), and pays `row_tasks` partials of `V^H C` (`N x K`)
+		// written, summed and read back by every task instead. Both sides grow with the task count
+		// times `N`, against `M` for one and `K` for the other: the rows are split while the target
+		// is deep (`M >= 4 * K`), each row task keeps at least `max(ROW_SPLIT_MIN_ROWS, K)` rows,
+		// and the three-section row split's predicted cost (including per-task basis slice and
+		// partial streaming) beats the column split's. Row tasks intersecting the unit-triangular
+		// top `N` rows slice `essentials_top` into its lower rectangular and diagonal triangular
+		// blocks, so `M / row_tasks < N` does not fall back to the column split. A small basis
+		// stays in cache however many tasks read it, so it keeps the column split
+		// (`ROW_SPLIT_MIN_BASIS_BYTES`).
 		#[cfg(feature = "std")]
 		let row_tasks = row_split_tasks::<T>(
 			M.unbound(),
@@ -1172,7 +1174,10 @@ fn apply_block_householder_on_the_left_in_place_generic<
 			#[cfg(feature = "rayon")]
 			{
 				use rayon::prelude::*;
-				#[cfg(all(test, feature = "std"))]
+				#[cfg(all(
+					any(test, feature = "bench-internals"),
+					feature = "std"
+				))]
 				COL_SPLITS.with(|count| count.set(count.get() + 1));
 				crate::utils::thread::with_width(par, split_width, |par| {
 					crate::utils::thread::for_each_with_par(
@@ -1214,22 +1219,27 @@ const ROW_SPLIT_MIN_DEPTH: usize = 4;
 /// | 16384x256 / 256 | 32 MiB | 0.61 | 0.84 |
 #[cfg(feature = "std")]
 const ROW_SPLIT_MIN_BASIS_BYTES: usize = 1 << 20;
-/// Minimum rows per row task in [`apply_row_split`]: one GEMM depth/row panel (`256` rows).
-/// Each row task contracts `m / row_tasks` rows into an `n x k` partial of `V^H C` and updates
-/// `m / row_tasks` rows of `C`. Below this height (and below `k`, where `row_tasks * n * k`
-/// partials exceed the `m * n` basis `V`), the partial-reduction traffic and shallow-panel
-/// overhead outweigh the saved basis re-reads (tensor4all/colmat-rs#40).
+/// Conservative, host-independent minimum rows per row task in [`apply_row_split`].
+///
+/// `256` is an empirical heuristic rather than a general GEMM kernel panel invariant (shared GEMM
+/// defines `KC = 128` in `linalg::matmul`): on keyaki (`EPYC 7702P`, `x86_64-avx2`), row chunks
+/// of 68–128 rows lost to the column split while 273+-row chunks won. Combining this floor as
+/// `max(ROW_SPLIT_MIN_ROWS, K)` also provides the exact partial-volume bound
+/// `row_tasks * N * K <= M * N`, keeping total partial storage at or below the `M x N` basis `V`
+/// (tensor4all/colmat-rs#40).
 #[cfg(feature = "std")]
 const ROW_SPLIT_MIN_ROWS: usize = 256;
-/// Number of row tasks for [`apply_row_split`] on an `m x n` basis and `m x k` target when the
-/// column split would run `col_tasks` tasks, or `None` to keep the column split.
+/// Number of row tasks for [`apply_row_split`] on an `M x N` basis (unit-triangular top `N` rows)
+/// and `M x K` target (`M >= 4 * K`) when the column split would run `col_tasks` tasks, or `None`
+/// to keep the column split.
 ///
-/// The row-task budget is limited so each task owns at least `max(ROW_SPLIT_MIN_ROWS, k)` rows
-/// (keeping GEMM panels deep enough and total partials `row_tasks * n * k <= m * n`), then
-/// narrowed by the cost model for three sections (`par_width_time_upto_region`). The row split is
-/// taken only when its predicted parallel time (three-section compute/dispatch plus per-task basis
-/// slice and partial-reduction streaming) is below the column split's (one-section compute/dispatch
-/// plus full-basis re-reads per task).
+/// The row-task budget is limited so each task owns at least `max(ROW_SPLIT_MIN_ROWS, K)` rows
+/// (the conservative 256-row heuristic floor and the exact bound `row_tasks * N * K <= M * N`),
+/// then narrowed by the cost model for three sections (`par_width_time_upto_region`). The row
+/// split is taken only when its predicted parallel time (three-section compute/dispatch plus
+/// per-task basis slice and partial-reduction streaming) is below the column split's (one-section
+/// compute/dispatch plus full-basis re-reads per task). The model does not separately price the
+/// `with_width` subteam split when the selected width is narrower than the caller's team.
 #[cfg(feature = "std")]
 fn row_split_tasks<T: ComplexField>(
 	m: usize,
@@ -1274,14 +1284,50 @@ fn row_split_tasks<T: ComplexField>(
 				* stream_ns;
 	(row_cost < col_cost).then_some(row_tasks)
 }
-#[cfg(all(test, feature = "rayon", feature = "std"))]
+#[cfg(all(
+	any(test, feature = "bench-internals"),
+	feature = "rayon",
+	feature = "std"
+))]
 std::thread_local! {
-	/// row-split applies started by this thread, so a test can tell which route it took
+	/// row-split applies started by this thread, so a test or probe can tell which route it took
 	static ROW_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 	/// column-split applies started by this thread
 	static COL_SPLITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 	/// task count of the most recent row-split apply on this thread
 	static LAST_ROW_TASKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+#[cfg(all(feature = "bench-internals", feature = "rayon", feature = "std"))]
+pub(crate) fn block_apply_route_counts() -> (usize, usize, usize) {
+	(
+		ROW_SPLITS.with(|c| c.get()),
+		COL_SPLITS.with(|c| c.get()),
+		LAST_ROW_TASKS.with(|last| last.get()),
+	)
+}
+#[cfg(all(feature = "bench-internals", feature = "rayon", feature = "std"))]
+pub(crate) fn reset_block_apply_last_row_tasks() {
+	LAST_ROW_TASKS.with(|last| last.set(0));
+}
+/// Initializes every logical element of `dst` to zero without forming `&mut T` references to
+/// uninitialized storage when `!needs_drop::<T>()`.
+#[cfg(all(feature = "rayon", feature = "std"))]
+#[inline]
+fn zero_partial<T: ComplexField>(mut dst: MatMut<'_, T>) {
+	if const { core::mem::needs_drop::<T>() } {
+		dst.fill(zero());
+	} else {
+		for j in 0..dst.ncols() {
+			for i in 0..dst.nrows() {
+				// SAFETY: `i < dst.nrows()`, `j < dst.ncols()`, `dst` is uniquely borrowed by
+				// this task, and `!needs_drop::<T>()`, so a raw write initializes uninit memory
+				// without forming `&mut T`.
+				unsafe {
+					dst.ptr_inbounds_at_mut(i, j).write(zero());
+				}
+			}
+		}
+	}
 }
 /// the row-split form of the block apply:`tmp = V^H matrix` as one partial per row task, then
 /// the partials summed and solved against the factor over `tmp`'s columns, then
@@ -1291,7 +1337,11 @@ std::thread_local! {
 ///
 /// `tmp` is the `N x K` temporary (which may come from `temp_mat_uninit` and is initialized in
 /// full before being read), and `row_major_tmp` states its layout, which the partials share.
-/// They live in the calling thread's reusable panel, so a warm call allocates nothing.
+/// Partials live in the calling thread's reusable panel (allocated with `temp_mat_uninit`, which
+/// still initializes the full buffer for types with `needs_drop::<T>()`), so a warm call
+/// allocates nothing. Each task initializes its own partial before any `&mut T` element reference
+/// is formed, except native scalars on `lo >= N` which go through `matmul_with_conj_uninit`'s
+/// uninitialized-output contract.
 /// The caller guarantees `n_tasks <= K` and `M >= N`.
 #[cfg(all(feature = "rayon", feature = "std"))]
 #[allow(clippy::too_many_arguments)] // the kernel's operands, as its caller holds them
@@ -1312,7 +1362,7 @@ fn apply_row_split<T: ComplexField>(
 		for_each_with_par, par_split_indices, with_width,
 	};
 	use rayon::prelude::*;
-	#[cfg(test)]
+	#[cfg(any(test, feature = "bench-internals"))]
 	{
 		ROW_SPLITS.with(|count| count.set(count.get() + 1));
 		LAST_ROW_TASKS.with(|last| last.set(n_tasks));
@@ -1326,11 +1376,19 @@ fn apply_row_split<T: ComplexField>(
 	let req = temp_mat_scratch::<T>(rows, cols * n_tasks);
 	crate::linalg::matmul::with_thread_panel(req, |mem| {
 		let stack = MemStack::new(mem);
-		// SAFETY: every element of each task's partial is written before section 2 reads it:
-		// `lo >= n` overwrites all `n` rows via `Accum::Replace`, and `lo < n` overwrites
-		// `0..lo` and `lo..top_end` via `Accum::Replace` and explicitly zeroes `top_end..n`
-		// before any `bot_len > 0` accumulation. (`temp_mat_uninit` initializes elements when
-		// `needs_drop::<T>()`, so raw writes are only used when `!needs_drop::<T>()`.)
+		// SAFETY: `temp_mat_uninit` leaves elements uninitialized when `!needs_drop::<T>()` (and
+		// initializes the full buffer with `T::nan_impl` when `needs_drop::<T>()`). Neither
+		// `as_mat_mut`, `par_col_partition_mut`, nor `transpose_mut` forms element references.
+		// Inside section 1, every task initializes every logical element of its partial before any
+		// element reference is formed and before section 2 reads it:
+		// - `lo >= n` with native scalars (`f32`/`f64`/`c32`/`c64`, all `!needs_drop`) writes
+		//   through `matmul_with_conj_uninit` (`MatUninitMut` contract: raw-pointer writes on
+		//   x86_64 AVX2/AVX-512 `private_gemm_x86::gemm`, or per-task raw zero-fill before
+		//   `matmul_with_conj` on other targets and edge shapes `k == 0`/`m == 1`/row-major `n == 1`).
+		// - `lo >= n` with non-native scalars (which may route to `matmul_horizontal` or the
+		//   schoolbook fallback, both of which form `&mut dst[(i, j)]` on `Accum::Replace`) and
+		//   all `lo < n` tasks zero-initialize their own partial in parallel via `zero_partial`
+		//   before calling `matmul_with_conj` / `triangular::matmul_with_conj`.
 		let (mut partials, _) =
 			unsafe { temp_mat_uninit::<T, _, _>(rows, cols * n_tasks, stack) };
 		let mut partials = partials.as_mat_mut();
@@ -1341,28 +1399,74 @@ fn apply_row_split<T: ComplexField>(
 				par.reborrow(),
 				n_tasks,
 				partials.rb_mut().par_col_partition_mut(n_tasks).enumerate(),
-				|(index, part), mut inner| {
+				|(index, mut part), mut inner| {
 					let (lo, len) = par_split_indices(m, index, n_tasks);
 					let hi = lo + len;
-					let mut part = if row_major_tmp {
-						part.transpose_mut()
-					} else {
-						part
-					};
 					let conj = Conj::Yes.compose(conj_lhs);
 					let block = source.subrows(lo, len);
 					if lo >= n {
-						matmul_with_conj(
-							part,
-							Accum::Replace,
-							essentials_bot.subrows(lo - n, len).transpose(),
-							conj,
-							block,
-							Conj::No,
-							one(),
-							inner,
-						);
+						if const {
+							T::IS_NATIVE_F64
+								|| T::IS_NATIVE_C64 || T::IS_NATIVE_F32
+								|| T::IS_NATIVE_C32
+						} {
+							let part = if row_major_tmp {
+								part.transpose_mut()
+							} else {
+								part
+							};
+							// SAFETY: `part` is uniquely owned by this task, its logical elements
+							// are disjoint, and all four native scalar types are `Copy`
+							// (`!needs_drop::<T>()`). `matmul_with_conj_uninit` initializes every
+							// logical element before returning without forming references to
+							// uninitialized storage.
+							let dst = unsafe {
+								crate::MatUninitMut::from_raw_parts_mut(
+									part.as_ptr_mut()
+										as *mut core::mem::MaybeUninit<T>,
+									part.nrows(),
+									part.ncols(),
+									part.row_stride(),
+									part.col_stride(),
+								)
+							};
+							let _ =
+								crate::linalg::matmul::matmul_with_conj_uninit(
+									dst,
+									essentials_bot
+										.subrows(lo - n, len)
+										.transpose(),
+									conj,
+									block,
+									Conj::No,
+									one(),
+									inner,
+								);
+						} else {
+							zero_partial(part.rb_mut());
+							let part = if row_major_tmp {
+								part.transpose_mut()
+							} else {
+								part
+							};
+							matmul_with_conj(
+								part,
+								Accum::Replace,
+								essentials_bot.subrows(lo - n, len).transpose(),
+								conj,
+								block,
+								Conj::No,
+								one(),
+								inner,
+							);
+						}
 					} else {
+						zero_partial(part.rb_mut());
+						let mut part = if row_major_tmp {
+							part.transpose_mut()
+						} else {
+							part
+						};
 						let top_end = hi.min(n);
 						let top_len = top_end - lo;
 						let bot_len = hi - top_end;
@@ -1398,26 +1502,7 @@ fn apply_row_split<T: ComplexField>(
 								inner.reborrow(),
 							);
 						}
-						if top_end < n {
-							let mut tail =
-								part.rb_mut().subrows_mut(top_end, n - top_end);
-							if const { core::mem::needs_drop::<T>() } {
-								tail.fill(zero());
-							} else {
-								for j in 0..tail.ncols() {
-									for i in 0..tail.nrows() {
-										// SAFETY: `i < tail.nrows()`, `j < tail.ncols()`,
-										// `tail` is uniquely borrowed by this task, and
-										// `!needs_drop::<T>()`, so a raw write initializes
-										// uninit memory without forming `&mut T`.
-										unsafe {
-											tail.ptr_inbounds_at_mut(i, j)
-												.write(zero());
-										}
-									}
-								}
-							}
-						}
+						// Rows `top_end..n` are already zeroed by `zero_partial`.
 						if bot_len > 0 {
 							matmul_with_conj(
 								part,
@@ -2940,6 +3025,9 @@ mod gate_tests {
 			use core::time::Duration;
 			use threadteam::{DispatchCosts, HostClass, Pool};
 			let _turn = crate::utils::team::team_turn();
+			// Note: `DispatchCosts::for_class(HostClass::X86_64Avx2)` pins only the high-width
+			// dispatch costs, not the host-dependent serial kernel rates (`utils::cost::rates()`
+			// still uses the running host's detected `HostClass`).
 			let avx2_costs = DispatchCosts::for_class(HostClass::X86_64Avx2);
 			for threads in [16usize, 32, 60] {
 				let team = Pool::builder()
@@ -3034,16 +3122,16 @@ mod gate_tests {
 		});
 	}
 
-	/// End-to-end route counts (row splits, column splits, and chosen row-task count) for the
-	/// issue #40 keyaki curve (`4096x96`, `4096x256`, `16384x256`, `f64` and `c64`, at 16T/32T/60T
-	/// on the `x86_64-avx2` dispatch row and 4T/8T on the host default team).
+	/// Lightweight end-to-end route check on a small shared team: exercises both the row-split
+	/// branch (pinning `LAST_ROW_TASKS`) and the column-split branch (both when `ROW_SPLIT_MIN_ROWS`
+	/// caps `row_tasks` below the team width and when the basis is below `ROW_SPLIT_MIN_BASIS_BYTES`).
+	///
+	/// Note: `with_team(4, ...)` uses the running host's own dispatch costs and serial kernel rates.
+	/// The full-size keyaki-curve route table (`4096x96`, `4096x256`, `16384x256` through 60T) lives
+	/// in the non-timed probe `faer/examples/householder_route_probe.rs` (`--features bench-internals`).
 	#[test]
 	#[cfg(all(feature = "rayon", feature = "std", feature = "threadteam"))]
-	fn block_apply_row_split_curve_route_counts() {
-		use core::time::Duration;
-		use threadteam::{DispatchCosts, HostClass, Pool};
-		let _turn = crate::utils::team::team_turn();
-
+	fn block_apply_row_split_end_to_end_routes() {
 		fn count_block<T: ComplexField>(
 			m: usize,
 			n: usize,
@@ -3079,65 +3167,293 @@ mod gate_tests {
 			)
 		}
 
-		let shapes = [
-			("4096x96", 4096usize, 96usize, 96usize),
-			("4096x256", 4096, 256, 256),
-			("16384x256", 16384, 256, 256),
-		];
-		for &(label, m, n, k) in &shapes {
-			for &threads in &[4usize, 8] {
-				crate::team::with_team(threads, |mut par| {
-					let (rf, cf, rtf) =
-						count_block::<f64>(m, n, k, par.reborrow());
-					let (rc, cc, rtc) = count_block::<c64>(m, n, k, par);
-					core::assert_eq!(
-						(rf, cf, rtf),
-						(1, 0, threads),
-						"f64 {label} {threads}T"
+		crate::team::with_team(4, |mut par| {
+			// Row-split branch (`basis >= 1 MiB`, `m >= 4k`, `m / 256 >= 4`): pins `row_tasks = 4`.
+			core::assert_eq!(
+				count_block::<f64>(1024, 128, 32, par.reborrow()),
+				(1, 0, 4),
+				"f64 1024x128/32 4T should take row split with 4 row tasks"
+			);
+			core::assert_eq!(
+				count_block::<c64>(2048, 64, 32, par.reborrow()),
+				(1, 0, 4),
+				"c64 2048x64/32 4T should take row split with 4 row tasks"
+			);
+			// Column-split branch via `ROW_SPLIT_MIN_ROWS` cap (`512 / 256 = 2 < 4`, loses to 4 col tasks).
+			core::assert_eq!(
+				count_block::<f64>(512, 256, 64, par.reborrow()),
+				(0, 1, 0),
+				"f64 512x256/64 4T should fall back to column split"
+			);
+			// Column-split branch via `ROW_SPLIT_MIN_BASIS_BYTES` (`512 * 64 * 8 = 256 KiB < 1 MiB`).
+			core::assert_eq!(
+				count_block::<f64>(512, 64, 32, par),
+				(0, 1, 0),
+				"f64 512x64/32 4T should stay on column split below basis floor"
+			);
+		});
+	}
+
+	/// Regression for non-native scalar partials initialization in `apply_row_split`
+	/// (tensor4all/colmat-rs#40): `fx128` with column-major basis and target hits the generic
+	/// `matmul_horizontal::matmul_simd` kernel from `lo >= n` (`V_i^H` row-major, `C_i`
+	/// column-major), and strided views hit the schoolbook fallback — both form `&mut dst[(i, j)]`
+	/// even on `Accum::Replace` and therefore require initialized partials before the product.
+	#[test]
+	#[cfg(all(feature = "rayon", feature = "std"))]
+	fn block_apply_row_split_non_native_scalar_agrees_with_serial() {
+		use crate::fx128;
+		use crate::traits::math_utils::{abs, sub};
+
+		let mk = |seed: usize| -> fx128 {
+			fx128::from_f64(1.0 + (seed % 37) as f64)
+				/ fx128::from_f64(3.0 + 7.0 * (seed % 29) as f64)
+				- fx128::from_f64(0.5)
+		};
+		let fill = |rows: usize, cols: usize, seed: usize| {
+			Mat::<fx128>::from_fn(rows, cols, |i, j| {
+				mk(i * 13 + j * 31 + seed * 17)
+			})
+		};
+		let close_fx128 = |want: MatRef<'_, fx128>, got: MatRef<'_, fx128>| {
+			let mut max_err = 0.0f64;
+			let mut scale = 0.0f64;
+			for j in 0..want.ncols() {
+				for i in 0..want.nrows() {
+					let w = want[(i, j)];
+					let g = got[(i, j)];
+					core::assert!(
+						g.0.is_finite() && g.1.is_finite(),
+						"non-finite fx128 entry at ({i}, {j}): {g:?}"
 					);
-					core::assert_eq!(
-						(rc, cc, rtc),
-						(1, 0, threads),
-						"c64 {label} {threads}T"
-					);
-				});
+					max_err = max_err.max(abs(&sub(&g, &w)).0);
+					scale = scale.max(abs(&w).0);
+				}
 			}
-			let avx2_costs = DispatchCosts::for_class(HostClass::X86_64Avx2);
-			for &threads in &[16usize, 32, 60] {
-				let team = Pool::builder()
-					.threads(threads)
-					.acquire_timeout(Duration::from_secs(30))
-					.dispatch_costs(avx2_costs)
-					.build()
-					.unwrap()
-					.into_team(threads)
-					.expect("an idle pool");
-				let mut exec = team.exec(threads);
-				exec.team(|mut t| {
-					let (rf, cf, rtf) =
-						count_block::<f64>(m, n, k, Par::Team(t.reborrow()));
-					let (rc, cc, rtc) =
-						count_block::<c64>(m, n, k, Par::Team(t));
-					let expect_row = m / ROW_SPLIT_MIN_ROWS >= threads;
-					let want = if expect_row {
-						(1, 0, threads)
-					} else {
-						(0, 1, 0)
+			let bound = 1e-26 * scale.max(1.0);
+			core::assert!(
+				max_err <= bound,
+				"fx128 row-split mismatch: max_err={max_err:e}, bound={bound:e}"
+			);
+		};
+		// Poison the calling thread's reusable panel with 0xFF (quiet NaN bit pattern for f64/fx128)
+		// before each call so any read of uninitialized partial storage surfaces immediately.
+		let poison_panel = |bytes: usize| {
+			let req = dyn_stack::StackReq::new_aligned::<u8>(bytes, 64);
+			crate::linalg::matmul::with_thread_panel(req, |mem| {
+				for b in mem.iter_mut() {
+					b.write(0xFF);
+				}
+			});
+		};
+
+		crate::team::with_team(4, |mut par| {
+			// 1. Direct `apply_row_split` on a small shape covering `lo < n` (including `lo > 0`
+			//    and `top_end < n`) and `lo >= n` across column-major (hits `matmul_horizontal`),
+			//    row-major, and strided `row_stride = 2` (hits the schoolbook fallback).
+			let (m, n, k, n_tasks) = (36usize, 12usize, 8usize, 4usize);
+			let basis = fill(m, n, 1);
+			let mut factor = fill(n, n, 2);
+			for i in 0..n {
+				factor[(i, i)] = fx128::from_f64(100.0);
+			}
+			let target = fill(m, k, 3);
+			let basis_t = basis.transpose().to_owned();
+			let target_t = target.transpose().to_owned();
+			let basis_strided =
+				Mat::<fx128>::from_fn(2 * m, n, |i, j| basis[(i / 2, j)]);
+			let target_strided =
+				Mat::<fx128>::from_fn(2 * m, k, |i, j| target[(i / 2, j)]);
+
+			let mut seq_mem = dyn_stack::MemBuffer::new(
+				temp_mat_scratch::<fx128>(n, k)
+					.or(temp_mat_scratch::<fx128>(k, n)),
+			);
+			let mut tmp_buf = dyn_stack::MemBuffer::new(
+				temp_mat_scratch::<fx128>(n, k)
+					.or(temp_mat_scratch::<fx128>(k, n)),
+			);
+
+			for (forward, row_major_tmp) in
+				[(false, false), (true, false), (true, true)]
+			{
+				let mut seq = target.clone();
+				if !forward {
+					apply_block_householder_on_the_left_in_place_with_conj(
+						basis.as_ref(),
+						factor.as_ref(),
+						Conj::No,
+						seq.as_mut(),
+						Par::Seq,
+						MemStack::new(&mut seq_mem),
+					);
+				} else if !row_major_tmp {
+					apply_block_householder_transpose_on_the_left_in_place_with_conj(
+						basis.as_ref(),
+						factor.as_ref(),
+						Conj::No,
+						seq.as_mut(),
+						Par::Seq,
+						MemStack::new(&mut seq_mem),
+					);
+				} else {
+					apply_block_householder_transpose_on_the_left_in_place_with_conj_row_major_tmp(
+						basis.as_ref(),
+						factor.as_ref(),
+						Conj::No,
+						seq.as_mut(),
+						Par::Seq,
+						MemStack::new(&mut seq_mem),
+					);
+				}
+
+				for layout in 0..3 {
+					poison_panel(
+						temp_mat_scratch::<fx128>(n.max(k), n.max(k) * n_tasks)
+							.size_bytes(),
+					);
+					let (tr, tc) = if row_major_tmp { (k, n) } else { (n, k) };
+					let (mut tmp, _) = unsafe {
+						temp_mat_uninit::<fx128, _, _>(
+							tr,
+							tc,
+							MemStack::new(&mut tmp_buf),
+						)
 					};
-					core::assert_eq!(
-						(rf, cf, rtf),
-						want,
-						"f64 {label} {threads}T"
-					);
-					core::assert_eq!(
-						(rc, cc, rtc),
-						want,
-						"c64 {label} {threads}T"
-					);
-				})
-				.expect("a team token");
+					let tmp = tmp.as_mat_mut();
+					let tmp = if row_major_tmp {
+						tmp.transpose_mut()
+					} else {
+						tmp
+					};
+					let conj_lhs = if forward { Conj::Yes } else { Conj::No };
+					match layout {
+						0 => {
+							// Column-major basis & target: `lo >= n` hits `matmul_horizontal`.
+							let (v_top, v_bot) = basis.as_ref().split_at_row(n);
+							let mut out = target.clone();
+							apply_row_split(
+								v_top,
+								v_bot,
+								factor.as_ref(),
+								conj_lhs,
+								forward,
+								row_major_tmp,
+								tmp,
+								out.as_mut(),
+								n_tasks,
+								par.degree(),
+								par.reborrow(),
+							);
+							close_fx128(seq.as_ref(), out.as_ref());
+						},
+						1 => {
+							// Row-major basis & target.
+							let v = basis_t.as_ref().transpose();
+							let (v_top, v_bot) = v.split_at_row(n);
+							let mut out_t = target_t.clone();
+							apply_row_split(
+								v_top,
+								v_bot,
+								factor.as_ref(),
+								conj_lhs,
+								forward,
+								row_major_tmp,
+								tmp,
+								out_t.as_mut().transpose_mut(),
+								n_tasks,
+								par.degree(),
+								par.reborrow(),
+							);
+							let out = out_t.transpose().to_owned();
+							close_fx128(seq.as_ref(), out.as_ref());
+						},
+						_ => {
+							// Non-unit row stride (`row_stride = 2`): `lo >= n` hits schoolbook.
+							let v = unsafe {
+								MatRef::from_raw_parts(
+									basis_strided.as_ptr(),
+									m,
+									n,
+									2 * basis_strided.row_stride(),
+									basis_strided.col_stride(),
+								)
+							};
+							let (v_top, v_bot) = v.split_at_row(n);
+							let mut out_s = target_strided.clone();
+							let out_v = unsafe {
+								MatMut::from_raw_parts_mut(
+									out_s.as_ptr_mut(),
+									m,
+									k,
+									2 * out_s.row_stride(),
+									out_s.col_stride(),
+								)
+							};
+							apply_row_split(
+								v_top,
+								v_bot,
+								factor.as_ref(),
+								conj_lhs,
+								forward,
+								row_major_tmp,
+								tmp,
+								out_v,
+								n_tasks,
+								par.degree(),
+								par.reborrow(),
+							);
+							let out = Mat::<fx128>::from_fn(m, k, |i, j| {
+								out_s[(2 * i, j)]
+							});
+							close_fx128(seq.as_ref(), out.as_ref());
+						},
+					}
+				}
 			}
-		}
+
+			// 2. End-to-end public apply for column-major `fx128` hitting `row_split_tasks`
+			//    (`4096 x 16` basis = 1 MiB, `k = 16`, 4 tasks -> tasks 1..3 hit `lo >= n`
+			//    with `V_i^H` row-major and `C_i` column-major).
+			let (m, n, k) = (4096usize, 16usize, 16usize);
+			let basis = fill(m, n, 11);
+			let mut factor = fill(n, n, 12);
+			for i in 0..n {
+				factor[(i, i)] = fx128::from_f64(100.0);
+			}
+			let target = fill(m, k, 13);
+			let mut mem = dyn_stack::MemBuffer::new(
+				apply_block_householder_on_the_left_in_place_scratch::<fx128>(
+					m, n, k,
+				),
+			);
+			let mut seq = target.clone();
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				seq.as_mut(),
+				Par::Seq,
+				MemStack::new(&mut mem),
+			);
+			poison_panel(temp_mat_scratch::<fx128>(n, k * 4).size_bytes());
+			let mut got = target.clone();
+			let r0 = ROW_SPLITS.with(|c| c.get());
+			apply_block_householder_on_the_left_in_place_with_conj(
+				basis.as_ref(),
+				factor.as_ref(),
+				Conj::No,
+				got.as_mut(),
+				par,
+				MemStack::new(&mut mem),
+			);
+			core::assert_eq!(
+				ROW_SPLITS.with(|c| c.get()),
+				r0 + 1,
+				"fx128 4096x16/16 4T should dispatch to apply_row_split"
+			);
+			close_fx128(seq.as_ref(), got.as_ref());
+		});
 	}
 
 	#[test]
